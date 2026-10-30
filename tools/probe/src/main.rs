@@ -4,13 +4,11 @@
 //!     probe whoami             show account, skypetoken and service hosts
 //!     probe logout             forget the stored session
 //!     probe gtms [filter]      print regionGtms service hosts
-//!     probe get <svc> <path>   raw authenticated GET (svc: chat | csa | mt | url)
+//!     probe get <svc> <path>   raw authenticated GET (svc: chat | csa | mt | url | ams)
 //!     probe profile <mri>...   fetch short profiles
 //!     probe sync               refresh sidebar (teams, channels, chats) + profiles into the cache
 //!     probe chats [n]          list cached chats, most recent first (* = unread)
 //!     probe history <n|id> [--older]   sync and print a conversation (n = index from `chats`)
-
-mod login;
 
 use std::time::Instant;
 
@@ -49,7 +47,7 @@ fn main() {
 
 fn webview_login(rt: &tokio::runtime::Runtime) -> Result<()> {
     let pkce = Pkce::new();
-    let code = match login::webview_login(&auth::authorize_url(&pkce)) {
+    let code = match teams_login::webview_login(&auth::authorize_url(&pkce)) {
         Some(Redirect::Code(code)) => code,
         Some(Redirect::Error(e)) => return Err(e),
         None => return Err(Error::Other("login window closed".into())),
@@ -135,6 +133,7 @@ async fn raw_get(svc: &str, path: &str) -> Result<()> {
             .bearer_auth(session.access_token(auth::scope::SKYPE).await?)
             .header("x-skypetoken", &skype.token),
         "url" => session.http().get(path).header("Authentication", format!("skypetoken={}", skype.token)),
+        "ams" => session.http().get(path).header("Authorization", format!("skype_token {}", skype.token)),
         _ => return Err(Error::Other(format!("unknown service {svc}"))),
     };
     let resp = req.send().await?;

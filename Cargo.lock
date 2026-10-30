@@ -4390,12 +4390,18 @@ dependencies = [
 name = "msteams"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "env_logger",
  "gpui-component",
+ "gpui-kit-assets",
  "gpui-pre",
  "gpui-pre-platform",
+ "log",
  "sysinfo 0.40.0",
  "teams-core",
+ "teams-login",
+ "teams-store",
+ "tokio",
 ]
 
 [[package]]
@@ -5546,11 +5552,10 @@ version = "0.1.0"
 dependencies = [
  "env_logger",
  "serde_json",
- "tao",
  "teams-core",
+ "teams-login",
  "teams-store",
  "tokio",
- "wry",
 ]
 
 [[package]]
@@ -7355,6 +7360,7 @@ dependencies = [
  "keyring",
  "log",
  "rand 0.10.3",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
@@ -7362,6 +7368,15 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "teams-login"
+version = "0.1.0"
+dependencies = [
+ "tao",
+ "teams-core",
+ "wry",
 ]
 
 [[package]]

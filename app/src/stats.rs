@@ -1,6 +1,11 @@
 //! Self-profiling: CPU and memory of this process, shown in the status bar.
 
+use std::time::Duration;
+
+use gpui::{Context, Window, div, prelude::*};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+const INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct ProcStats {
     sys: System,
@@ -46,5 +51,37 @@ impl ProcStats {
             self.rss as f64 / MB,
             self.peak_rss as f64 / MB
         )
+    }
+}
+
+/// Status-bar view; refreshes on its own so the rest of the window doesn't re-render.
+pub struct StatsView {
+    stats: Option<ProcStats>,
+}
+
+impl StatsView {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(INTERVAL).await;
+                let alive = this.update(cx, |view, cx| {
+                    if let Some(stats) = view.stats.as_mut() {
+                        stats.refresh();
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self { stats: ProcStats::new() }
+    }
+}
+
+impl Render for StatsView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().children(self.stats.as_ref().map(ProcStats::summary))
     }
 }

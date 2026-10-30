@@ -121,7 +121,7 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
 - Add device-code login as the fallback.
 - Verify: `probe whoami` prints your name, tenant, chat host and skypetoken expiry. Restarting the probe reuses the stored refresh token without logging in again.
 
-- [ ] **M2 Read chat**
+- [x] **M2 Read chat** (done 2026-10-30, spot-checked by Boss)
 - Conversation list with paging.
 - Message history.
 - Teams and channels from CSA.

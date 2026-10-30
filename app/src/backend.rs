@@ -1,0 +1,190 @@
+//! Bridge between the gpui UI and the async Teams client.
+//!
+//! Network and cache work runs on a tokio runtime (reqwest needs it); the UI
+//! awaits the returned `JoinHandle`s from gpui tasks, which works across executors.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+
+use gpui::{Image, ImageFormat, ImageSource};
+use teams_core::chat::Message;
+use teams_core::csa::Sidebar;
+use teams_core::{Session, ams};
+use teams_store::{Store, sync};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+pub type Result<T> = std::result::Result<T, String>;
+
+/// Messages shown when a conversation is opened; older ones load on scroll.
+pub const VISIBLE_MESSAGES: u32 = 200;
+
+pub struct Backend {
+    rt: Runtime,
+    session: Arc<Session>,
+    store: Arc<tokio::sync::Mutex<Store>>,
+    /// Our user's object id (without the `8:orgid:` prefix).
+    pub me: String,
+    images: Arc<ImageCache>,
+}
+
+/// Sidebar plus display names of chat members (`mri` → name).
+#[derive(Clone, Default)]
+pub struct SidebarData {
+    pub sidebar: Sidebar,
+    pub names: HashMap<String, String>,
+}
+
+impl Backend {
+    /// `image_ready` is signalled whenever a downloaded image becomes available.
+    pub fn new(session: Session, image_ready: mpsc::UnboundedSender<()>) -> Result<Arc<Self>> {
+        let rt = Runtime::new().map_err(|e| e.to_string())?;
+        let me = rt.block_on(session.account()).oid;
+        let store = Store::open(&teams_store::default_path()).map_err(|e| e.to_string())?;
+        let session = Arc::new(session);
+        let images = Arc::new(ImageCache::new(session.clone(), rt.handle().clone(), image_ready));
+        Ok(Arc::new(Self { rt, session, store: Arc::new(tokio::sync::Mutex::new(store)), me, images }))
+    }
+
+    fn spawn<F, T>(&self, f: F) -> JoinHandle<T>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.rt.spawn(f)
+    }
+
+    pub fn images(&self) -> Arc<ImageCache> {
+        self.images.clone()
+    }
+
+    /// Instant, from the local cache.
+    pub fn cached_sidebar(&self) -> Option<SidebarData> {
+        let store = self.store.blocking_lock();
+        let sidebar = store.sidebar().ok()??;
+        Some(with_names(&store, sidebar))
+    }
+
+    pub fn sync_sidebar(&self) -> JoinHandle<Result<SidebarData>> {
+        let (session, store) = (self.session.clone(), self.store.clone());
+        self.spawn(async move {
+            let mut store = store.lock().await;
+            let sidebar = sync::sync_sidebar(&session, &mut store).await.map_err(|e| e.to_string())?;
+            Ok(with_names(&store, sidebar))
+        })
+    }
+
+    /// Instant, from the local cache. Oldest first.
+    pub fn cached_messages(&self, conv: &str) -> Vec<Message> {
+        self.store.blocking_lock().messages(conv, VISIBLE_MESSAGES).unwrap_or_default()
+    }
+
+    /// Fetches new messages, then returns the updated window (oldest first).
+    pub fn sync_messages(&self, conv: String, limit: u32) -> JoinHandle<Result<Vec<Message>>> {
+        let (session, store) = (self.session.clone(), self.store.clone());
+        self.spawn(async move {
+            let mut store = store.lock().await;
+            sync::sync_messages(&session, &mut store, &conv).await.map_err(|e| e.to_string())?;
+            store.messages(&conv, limit).map_err(|e| e.to_string())
+        })
+    }
+
+    /// Loads one older page; returns the enlarged window, or `None` at the beginning.
+    pub fn load_older(&self, conv: String, limit: u32) -> JoinHandle<Result<Option<Vec<Message>>>> {
+        let (session, store) = (self.session.clone(), self.store.clone());
+        self.spawn(async move {
+            let mut store = store.lock().await;
+            let n = sync::load_older(&session, &mut store, &conv).await.map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Ok(None);
+            }
+            store.messages(&conv, limit + n as u32).map(Some).map_err(|e| e.to_string())
+        })
+    }
+}
+
+fn with_names(store: &Store, sidebar: Sidebar) -> SidebarData {
+    let mut names = HashMap::new();
+    for m in sidebar.chats.iter().flat_map(|c| &c.members) {
+        if names.contains_key(&m.mri) {
+            continue;
+        }
+        if let Some(name) = store.profile(&m.mri).ok().flatten().and_then(|p| p.display_name) {
+            names.insert(m.mri.clone(), name);
+        }
+    }
+    SidebarData { sidebar, names }
+}
+
+/// Authenticated image loading for message content (AMS needs our skypetoken).
+pub struct ImageCache {
+    session: Arc<Session>,
+    rt: tokio::runtime::Handle,
+    ready: mpsc::UnboundedSender<()>,
+    /// `None` = download in flight or failed.
+    images: Mutex<HashMap<String, Option<Arc<Image>>>>,
+    placeholder: Arc<Image>,
+}
+
+/// 1×1 transparent PNG shown while an image downloads.
+const PLACEHOLDER_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
+    0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+    0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x00, 0x02, 0x00, 0x00, 0x05, 0x00, 0x01, 0x7a, 0x5e,
+    0xab, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+impl ImageCache {
+    fn new(session: Arc<Session>, rt: tokio::runtime::Handle, ready: mpsc::UnboundedSender<()>) -> Self {
+        Self {
+            session,
+            rt,
+            ready,
+            images: Mutex::default(),
+            placeholder: Arc::new(Image::from_bytes(ImageFormat::Png, PLACEHOLDER_PNG.to_vec())),
+        }
+    }
+
+    /// Image source for a URL in message HTML. AMS images are downloaded with
+    /// auth in the background; the view is re-rendered once they arrive.
+    pub fn resolve(self: &Arc<Self>, url: &str) -> ImageSource {
+        if !ams::is_ams_url(url) {
+            return ImageSource::from(url.to_string());
+        }
+        let mut images = self.images.lock().unwrap();
+        match images.get(url) {
+            Some(Some(img)) => return ImageSource::Image(img.clone()),
+            Some(None) => {}
+            None => {
+                images.insert(url.to_string(), None);
+                let (this, url) = (self.clone(), url.to_string());
+                self.rt.spawn(async move {
+                    match ams::fetch(&this.session, &url).await {
+                        Ok(bytes) => {
+                            if let Some(format) = sniff_format(&bytes) {
+                                let img = Arc::new(Image::from_bytes(format, bytes));
+                                this.images.lock().unwrap().insert(url, Some(img));
+                                let _ = this.ready.send(());
+                            }
+                        }
+                        Err(e) => log::warn!("image download failed: {e}"),
+                    }
+                });
+            }
+        }
+        ImageSource::Image(self.placeholder.clone())
+    }
+}
+
+fn sniff_format(bytes: &[u8]) -> Option<ImageFormat> {
+    match bytes {
+        [0x89, b'P', b'N', b'G', ..] => Some(ImageFormat::Png),
+        [0xff, 0xd8, 0xff, ..] => Some(ImageFormat::Jpeg),
+        [b'G', b'I', b'F', ..] => Some(ImageFormat::Gif),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some(ImageFormat::Webp),
+        [b'B', b'M', ..] => Some(ImageFormat::Bmp),
+        _ => None,
+    }
+}

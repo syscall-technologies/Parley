@@ -74,7 +74,7 @@ The response is `201 {"OriginalArrivalTime":<ms>}`. **That timestamp is the mess
    - Response: `201 {"id":"0-nde-d2-<hex>"}`.
 2. `PUT .../v1/objects/{id}/content/imgpsh` with `content-type: application/octet-stream` and the raw bytes. Returns `201`.
 3. Send a message whose content is `<p><img src=".../v1/objects/{id}/views/imgo" itemtype="http://schema.skype.com/AMSImage" itemscope="png" width=.. height=.. id="{id}" itemid="{id}" ...></p>`, with `amsreferences: ["{id}"]` and `properties.blurHash`.
-4. Viewing: `GET .../v1/objects/{id}/views/imgo`. Auth is a cookie, set by `POST .../v1/skypetokenauth`.
+4. Viewing: `GET .../v1/objects/{id}/views/imgo` with `Authorization: skype_token <token>`; verified in M3. The web client uses a cookie set by `POST .../v1/skypetokenauth` instead. `Authentication: skypetoken=` returns 401 here.
 
 ## Presence
 **Set:** `PUT /ups/{geo}/v1/me/forceavailability/` with `{"availability":"DoNotDisturb"}`.

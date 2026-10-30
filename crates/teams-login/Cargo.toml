@@ -1,0 +1,10 @@
+[package]
+name = "teams-login"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+tao = "0.37"
+teams-core.workspace = true
+wry = "0.57"

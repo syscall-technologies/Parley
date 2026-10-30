@@ -2,6 +2,52 @@
 
 Newest first. Every session ends with an entry here. Milestone checkboxes are in `plan.md`.
 
+## 2026-10-30 (late): M3 GUI shell (pending Boss checks)
+
+### Done
+- **App** (`app/`), built on gpui and gpui-component:
+  - Teams layout: left rail (Activity, Chat, Teams, Calendar), list pane, conversation pane, status bar.
+  - Teams palette: brand `#5B5FC7`; lavender bubble `#E8EBFA` for your own messages; white bubbles on a `#F5F5F5` chat background. Light mode only for now.
+  - Chat list: virtualised (`uniform_list`), sorted by last activity, unread in bold, local-time stamps, initials avatars.
+  - Teams tab: expandable teams with their channels (General first).
+  - Conversation:
+    - virtualised list anchored at the bottom, opening at the newest message; older history loads when scrolled to the top
+    - grouped headers (same sender within 5 minutes), your messages right-aligned
+    - "Edited" and "deleted" states; one-line notices for calls and system events
+  - Rich text: `teams-core::richtext` turns Teams microdata into plain HTML, which `gpui-component`'s `TextView::html` renders.
+    - Emoji images become the actual emoji characters.
+    - Mentions become `mention:` links.
+    - In reply quotes, the author goes on its own line.
+    - Code-editor marker paragraphs are dropped.
+    - 7 tests.
+  - Inline AMS images are downloaded with `Authorization: skype_token …` (`teams-core::ams`) and cached in memory. A placeholder shows until the download finishes, then the view re-renders.
+  - Startup: the sidebar shows immediately from the cache, then syncs in the background. A conversation shows cached messages, then syncs.
+  - Sign in: when there is no session, a "Sign in" screen runs `msteams --login`, a separate process for the webview, since gpui owns the main event loop.
+  - New crate `teams-login`: the webview login, shared by the app and `probe`.
+  - Dev aid: `MSTEAMS_DEBUG_OPEN=<n>` opens the n-th chat at startup, for screenshots.
+- The stats bar is now its own view (`StatsView`), so its 2-second refresh no longer re-renders the whole window. Debug-build idle CPU went from 8.2 % to 3.3 %.
+
+### Benchmarks (release build, idle with a chat open, 30 s)
+| App | CPU avg / max | RAM avg / max | Processes |
+|---|---|---|---|
+| msteams (release, 29 MB binary) | **2.4 % / 7.3 %** | **89 MB / 101 MB** | 1 |
+| official Teams, same 30 s window | 54.8 % / 61.9 % | 1639 MB / 2223 MB | 13 |
+
+- A `sample` profile shows the app idle almost entirely in waits. The rest comes from gpui's CVDisplayLink, which wakes on every screen refresh even when idle, plus the 2-second stats refresh.
+- Follow-up: pause the display link when nothing animates; this needs a change in gpui.
+
+### Dev environment
+- Santa blocked fresh build-script binaries in release builds: the transitive compiler rule loses a race with cargo running the binary straight after linking.
+- Fixed by adding `AllowedPathRegex = ^/Users/seb/Syscall-Technologies/msteams-rework/target/` to the Santa standalone profile. The edited copy is `~/Downloads/santa_standalone.msteams-rework.mobileconfig`; the original is kept.
+
+### Not yet verified (Boss)
+- The Teams tab (expand a team, open a channel).
+- The in-app Sign in button (only appears when logged out).
+- Scroll-up loading of older history in the GUI.
+
+### Next
+- After the checks above: tick M3, then start M4 (real-time Trouter).
+
 ## 2026-10-30 (night): M2 read chat implemented (pending Boss spot-check)
 
 ### Done
