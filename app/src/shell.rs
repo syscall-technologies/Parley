@@ -81,7 +81,8 @@ pub struct Shell {
     resync_pending: bool,
     online: bool,
     status: Option<SharedString>,
-    stats: Entity<StatsView>,
+    /// Only exists while the resource bar is shown (it samples every 2 s).
+    stats: Option<Entity<StatsView>>,
     /// Other people's presence by MRI: (availability, activity).
     presence: HashMap<String, (Availability, String)>,
     my_presence: Option<(Availability, String)>,
@@ -111,7 +112,7 @@ impl Shell {
             resync_pending: false,
             online: false,
             status: None,
-            stats: cx.new(StatsView::new),
+            stats: Some(cx.new(StatsView::new)),
             presence: HashMap::new(),
             my_presence: None,
             status_menu_open: false,
@@ -168,6 +169,9 @@ impl Shell {
         .detach();
         self.settings = backend.settings();
         theme::apply(self.settings.theme, None, cx);
+        if !self.settings.show_resource_bar {
+            self.stats = None;
+        }
         self.state = State::Ready(backend.clone());
         if let Some(data) = backend.cached_sidebar() {
             self.set_data(data, &backend.me);
@@ -463,6 +467,15 @@ impl Shell {
         cx.notify();
     }
 
+    fn set_show_resource_bar(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.settings.show_resource_bar = show;
+        if let Some(backend) = self.backend() {
+            backend.save_settings(&self.settings);
+        }
+        self.stats = show.then(|| cx.new(StatsView::new));
+        cx.notify();
+    }
+
     fn set_theme(&mut self, pref: ThemePref, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.theme = pref;
         if let Some(backend) = self.backend() {
@@ -507,6 +520,15 @@ impl Shell {
                 theme,
             ))
             .child(section("Appearance"))
+            .child(setting(
+                "Show resource usage bar",
+                "CPU and memory used by this app, at the bottom of the window.",
+                Switch::new("show-resources")
+                    .checked(self.settings.show_resource_bar)
+                    .on_change(cx.listener(|shell, checked: &bool, _, cx| shell.set_show_resource_bar(*checked, cx)))
+                    .into_any_element(),
+                theme,
+            ))
             .child(setting(
                 "Theme",
                 "System follows macOS light/dark mode.",
@@ -1228,18 +1250,21 @@ impl Render for Shell {
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(div().flex_1().min_h_0().child(main))
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .px_3()
-                    .py_1()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(div().children(self.status.clone()))
-                    .child(self.stats.clone()),
-            )
+            // Status bar: shown for the resource monitor, or while there's a status message.
+            .when(self.stats.is_some() || self.status.is_some(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .px_3()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(div().children(self.status.clone()))
+                        .children(self.stats.clone()),
+                )
+            })
     }
 }

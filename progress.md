@@ -2,6 +2,11 @@
 
 Newest first. Every session ends with an entry here. Milestone checkboxes are in `plan.md`.
 
+## 2026-10-30 (night 7): resource bar setting
+
+- Settings → Appearance → **Show resource usage bar** (on by default). When it's off, the `StatsView` entity is dropped, so CPU/RAM sampling stops too. The bottom bar still appears while there's a status message (e.g. "Offline, reconnecting…").
+- Boss is recording `captures/teams3.har` in the meantime.
+
 ## 2026-10-30 (night 6): right-click actions, profile pictures (Boss requests)
 
 - **Message actions moved to a right-click menu** (gpui-component `ContextMenuExt` with `PopupMenuItem`):
