@@ -1,0 +1,96 @@
+# Teams internal protocol notes
+
+Observed from the web client (`clientVer=1415/26100212018`) in October 2026. Identifiers are replaced with placeholders:
+- `{me}`: our user object ID; MRI is `8:orgid:{me}`
+- `{region}`: chat region, e.g. `de`
+- `{geo}`: e.g. `emea`
+- `{conv}`: conversation ID
+
+Sources: our own HAR captures, plus purple-teams, mautrix-teams and ic3 (see `plan.md`).
+
+## Hosts
+The web client calls everything through proxies on `teams.cloud.microsoft`. The `location` headers expose the backend hosts. Both forms work with a skypetoken; the native client should use the hosts that `authz` returns in `regionGtms`.
+
+| Service | Web proxy path | Backend |
+|---|---|---|
+| chat (chatsvc) | `/api/chatsvc/{region}/v1/...` | `https://{region}.ng.msg.teams.microsoft.com/v1/...` |
+| teams/channels (CSA) | `/api/csa/{geo}/api/v1|v3/...` | `chatsvcagg` |
+| middle tier | `/api/mt/{geo}/beta/...`, `/api/mt/{geo}/v2.0/...` | |
+| presence (UPS) | `/ups/{geo}/v1/...` | `presence.teams.microsoft.com` |
+| registrar | `/registrar/prod/V2/registrations` | |
+| skypetoken | `https://teams.microsoft.com/api/authsvc/v1.0/authz` | |
+| AMS (images) | none; called directly | `https://{region}-prod.asyncgw.teams.microsoft.com` |
+| Trouter | none; called directly | `wss://go-{geo-short}.trouter.teams.microsoft.com/v4/c` |
+
+## Auth (verified in M1)
+- Webview: `GET https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize`
+  - Query: `client_id=1fec8e78-bce4-4aaf-ab1b-5451cc387264`, `response_type=code`, `response_mode=query`, `redirect_uri=https://login.microsoftonline.com/common/oauth2/nativeclient`, `scope=https://api.spaces.skype.com/.default openid profile offline_access`, PKCE S256, `prompt=select_account`.
+  - The flow ends with a navigation to `nativeclient?code=…`.
+- Code exchange: `POST /organizations/oauth2/v2.0/token` with `grant_type=authorization_code` and `code_verifier`.
+- Refresh: `POST /{tenant}/oauth2/v2.0/token` with `grant_type=refresh_token` and `scope=<audience>/.default openid profile offline_access`.
+- Skypetoken: `POST https://teams.microsoft.com/api/authsvc/v1.0/authz` with `Authorization: Bearer <spaces token>`, `ms-teams-authz-type: ExplicitLogin` and an empty body.
+  - The response has `tokens.skypeToken`, `tokens.expiresIn` (about 2 h), `region` and `regionGtms`.
+
+## Common chatsvc headers
+```
+behavioroverride: redirectAs404
+x-ms-test-user: False
+x-ms-migration: True
+clientinfo: os=mac; osVer=10.15.7; proc=x86; lcid=en-gb; deviceType=1; country=gb; clientName=skypeteams; clientVer=1415/26100212018; utcOffset=+01:00; timezone=...
+content-type: application/json
+x-ms-request-priority: 0          (10 for typing)
+Authentication: skypetoken=<token>   (verified in M1 against {region}.ng.msg.teams.microsoft.com)
+```
+
+## Messages
+**Send:** `POST .../users/ME/conversations/{conv}/messages`
+```json
+{"id":"-1","type":"Message","conversationid":"{conv}","conversationLink":"blah/{conv}",
+ "from":"8:orgid:{me}","fromUserId":"8:orgid:{me}",
+ "composetime":"<iso>","originalarrivaltime":"<iso>",
+ "content":"<p>test</p>","messagetype":"RichText/Html","contenttype":"Text",
+ "imdisplayname":"<display name>","clientmessageid":"<random u64 as string>",
+ "callId":"","state":0,"version":"0","amsreferences":[],
+ "properties":{"importance":"","subject":"","title":"","cards":"[]","links":"[]","mentions":"[]",
+               "onbehalfof":null,"files":"[]","policyViolation":null,"formatVariant":"TEAMS"},
+ "crossPostChannels":[]}
+```
+The response is `201 {"OriginalArrivalTime":<ms>}`. **That timestamp is the message ID.**
+
+**Edit:** `PUT .../conversations/{conv}/messages/{msgId}`
+- Send the same body with `"id":"{msgId}"`, the new `content`, `"version":"<iso now>"` and `properties.edittime: <ms now>`.
+- `clientmessageid` stays the same as the original.
+
+**Delete:** `DELETE .../conversations/{conv}/messages/{msgId}?behavior=softDelete`. Returns `200 null`.
+
+**Typing:** `POST .../messages` with `{"content":"","contenttype":"Application/Message","messagetype":"Control/Typing"}`.
+
+**Reaction:** not captured yet. From research: `PUT .../messages/{msgId}/properties?name=emotions` with body `{"emotions":{"key":"like","value":<ms>}}`; `DELETE` removes it.
+
+## Inline images (AMS)
+1. `POST https://{region}-prod.asyncgw.teams.microsoft.com/v1/objects/`
+   - Headers: `x-ams-post-sharing-mode: Inline`, `x-ms-client-version`, `ms-cv: <uuid>`.
+   - Body: `{"type":"pish/image","permissions":{"{conv}":["read"]},"sharingMode":"Inline","filename":"MicrosoftTeams-image.png"}`.
+   - Response: `201 {"id":"0-nde-d2-<hex>"}`.
+2. `PUT .../v1/objects/{id}/content/imgpsh` with `content-type: application/octet-stream` and the raw bytes. Returns `201`.
+3. Send a message whose content is `<p><img src=".../v1/objects/{id}/views/imgo" itemtype="http://schema.skype.com/AMSImage" itemscope="png" width=.. height=.. id="{id}" itemid="{id}" ...></p>`, with `amsreferences: ["{id}"]` and `properties.blurHash`.
+4. Viewing: `GET .../v1/objects/{id}/views/imgo`. Auth is a cookie, set by `POST .../v1/skypetokenauth`.
+
+## Presence
+**Set:** `PUT /ups/{geo}/v1/me/forceavailability/` with `{"availability":"DoNotDisturb"}`.
+
+Headers:
+```
+x-ms-client-user-agent: Teams-V2-Web
+x-ms-client-type: cdlworker
+x-ms-endpoint-id: <uuid>
+x-ms-session-id: <uuid>
+x-ms-client-version: 1415/26100212018
+x-ms-client-caller: TeamsClient:setPresenceAvailability
+x-ms-correlation-id: <uuid>
+```
+
+Other endpoints seen: `PUT me/endpoints/`, `POST presence/getpresence/`, `POST pubsub/subscriptions/{endpointId}`.
+
+## Pseudo-conversations (feeds)
+`48:notifications` (activity), `48:mentions`, `48:calllogs`, `48:saved`, `48:starred`, `48:threads`, `48:annotations`, `48:notes`, `48:tagmentions`. Read them with `GET .../conversations/{id}/messages`.

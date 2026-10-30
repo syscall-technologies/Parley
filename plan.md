@@ -1,0 +1,245 @@
+# Plan: native Rust Microsoft Teams client ("msteams-rework")
+
+## Context
+The official Teams desktop app is heavy, sends a lot of telemetry, and uses huge amounts of CPU during screenshare.
+
+**Goal: a full drop-in replacement for the official Teams desktop client.** It must have feature parity, so you can uninstall Teams and do everything you do today in this app: chat, channels, calendar, meetings, calls, screenshare, files, notifications. It is better because it is native Rust, light, fast and free of telemetry. Those are not reasons to cut features. Any feature that can't reach parity gets flagged explicitly; it is never quietly dropped.
+
+It mimics the official client's layout and behaviour so it feels familiar from day one, and is built in this order:
+- work account login, exactly like Teams
+- chat
+- meetings and screenshare
+
+Platforms come in this order: macOS, then Linux, then Windows. The GUI is native from day one, using **gpui** (Zed's GPU UI framework). The project will be open-sourced later.
+
+The project directory `/Users/seb/Syscall-Technologies/msteams-rework` is empty, and Rust 1.94 is installed.
+
+The first deliverables when execution starts are `plan.md` (this plan, as steps with checkboxes) and `progress.md` (dated log of done, in progress, blocked and findings), both in the project root. Every work session ends with an update to `progress.md`.
+
+## Protocol knowledge we build on (researched, needs confirming against our own captures)
+Teams uses internal APIs, not Graph. Three open-source projects document them:
+- **purple-teams** (C, GPL)
+- **mautrix-teams** (Go, AGPL). It already does calls and screenshare with its own media stack.
+- **ic3-teams** (Rust, MIT/Apache, v0.1 released 2026-10-26)
+
+How we use them:
+- We read them for reference only and write our own code. The AGPL/GPL code is not copied, so our license stays free.
+- ic3 is the one exception: its license lets us depend on it. Step 1 decides whether we depend on it or just learn from it.
+
+Key facts:
+- **Auth:** Teams first-party public client `1fec8e78-bce4-4aaf-ab1b-5451cc387264`, redirect `https://login.microsoftonline.com/common/oauth2/nativeclient`.
+  - Auth code with `amr_values=mfa`, with device code as the fallback.
+  - One refresh token is redeemed for each audience (FOCI): `api.spaces.skype.com`, `chatsvcagg.teams.microsoft.com`, `presence.teams.microsoft.com`, `ic3.teams.office.com`, Graph, and so on.
+- **Skypetoken:** `POST teams.microsoft.com/api/authsvc/v1.0/authz` returns the skypetoken plus `regionGtms`. Every service host (chat, AMS, middle tier, calling) comes from `regionGtms`; never hardcode a region.
+- **Chat:** `{chatService}/v1/users/ME/conversations[...]` covers listing, history, sending (`RichText/Html`), reactions (`properties?name=emotions`) and read state (`consumptionhorizon`).
+  - Teams and channels come from CSA: `/api/csa/api/v1/teams/users/me`.
+  - Profiles come from the middle tier: `/api/mt/{region}/beta/users/...`.
+  - Images go through AMS: `as-prod.asyncgw.teams.microsoft.com`.
+- **Real-time:** Trouter, a socket.io v0.9-style websocket.
+  - Connect with `go.trouter.teams.microsoft.com/v4/a`, then register with `teams.microsoft.com/registrar/prod/V2/registrations`.
+  - Ping every 30 s, acknowledge each push, and reconnect after every skypetoken renewal.
+- **Presence:** `presence.teams.microsoft.com` with `pubsub/subscriptions`, `getpresence` and `forceavailability`.
+- **Calls (phase 2):**
+  - Signaling uses the NGC conversation service and call controller, with URLs from `regionGtms`.
+  - Media is ICE plus SRTP: SDES for meetings, DTLS for 1:1 calls.
+  - Audio is Opus. Video and screenshare are H.264 constrained baseline.
+  - Teams adds its own SDP attributes (`x-ssrc-range`, `x-source`), RTCP app feedback, and SDPs compressed with a dictionary taken from Microsoft's client.
+
+**Main risk:** Conditional Access in your tenant (AADSTS53003, device compliance, token protection) could block a non-Microsoft client. Step 1 tests this first, before any GUI work.
+
+## Architecture (Cargo workspace)
+```
+msteams-rework/
+  plan.md  progress.md  .gitignore (target/, captures/, *.har)
+  crates/
+    teams-core/   # no UI deps. auth, token store, http client, regionGtms,
+                  # chatsvc, csa, mt, ams, trouter, presence. tokio + reqwest + tokio-tungstenite
+    teams-store/  # SQLite cache (rusqlite): conversations, messages, users, sync cursors
+    teams-media/  # (phase 2) ICE/SRTP/RTP, Opus, H.264 HW enc/dec, screen capture
+  app/            # gpui desktop app (+ gpui-component for widgets), wry webview for login only
+  tools/probe/    # tiny CLI to exercise teams-core end-to-end without the GUI
+  captures/       # your HAR/pcap files — gitignored, never committed
+```
+Design principles:
+- No telemetry at all. The only traffic is the APIs we call ourselves.
+- Tokens are stored in the macOS Keychain using the `keyring` crate.
+- The app identifies itself with Teams-like `x-ms-client-*` headers, with the values taken from the captures.
+
+## Parity checklist (definition of done = you uninstall Teams)
+This checklist lives in `plan.md` as checkboxes. A feature is ticked only once it has been checked against the official client.
+
+- [ ] **Identity:** work account login exactly like Teams (MFA, SSO), multiple accounts, tenant switching, guest tenants, sign out.
+- [ ] **Chat:**
+  - [ ] 1:1 chats, group chats and meeting chats.
+  - [ ] Rich text formatting, code blocks, quotes, emoji, GIFs and stickers.
+  - [ ] @mentions, including @team and @channel.
+  - [ ] Reactions, edit and delete, reply and forward, pin and save messages.
+  - [ ] Read receipts, typing indicators.
+  - [ ] Chat management: mute, hide, pin chats, rename group chats, add or remove people.
+  - [ ] Adaptive Cards and bot messages.
+  - [ ] Message translation, if your tenant enables it.
+- [ ] **Teams and channels:**
+  - [ ] Standard, private and shared channels.
+  - [ ] Posts with threaded replies, announcements, channel @mentions.
+  - [ ] Channel files tab (SharePoint), channel and team settings, join and leave teams.
+- [ ] **Files:** upload and download, inline previews (images, PDFs, Office files open in the browser or Office), OneDrive and SharePoint browser, Loop component display.
+- [ ] **Activity feed:** mentions, replies, reactions, missed calls, with filters.
+- [ ] **Notifications:** native OS notifications, per-chat and per-channel settings, Do Not Disturb, quiet hours, dock and tray badges.
+- [ ] **Presence:** status, status message with expiry, automatic Away and Busy (In a call / In a meeting), out-of-office display.
+- [ ] **People:** search, profile cards, org chart, contacts and favourites.
+- [ ] **Search:** messages, people and files across chats and channels.
+- [ ] **Calendar:** day, week and work-week views; create, edit and cancel meetings; RSVP; Teams meeting links; join from the calendar.
+- [ ] **Meetings:**
+  - [ ] Joining: from link, calendar or chat; pre-join screen with device check; lobby and admit.
+  - [ ] Audio, video and screenshare (whole screen or one window, with computer sound).
+  - [ ] Roster, mute others, raise hand, reactions, meeting chat.
+  - [ ] Background blur and replace, PowerPoint Live viewing.
+  - [ ] Recording and transcription controls and consent; viewing captions; breakout rooms.
+  - [ ] Spotlight and pin, gallery and speaker layouts.
+  - [ ] Present and give or take control.
+- [ ] **Calls:**
+  - [ ] 1:1 and group VoIP calls.
+  - [ ] Call history, voicemail.
+  - [ ] Transfer and hold.
+  - [ ] PSTN dial-out and dial-in, if your tenant has Teams Phone.
+- [ ] **Devices:** choose microphone, speaker and camera; headset media keys; test call.
+- [ ] **Apps and tabs:** Planner, Wiki and OneNote tabs, plus other third-party tabs, rendered in an embedded webview. They are web apps in the official client too, so this is exact parity.
+- [ ] **Settings:** theme (light, dark, high contrast), language, start on login, privacy (read receipts toggle), keyboard shortcuts identical to Teams.
+
+## Steps
+
+### Phase 1: chat (macOS)
+- [x] **M0 Bootstrap** (done 2026-10-30)
+- `git init`, create the workspace skeleton, `.gitignore`, `plan.md`, `progress.md`.
+- Check that gpui builds on this Mac (it needs the full Xcode toolchain and Metal).
+- Verify: `cargo build` passes and a gpui "hello" window opens.
+
+- [x] **M1 Auth spike (go/no-go)** (done 2026-10-30: GO)
+- Use a wry webview window to open the `authorize` URL for client `1fec8e78`.
+- Catch the navigation to `.../nativeclient?code=` and exchange the code for tokens.
+- Store the refresh token in the Keychain. Mint tokens for each audience. Call authz to get the skypetoken and `regionGtms`.
+- Add device-code login as the fallback.
+- Verify: `probe whoami` prints your name, tenant, chat host and skypetoken expiry. Restarting the probe reuses the stored refresh token without logging in again.
+
+- [ ] **M2 Read chat**
+- Conversation list with paging.
+- Message history.
+- Teams and channels from CSA.
+- Batched profile lookups.
+- SQLite cache with incremental sync.
+- Verify: `probe chats` and `probe history <id>` match what the web client shows.
+
+- [ ] **M3 GUI shell**
+- A Teams-like layout:
+  - left rail: Activity, Chat, Teams, Calendar
+  - list pane: chats, or teams with their channels
+  - conversation pane
+- Message rendering covers a subset of Teams' HTML: bold, italics, links, code blocks, quotes, mentions, emoji, and inline AMS images fetched with the skypetoken.
+- Avatars, timestamps and unread markers.
+- Verify: you can browse all your chats and channels in the app, and it's compared side by side with Teams screenshots.
+
+- [ ] **M4 Real-time**
+- Trouter connect, registrar registration, push handling and acknowledgements.
+- Reconnect with backoff, and re-register after skypetoken renewal.
+- On `message_loss`, catch up over REST.
+- Verify: messages sent from your phone appear in the app within about 1 s, and the app survives sleep and a network change.
+
+- [ ] **M5 Compose**
+- Send rich text, edit, delete, reactions, @mentions, typing indicators, mark as read, reply in channel threads, paste images (AMS upload).
+- Verify: each action shows up correctly in the official client.
+
+- [ ] **M6 Presence and notifications**
+- Get and set presence, subscribe to presence changes.
+- Native macOS notifications, unread counts, dock badge.
+- Verify: your presence changes are visible to a colleague, and a new message raises a notification.
+
+- [ ] **M7 Complete the non-call features**
+- Activity feed.
+- Search: messages, people and files.
+- Files: OneDrive and SharePoint browsing, upload, previews.
+- Calendar: views, create, edit and RSVP.
+- People: profile cards, org chart.
+- Chat management: pin, mute, hide, forward, save.
+- Adaptive Cards rendering.
+- Tabs in an embedded webview.
+- Status message, out-of-office.
+- Settings, keyboard shortcuts.
+- Multi-account and guest tenants.
+- A signed `.app` bundle.
+- Verify:
+  - Every chat, channel, file, calendar and people item on the parity checklist is ticked after a side-by-side check with the official client.
+  - Benchmark: idle RAM and CPU against official Teams, recorded in `progress.md`.
+  - **Milestone: you use the app daily for all non-call work.**
+
+### Phase 2: meetings and screenshare (macOS)
+- [ ] **M8 Call recon**
+- Capture a meeting join and a screenshare from the web client: HAR, Trouter frames, and a `chrome://webrtc-internals` dump.
+- Then capture the same with mitmproxy against the desktop app.
+- Document the signaling sequence in `docs/calling.md`.
+
+- [ ] **M9 Signaling**
+- Conversation and call-controller messages: join, roster, admit, mute and hang-up.
+- Verify: our client shows up in a meeting's roster, with no media yet.
+
+- [ ] **M10 Media transport**
+- ICE, SDES and DTLS SRTP, RTP and RTCP, including Microsoft's extensions.
+- Evaluate `str0m` (sans-IO WebRTC in Rust) and extend it, or build on the `webrtc-rs` components.
+
+- [ ] **M11 Audio and video in**
+- Audio: Opus through `cpal`, with echo cancellation.
+- Video in: H.264 decoded with VideoToolbox and rendered as gpui video tiles.
+
+- [ ] **M12 Screenshare out (the main goal)**
+- Capture with ScreenCaptureKit: one window or display, downscaled on the GPU, at an adaptive 5–30 fps.
+- Encode with VideoToolbox hardware H.264, only sending frames that changed.
+- Verify: share a 4K or Retina screen for 60 s, measuring CPU, energy impact and RAM against official Teams sharing the same content. The numbers go in `progress.md`.
+
+- [ ] **M13 Full meeting and calling parity**
+- Meeting features:
+  - Pre-join screen, lobby and admit.
+  - Roster actions, raise hand, reactions, meeting chat.
+  - Layouts, spotlight and pin.
+  - Captions, recording and transcription controls, breakout rooms, PowerPoint Live viewing.
+  - Give or take control.
+  - Background blur and replace (Apple Vision or Core ML segmentation on macOS).
+- Calls:
+  - 1:1 and group calls, incoming call UI, call history, voicemail.
+  - Hold and transfer, plus PSTN if your tenant has it.
+- Devices: device selection, test call, headset keys.
+- Verify:
+  - Every remaining parity checklist item is ticked.
+  - **Milestone: official Teams is uninstalled from your Mac.**
+
+### Phase 3: other platforms
+For each platform, the verify step is the full parity checklist passing on that OS.
+
+- [ ] **M14 Linux**
+- Screen capture with the PipeWire and xdg portal.
+- Hardware encoding with VA-API.
+- Secret Service for token storage.
+
+- [ ] **M15 Windows**
+- Screen capture with Windows.Graphics.Capture.
+- Hardware encoding with Media Foundation.
+- Credential Manager for token storage.
+
+### Later
+- Choose a license and publish on GitHub.
+- Set up CI builds for all three platforms.
+
+## What I need from you
+1. **HAR capture now:**
+   - Open Chrome in incognito with DevTools open: Network tab, "Preserve log" ticked, "Disable cache" ticked.
+   - Log in at teams.microsoft.com.
+   - Open a 1:1 chat, a group chat and a channel. Send a message, react to one, paste an image, and change your presence.
+   - Save the HAR file into `msteams-rework/captures/`. It contains your tokens; it stays local, is gitignored, and will never be committed or sent anywhere.
+   - Chrome HAR files include websocket frames, so this also covers Trouter.
+2. **Device management:** is your Mac managed by Intune or Company Portal, and does your company require a compliant device to use Teams? This decides whether the M1 login can work.
+3. **Screenshots** of the official Teams views (chat list, a conversation, teams and channels, calendar) as the visual reference. These are needed for M3, not immediately.
+4. Burp or mitmproxy is **not needed yet**. It comes in at M8.
+
+## Verification approach
+- Every milestone has a concrete check, listed above. It is run, and the result is logged in `progress.md`.
+- `teams-core` gets unit tests built from anonymised fixtures taken from your HAR files: message parsing, HTML conversion, Trouter frame codec, token-expiry logic.
+- Every API feature is exercised by `tools/probe` against your real account before it's wired into the GUI.
+- Before/after resource benchmarks use `top`/`powermetrics` and Activity Monitor's Energy tab: idle chat in M7, screenshare in M12.

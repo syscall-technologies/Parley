@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["crates/teams-core", "app", "tools/probe"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "Apache-2.0 OR MIT" # TBD before open-sourcing
+
+[workspace.dependencies]
+teams-core = { path = "crates/teams-core" }
+# gpui-component pins this gpui snapshot; keep them in lockstep.
+gpui = { package = "gpui-pre", version = "=0.3.10" }
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.10", features = ["font-kit"] }
+gpui-component = "0.8.1"

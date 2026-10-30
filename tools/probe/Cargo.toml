@@ -1,0 +1,13 @@
+[package]
+name = "probe"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+env_logger = "0.11.11"
+tao = "0.37.2"
+teams-core.workspace = true
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
+wry = "0.57.1"
