@@ -52,9 +52,18 @@ pub struct Reaction {
 pub const QUICK_REACTIONS: [(&str, &str); 6] =
     [("like", "👍"), ("heart", "❤️"), ("laugh", "😆"), ("surprised", "😮"), ("sad", "😢"), ("angry", "😡")];
 
-/// Emoji for a reaction key (unknown/custom keys fall back to the key itself).
-pub fn reaction_emoji(key: &str) -> &str {
-    QUICK_REACTIONS.iter().find(|(k, _)| *k == key).map(|(_, e)| *e).unwrap_or(key)
+/// Emoji for a reaction key. Besides the classic names (`like`, `heart`…), Teams
+/// encodes any emoji as its code points in hex followed by a name, e.g.
+/// `2795_heavyplussign` or `1f469_200d_1f4bb_womantechnologist`.
+pub fn reaction_emoji(key: &str) -> String {
+    if let Some((_, e)) = QUICK_REACTIONS.iter().find(|(k, _)| *k == key) {
+        return (*e).to_string();
+    }
+    let emoji: String = key
+        .split('_')
+        .map_while(|part| u32::from_str_radix(part, 16).ok().filter(|_| part.len() >= 2).and_then(char::from_u32))
+        .collect();
+    if emoji.is_empty() { key.to_string() } else { emoji }
 }
 
 impl Message {
@@ -403,6 +412,14 @@ mod tests {
         assert_eq!(m.reactions("me"), vec![Reaction { key: "like".into(), count: 2, mine: true }]);
         let s = Message { properties: serde_json::json!({"emotions": r#"[{"key":"laugh","users":[{"mri":"8:orgid:y"}]}]"#}), ..Default::default() };
         assert_eq!(s.reactions("me"), vec![Reaction { key: "laugh".into(), count: 1, mine: false }]);
+    }
+
+    #[test]
+    fn reaction_keys_to_emoji() {
+        assert_eq!(reaction_emoji("like"), "👍");
+        assert_eq!(reaction_emoji("2795_heavyplussign"), "➕");
+        assert_eq!(reaction_emoji("1f469_200d_1f4bb_womantechnologist"), "👩‍💻");
+        assert_eq!(reaction_emoji("smilebaby"), "smilebaby");
     }
 
     #[test]

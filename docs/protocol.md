@@ -142,3 +142,21 @@ Other endpoints seen: `PUT me/endpoints/`, `POST presence/getpresence/`, `POST p
 - **Channel reply:** `POST …/conversations/{urlencoded "conv;messageid=root"}/messages`. Replies carry `rootMessageId`.
 - **Mentions:** in the content, `<span itemtype="http://schema.skype.com/Mention" itemscope itemid="{i}">Name</span>`. In the properties, `"mentions"` is a JSON string of `[{"@type":"http://schema.skype.com/Mention","itemid":i,"mri":…,"mentionType":"person"|"channel","displayName":…}]`.
 - **AMS upload** (`POST {amsV2}/v1/objects/`, then `PUT …/content/imgpsh`) needs `x-ms-client-version` (with the web client's platform id `1415`), `ms-cv`, `x-ms-migration`, `x-ms-test-user` and a browser User-Agent. Without them the response is 400 "platform id could not be created".
+
+## Presence (UPS, verified in M6)
+- Base `regionGtms.presenceUPS` (`https://teams.microsoft.com/ups/{geo}`). Headers:
+  - `Authorization: Bearer <presence.teams.microsoft.com token>`, `x-skypetoken`
+  - `x-ms-client-user-agent: Teams-V2-Web`, `x-ms-client-type: cdlworker`
+  - `x-ms-endpoint-id: <epid>`, `x-ms-client-version: 1415/…`, `x-ms-client-caller`, `x-ms-correlation-id`
+- `PUT /v1/me/endpoints/` with `{"id":<epid>,"availability":"Available","activity":"Available","activityReporting":"Transport","deviceType":"Desktop"}`: reports this endpoint as active, or away.
+- `PUT /v1/me/forceavailability/` with `{"availability":"Busy"|"DoNotDisturb"|"BeRightBack"|"Away"|"Offline"|"Available"}`: sets your status. `DELETE` the same path resets it.
+- `POST /v1/presence/getpresence/` with `[{"mri":…,"source":"ups"}]`.
+- `POST /v1/pubsub/subscriptions/{epid}` with `{"trouterUri":"{surl}unifiedPresenceService","shouldPurgePreviousSubscriptions":bool,"subscriptionsToAdd":[{"mri":…,"source":"ups"}],"subscriptionsToRemove":[]}`.
+  - A snapshot arrives right away as a Trouter push to `/v4/f/…/unifiedPresenceService`.
+  - Body: `{"presence":[{"mri","etag","source","presence":{"availability","activity","lastActiveTime","calendarData":{"isOutOfOffice"},"deviceType",…}}],"isSnapshot":bool}`.
+
+## Chat list folders (CSA)
+- The `conversationFolders.conversationFolders[]` field in the CSA `teams/users/me` response has `{name, folderType: Favorites|RecentChats|TeamsAndChannels|…, sortType, conversationFolderItems:[{conversationId, threadType: chat|meeting|topic|space|streamofnotes}]}`.
+  - Favorites holds the pinned items in the user's order.
+  - RecentChats has no items: it is dynamic and means every chat by recency.
+- CSA's `hidden` flag is set on every 1:1 chat, so it isn't the chat-list visibility the new client uses.

@@ -30,9 +30,9 @@ const REGISTRATION_TTL_SECS: u64 = 3600;
 
 #[derive(Debug, Clone)]
 pub enum Event {
-    /// Socket up and registered. Anything may have been missed while it was down:
-    /// resync over REST.
-    Connected,
+    /// Socket up and registered (`surl` is our push address, used for presence
+    /// subscriptions). Anything may have been missed while it was down: resync over REST.
+    Connected { surl: String },
     /// The server dropped pushes for us: resync over REST.
     MessageLoss,
     /// A pushed resource, e.g. `NewMessage`, `MessageUpdate`, `ConversationUpdate`.
@@ -40,18 +40,34 @@ pub enum Event {
     Disconnected(String),
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// A pushed request. `path` tells the service apart: `…/messaging` carries
+/// `EventMessage`s (see [`Push::resource_type`]), `…/unifiedPresenceService` presence.
+#[derive(Debug, Clone)]
 pub struct Push {
-    #[serde(default)]
+    pub path: String,
+    pub body: Value,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EventMessage {
     pub resource_type: String,
-    #[serde(default)]
     pub resource_link: String,
-    #[serde(default)]
     pub resource: Value,
 }
 
 impl Push {
+    pub fn is_presence(&self) -> bool {
+        self.path.ends_with("unifiedPresenceService")
+    }
+
+    /// The `EventMessage` of a messaging push.
+    pub fn event(&self) -> Option<EventMessage> {
+        serde_json::from_value(self.body.clone()).ok()
+    }
+}
+
+impl EventMessage {
     /// Conversation id for message/conversation events (`…/conversations/{id}/…`).
     pub fn conversation_id(&self) -> Option<String> {
         let link = self.resource.get("conversationLink").and_then(Value::as_str).unwrap_or(&self.resource_link);
@@ -61,8 +77,8 @@ impl Push {
 }
 
 /// Runs forever: connects, forwards events, reconnects with backoff.
-pub async fn run(session: Arc<Session>, events: mpsc::UnboundedSender<Event>) {
-    let epid = uuid_v4();
+/// `epid` identifies this client endpoint (also used by presence).
+pub async fn run(session: Arc<Session>, epid: String, events: mpsc::UnboundedSender<Event>) {
     let mut backoff = Duration::from_secs(1);
     let mut con_num = 0u32;
     loop {
@@ -140,7 +156,7 @@ async fn connection(session: &Session, epid: &str, con_num: u32, events: &mpsc::
                             let surl = args.get(0).and_then(|a| a.get("surl")).and_then(Value::as_str)
                                 .ok_or(Error::Other("trouter.connected without surl".into()))?;
                             register(session, &registrar, epid, surl).await?;
-                            let _ = events.send(Event::Connected);
+                            let _ = events.send(Event::Connected { surl: surl.to_string() });
                         }
                         "trouter.message_loss" => {
                             let ack = json!({"name": "trouter.processed_message_loss", "args": args});
@@ -151,10 +167,11 @@ async fn connection(session: &Session, epid: &str, con_num: u32, events: &mpsc::
                     },
                     Frame::Request(req) => {
                         send(&mut tx, format!("3:::{}", ack(&req))).await?;
+                        let path = req.get("url").and_then(Value::as_str).unwrap_or("").to_string();
                         let body = req.get("body").and_then(Value::as_str).unwrap_or("");
-                        match serde_json::from_str::<Push>(body) {
-                            Ok(push) => { let _ = events.send(Event::Push(push)); }
-                            Err(e) => log::debug!("trouter: unparsed push ({e})"),
+                        match serde_json::from_str::<Value>(body) {
+                            Ok(body) => { let _ = events.send(Event::Push(Push { path, body })); }
+                            Err(e) => log::debug!("trouter: non-JSON push on {path} ({e})"),
                         }
                     }
                     Frame::Disconnect => return Err(Error::Other("server disconnect".into())),
@@ -308,12 +325,15 @@ mod tests {
         let body = r#"{"time":"t","type":"EventMessage","resourceType":"NewMessage",
             "resourceLink":"https://de.ng.msg.teams.microsoft.com/v1/users/ME/conversations/19:abc@thread.v2/messages/123",
             "resource":{"id":"123","messagetype":"RichText/Html"}}"#;
-        let p: Push = serde_json::from_str(body).unwrap();
-        assert_eq!(p.resource_type, "NewMessage");
-        assert_eq!(p.conversation_id().as_deref(), Some("19:abc@thread.v2"));
+        let p = Push { path: "/v4/f/x/messaging".into(), body: serde_json::from_str(body).unwrap() };
+        assert!(!p.is_presence());
+        let e = p.event().unwrap();
+        assert_eq!(e.resource_type, "NewMessage");
+        assert_eq!(e.conversation_id().as_deref(), Some("19:abc@thread.v2"));
         let channel = r#"{"resourceType":"NewMessage","resource":{"conversationLink":"https://x/v1/users/ME/conversations/19:c@thread.tacv2;messageid=1"}}"#;
-        let p: Push = serde_json::from_str(channel).unwrap();
-        assert_eq!(p.conversation_id().as_deref(), Some("19:c@thread.tacv2"));
+        let e: EventMessage = serde_json::from_str(channel).unwrap();
+        assert_eq!(e.conversation_id().as_deref(), Some("19:c@thread.tacv2"));
+        assert!(Push { path: "/v4/f/x/unifiedPresenceService".into(), body: Value::Null }.is_presence());
     }
 
     #[test]

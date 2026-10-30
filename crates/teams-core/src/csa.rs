@@ -11,6 +11,56 @@ pub struct Sidebar {
     pub teams: Vec<Team>,
     #[serde(deserialize_with = "crate::de::null_default")]
     pub chats: Vec<Chat>,
+    /// New Teams' chat list layout: a Favorites folder (pinned items, user order)
+    /// plus dynamic folders (RecentChats = every chat by recency).
+    pub conversation_folders: Option<ConversationFolders>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ConversationFolders {
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub conversation_folders: Vec<Folder>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Folder {
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub name: String,
+    /// `Favorites`, `RecentChats`, `TeamsAndChannels`, or a custom folder.
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub folder_type: String,
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub conversation_folder_items: Vec<FolderItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FolderItem {
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub conversation_id: String,
+    /// `chat`, `meeting`, `topic` (channel), `space` (team), `streamofnotes` (notes to self).
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub thread_type: String,
+}
+
+impl Sidebar {
+    /// Pinned items, in the user's order.
+    pub fn favorites(&self) -> &[FolderItem] {
+        self.conversation_folders
+            .as_ref()
+            .and_then(|f| f.conversation_folders.iter().find(|f| f.folder_type == "Favorites"))
+            .map(|f| f.conversation_folder_items.as_slice())
+            .unwrap_or_default()
+    }
+
+    /// (team, channel) for a channel id, or a team's id (its General channel).
+    pub fn channel(&self, id: &str) -> Option<(&Team, &Channel)> {
+        self.teams.iter().find_map(|t| {
+            t.channels.iter().find(|c| c.id == id).or_else(|| (t.id == id).then(|| t.channels.iter().find(|c| c.is_general)).flatten()).map(|c| (t, c))
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -131,7 +181,26 @@ mod tests {
         }"#;
         let sb: Sidebar = serde_json::from_str(json).unwrap();
         assert_eq!(sb.teams[0].channels[0].display_name, "General");
+        assert!(sb.favorites().is_empty());
         assert!(!sb.chats[0].is_muted);
         assert_eq!(sb.chats[0].last_message.as_ref().unwrap().content, "");
+    }
+
+    #[test]
+    fn favorites_folder_and_channel_lookup() {
+        let json = r#"{"teams":[{"id":"19:team@thread.tacv2","displayName":"T","channels":[
+                {"id":"19:team@thread.tacv2","displayName":"General","isGeneral":true},
+                {"id":"19:c@thread.tacv2","displayName":"Ops"}]}],
+            "chats":[],
+            "conversationFolders":{"conversationFolders":[
+                {"name":"Favorites","folderType":"Favorites","conversationFolderItems":[
+                    {"conversationId":"48:notes","threadType":"streamofnotes"},
+                    {"conversationId":"19:c@thread.tacv2","threadType":"topic"}]},
+                {"name":"RecentChats","folderType":"RecentChats","conversationFolderItems":[]}]}}"#;
+        let sb: Sidebar = serde_json::from_str(json).unwrap();
+        let fav: Vec<_> = sb.favorites().iter().map(|i| i.thread_type.as_str()).collect();
+        assert_eq!(fav, ["streamofnotes", "topic"]);
+        assert_eq!(sb.channel("19:c@thread.tacv2").unwrap().1.display_name, "Ops");
+        assert_eq!(sb.channel("19:team@thread.tacv2").unwrap().1.display_name, "General");
     }
 }

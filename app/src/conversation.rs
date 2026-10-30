@@ -57,6 +57,8 @@ pub struct ConversationView {
     /// "Name is typing…", cleared by ClearTyping or after a few seconds.
     typing: Option<(SharedString, Instant)>,
     composer: Option<Entity<Composer>>,
+    /// e.g. the other person's status in a 1:1 chat.
+    subtitle: Option<SharedString>,
     last_read: Option<String>,
     error: Option<SharedString>,
 }
@@ -92,6 +94,7 @@ impl ConversationView {
             hovered: None,
             typing: None,
             composer: None,
+            subtitle: None,
             last_read: None,
             error: None,
         };
@@ -144,6 +147,13 @@ impl ConversationView {
             });
         })
         .detach();
+    }
+
+    pub fn set_subtitle(&mut self, subtitle: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.subtitle != subtitle {
+            self.subtitle = subtitle;
+            cx.notify();
+        }
     }
 
     /// Called when content changed height (e.g. an image finished loading).
@@ -549,7 +559,8 @@ impl Render for ConversationView {
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.background)
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
+            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
+            .children(self.subtitle.clone().map(|s| div().flex_none().text_xs().text_color(theme.muted_foreground).child(s)))
             .children(self.typing.as_ref().map(|(t, _)| {
                 div().text_xs().italic().text_color(theme.muted_foreground).child(t.clone())
             }));

@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use gpui::{Image, ImageFormat, ImageSource};
 use teams_core::chat::{self, Message};
 use teams_core::csa::Sidebar;
+use teams_core::presence::{self, Availability, PresenceBatch};
 use teams_core::trouter::{self, Event};
 use teams_core::{Session, ams};
 use teams_store::{Store, sync};
@@ -28,6 +29,11 @@ pub struct Backend {
     store: Arc<Mutex<Store>>,
     /// Our user's object id (without the `8:orgid:` prefix).
     pub me: String,
+    pub my_name: String,
+    /// This client's endpoint id (Trouter registration and presence).
+    epid: String,
+    /// Our Trouter push address, once connected (presence subscriptions go there).
+    surl: Arc<Mutex<Option<String>>>,
     images: Arc<ImageCache>,
 }
 
@@ -65,6 +71,10 @@ pub enum UiEvent {
     /// Pushes may have been missed or a chat appeared/changed: resync over REST.
     Resync,
     Online(bool),
+    /// Other people's presence changed: (mri, availability, activity).
+    Presence(Vec<(String, Availability, String)>),
+    /// Our own presence (after connecting or changing status).
+    MyPresence(Availability, String),
 }
 
 /// Sidebar plus display names of chat members (`mri` → name).
@@ -78,11 +88,21 @@ impl Backend {
     /// `image_ready` is signalled whenever a downloaded image becomes available.
     pub fn new(session: Session, image_ready: mpsc::UnboundedSender<()>) -> Result<Arc<Self>> {
         let rt = Runtime::new().map_err(|e| e.to_string())?;
-        let me = rt.block_on(session.account()).oid;
+        let account = rt.block_on(session.account());
+        let (me, my_name) = (account.oid, account.name);
         let store = Store::open(&teams_store::default_path()).map_err(|e| e.to_string())?;
         let session = Arc::new(session);
         let images = Arc::new(ImageCache::new(session.clone(), rt.handle().clone(), image_ready));
-        Ok(Arc::new(Self { rt, session, store: Arc::new(Mutex::new(store)), me, images }))
+        Ok(Arc::new(Self {
+            rt,
+            session,
+            store: Arc::new(Mutex::new(store)),
+            me,
+            my_name,
+            epid: trouter::uuid_v4(),
+            surl: Arc::default(),
+            images,
+        }))
     }
 
     fn spawn<F, T>(&self, f: F) -> JoinHandle<T>
@@ -164,17 +184,35 @@ impl Backend {
     pub fn start_realtime(&self) -> mpsc::UnboundedReceiver<UiEvent> {
         let (ui_tx, ui_rx) = mpsc::unbounded_channel();
         let (tr_tx, mut tr_rx) = mpsc::unbounded_channel();
-        self.spawn(trouter::run(self.session.clone(), tr_tx));
-        let store = self.store.clone();
+        self.spawn(trouter::run(self.session.clone(), self.epid.clone(), tr_tx));
+        let (store, session, epid, surl_slot, me) =
+            (self.store.clone(), self.session.clone(), self.epid.clone(), self.surl.clone(), self.me.clone());
         self.spawn(async move {
             while let Some(event) = tr_rx.recv().await {
                 let ui = match event {
-                    Event::Connected => {
+                    Event::Connected { surl } => {
+                        *surl_slot.lock().unwrap() = Some(surl.clone());
                         let _ = ui_tx.send(UiEvent::Online(true));
+                        tokio::spawn(setup_presence(session.clone(), store.clone(), epid.clone(), surl, me.clone(), ui_tx.clone()));
                         UiEvent::Resync
                     }
                     Event::MessageLoss => UiEvent::Resync,
                     Event::Disconnected(_) => UiEvent::Online(false),
+                    Event::Push(push) if push.is_presence() => {
+                        let batch: PresenceBatch = serde_json::from_value(push.body).unwrap_or_default();
+                        let mut others = Vec::new();
+                        for u in batch.presence {
+                            if u.mri.ends_with(&me) {
+                                let _ = ui_tx.send(UiEvent::MyPresence(u.presence.availability, u.presence.activity));
+                            } else {
+                                others.push((u.mri, u.presence.availability, u.presence.activity));
+                            }
+                        }
+                        if others.is_empty() {
+                            continue;
+                        }
+                        UiEvent::Presence(others)
+                    }
                     Event::Push(push) => match handle_push(&store, push).await {
                         Some(ui) => ui,
                         None => continue,
@@ -186,6 +224,37 @@ impl Backend {
             }
         });
         ui_rx
+    }
+
+    /// Sets the status picked by the user (`None` = reset to automatic), then reads it back.
+    pub fn set_status(&self, status: Option<Availability>) -> JoinHandle<Result<(Availability, String)>> {
+        let (session, epid, me) = (self.session.clone(), self.epid.clone(), self.me.clone());
+        self.spawn(async move {
+            presence::force_availability(&session, &epid, status).await.map_err(|e| e.to_string())?;
+            own_presence(&session, &epid, &me).await
+        })
+    }
+
+    /// Reports whether the user is at the keyboard (Teams turns this into Away after a while).
+    pub fn report_idle(&self, idle: bool) {
+        let (session, epid) = (self.session.clone(), self.epid.clone());
+        self.spawn(async move {
+            let (a, activity) = if idle { (Availability::Away, "Away") } else { (Availability::Available, "Available") };
+            if let Err(e) = presence::report_endpoint(&session, &epid, a, activity).await {
+                log::warn!("presence report: {e}");
+            }
+        });
+    }
+
+    /// Subscribes to presence of someone not covered yet (e.g. a new chat partner).
+    pub fn watch_presence(&self, mris: Vec<String>) {
+        let Some(surl) = self.surl.lock().unwrap().clone() else { return };
+        let (session, epid) = (self.session.clone(), self.epid.clone());
+        self.spawn(async move {
+            if let Err(e) = presence::subscribe(&session, &epid, &surl, &mris, false).await {
+                log::warn!("presence subscribe: {e}");
+            }
+        });
     }
 
     pub fn images(&self) -> Arc<ImageCache> {
@@ -249,7 +318,46 @@ fn display_size(w: u32, h: u32) -> (u32, u32) {
     if h <= MAX_H || h == 0 { (w, h) } else { (w * MAX_H / h, MAX_H) }
 }
 
+/// After (re)connecting: announce this endpoint, subscribe to chat members' presence,
+/// and read our own status.
+async fn setup_presence(
+    session: Arc<Session>,
+    store: Arc<Mutex<Store>>,
+    epid: String,
+    surl: String,
+    me: String,
+    ui_tx: mpsc::UnboundedSender<UiEvent>,
+) {
+    if let Err(e) = presence::report_endpoint(&session, &epid, Availability::Available, "Available").await {
+        log::warn!("presence endpoint: {e}");
+    }
+    let mut people: Vec<String> = {
+        let store = store.lock().unwrap();
+        let chats = store.sidebar().ok().flatten().map(|s| s.chats).unwrap_or_default();
+        chats.into_iter().flat_map(|c| c.members).map(|m| m.mri).filter(|m| m.starts_with("8:") && !m.ends_with(&me)).collect()
+    };
+    people.sort();
+    people.dedup();
+    if let Err(e) = presence::subscribe(&session, &epid, &surl, &people, true).await {
+        log::warn!("presence subscribe: {e}");
+    }
+    match own_presence(&session, &epid, &me).await {
+        Ok((a, activity)) => {
+            let _ = ui_tx.send(UiEvent::MyPresence(a, activity));
+        }
+        Err(e) => log::warn!("own presence: {e}"),
+    }
+}
+
+async fn own_presence(session: &Session, epid: &str, me: &str) -> Result<(Availability, String)> {
+    let mri = format!("8:orgid:{me}");
+    let list = presence::get(session, epid, &[mri]).await.map_err(|e| e.to_string())?;
+    let p = list.into_iter().next().map(|u| u.presence).unwrap_or_default();
+    Ok((p.availability, p.activity))
+}
+
 async fn handle_push(store: &Mutex<Store>, push: trouter::Push) -> Option<UiEvent> {
+    let push = push.event()?;
     match push.resource_type.as_str() {
         "NewMessage" | "MessageUpdate" => {
             let conv = push.conversation_id()?;

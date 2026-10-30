@@ -2,6 +2,34 @@
 
 Newest first. Every session ends with an entry here. Milestone checkboxes are in `plan.md`.
 
+## 2026-10-30 (night 3): M6 presence and notifications (checks deferred)
+
+### Done
+- `teams-core::presence` (UPS through `regionGtms.presenceUPS`, with Bearer `presence.teams.microsoft.com` plus `x-skypetoken` and the web client's `x-ms-*` headers):
+  - `report_endpoint` (`PUT me/endpoints/`)
+  - `force_availability` (`PUT`/`DELETE me/forceavailability/`)
+  - `get` (`POST presence/getpresence/`)
+  - `subscribe` (`POST pubsub/subscriptions/{epid}` with `trouterUri = {surl}unifiedPresenceService`, batches of 100)
+  - The `Availability` enum maps unknown values to `PresenceUnknown`.
+  - Tests.
+- Trouter now exposes `Connected { surl }` and pushes as `{path, body}`. Presence pushes arrive on `…/unifiedPresenceService` with a `{"presence":[…]}` body.
+- **Verified live:** reading your own presence; setting it to the same value (DND, so nothing changed for colleagues); subscribing to 51 one-to-one partners gave a snapshot push within about 0.5 s, with rich activities (InACall, InAMeeting, Presenting, OutOfOffice, OffWork…).
+- App:
+  - Presence dots on 1:1 chats in Teams' colours (purple for out of office).
+  - The 1:1 conversation header shows status text, e.g. "Do not disturb · Presenting".
+  - Your avatar and dot at the top of the rail open a status menu: Available, Busy, Do not disturb, Be right back, Away, Appear offline, Reset.
+  - Auto-Away: system idle of 5 minutes or more is reported through `me/endpoints`, checked every 30 s using CoreGraphics idle time.
+  - New chats are subscribed for presence after each sync.
+  - Notifications: native macOS (`UNUserNotificationCenter` via gpui), tagged by conversation; clicking one opens the chat.
+    - Skipped for your own messages, edits, muted chats, while on Do not disturb, and for the chat you're looking at.
+    - Opening a chat dismisses its notification.
+  - Dock badge: the number of unread, non-muted chats (AppKit `NSDockTile`).
+  - `scripts/bundle-macos.sh [debug|release]` builds `target/<p>/msteams.app` (bundle id `dev.msteams-rework.app`, ad-hoc signed). Notifications need a bundle.
+- **Chat list rebuilt the new-Teams way:**
+  - **Favorites** (CSA `conversationFolders`, user order: chats, meetings, channels, teams, notes to self) then **Chats** (everything else, by recency). Favorites keep their place when new messages arrive.
+  - **Bug fixed:** we used to drop every chat flagged `hidden`, but CSA flags **all** 1:1 chats as hidden, so no 1:1 chat was shown. There's an open question about 38 old hidden group chats; see Deferred checks.
+- Reaction keys like `2795_heavyplussign` or `1f469_200d_1f4bb_…` are decoded to emoji (➕, 👩‍💻).
+
 ## 2026-10-30 (night 2): M5 compose implemented (UI checks deferred)
 
 ### Done

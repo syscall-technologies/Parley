@@ -1,24 +1,31 @@
 //! Main window: sign-in gate, left rail, list pane and conversation pane.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px, uniform_list,
+    AnyElement, App, Context, Div, Entity, FontWeight, Hsla, ListAlignment, ListState, SharedString, SystemNotification,
+    Window, div, list, prelude::*, px, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::{ActiveTheme, Disableable, Icon, Sizable, avatar::Avatar};
 use gpui_kit_assets::IconName;
 use teams_core::Session;
 use teams_core::csa::Chat;
+use teams_core::presence::{self, Availability};
 use teams_core::session::http_client;
 use tokio::sync::mpsc;
 
 use crate::backend::{Backend, SidebarData, UiEvent};
 use crate::conversation::{ConversationView, format_time};
+use crate::platform;
 use crate::stats::StatsView;
 
 const CHAT_ROW_HEIGHT: f32 = 64.;
+/// Like Teams: no input for this long reports you as Away.
+const IDLE_AFTER_SECS: f64 = 5. * 60.;
+const IDLE_CHECK_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -39,13 +46,29 @@ struct ChatRow {
     preview: SharedString,
     time: SharedString,
     unread: bool,
+    muted: bool,
+    /// The other person in a 1:1 chat (for the presence dot).
+    partner: Option<String>,
+    /// Pinned in Teams' Favorites (keeps its place; doesn't jump to the top).
+    favorite: bool,
+    /// Title for the conversation pane (channels: "Team › Channel").
+    title: SharedString,
+}
+
+/// Chat list entries: section headers and rows (index into `Shell::chats`).
+enum ListItem {
+    Header(&'static str),
+    Row(usize),
 }
 
 pub struct Shell {
     state: State,
     tab: Tab,
     data: Option<SidebarData>,
+    /// Favorites first (user order), then other chats by recency.
     chats: Vec<ChatRow>,
+    list_items: Vec<ListItem>,
+    chat_list: ListState,
     expanded_teams: HashSet<String>,
     conversation: Option<Entity<ConversationView>>,
     syncing: bool,
@@ -54,6 +77,11 @@ pub struct Shell {
     online: bool,
     status: Option<SharedString>,
     stats: Entity<StatsView>,
+    /// Other people's presence by MRI: (availability, activity).
+    presence: HashMap<String, (Availability, String)>,
+    my_presence: Option<(Availability, String)>,
+    status_menu_open: bool,
+    idle: bool,
 }
 
 impl Shell {
@@ -63,6 +91,8 @@ impl Shell {
             tab: Tab::Chat,
             data: None,
             chats: Vec::new(),
+            list_items: Vec::new(),
+            chat_list: ListState::new(0, ListAlignment::Top, px(600.)),
             expanded_teams: HashSet::new(),
             conversation: None,
             syncing: false,
@@ -70,7 +100,23 @@ impl Shell {
             online: false,
             status: None,
             stats: cx.new(StatsView::new),
+            presence: HashMap::new(),
+            my_presence: None,
+            status_menu_open: false,
+            idle: false,
         };
+        // Clicking a notification opens its chat (the tag is the conversation id).
+        let weak = cx.entity().downgrade();
+        cx.on_system_notification_response(move |response, cx| {
+            cx.activate(true);
+            if let Some(shell) = weak.upgrade() {
+                shell.update(cx, |shell, cx| {
+                    shell.tab = Tab::Chat;
+                    let title = shell.chats.iter().find(|r| r.id == *response.tag).map(|r| r.name.clone()).unwrap_or_default();
+                    shell.open(response.tag.to_string(), title, cx);
+                });
+            }
+        });
         match Session::restore(http_client()) {
             Ok(session) => shell.start(session, cx),
             Err(teams_core::Error::NotLoggedIn) => {}
@@ -115,6 +161,33 @@ impl Shell {
             }
         })
         .detach();
+        // Auto-away: report idle/active to the presence service when it changes.
+        let idle_backend = backend.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(IDLE_CHECK_EVERY).await;
+                let idle = platform::idle_seconds() >= IDLE_AFTER_SECS;
+                let alive = this.update(cx, |shell, _| {
+                    if shell.idle != idle {
+                        shell.idle = idle;
+                        idle_backend.report_idle(idle);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // Dev aid: post one notification at startup to check bundle/permission plumbing.
+        if std::env::var_os("MSTEAMS_DEBUG_NOTIFY").is_some() {
+            cx.show_system_notification(SystemNotification {
+                tag: "48:notes".into(),
+                title: "msteams".into(),
+                body: "Notifications are working.".into(),
+                actions: Vec::new(),
+            });
+        }
         self.state = State::Ready(backend);
         // Dev aid for screenshots/tests: open the n-th chat (or a conversation id) at startup.
         if let Ok(target) = std::env::var("MSTEAMS_DEBUG_OPEN") {
@@ -125,7 +198,10 @@ impl Shell {
                         self.open(id, name, cx);
                     }
                 }
-                Err(_) => self.open(target.clone(), target.into(), cx),
+                Err(_) => {
+                    let title = self.chats.iter().find(|r| r.id == target).map(|r| r.title.clone()).unwrap_or(target.clone().into());
+                    self.open(target, title, cx)
+                }
             }
         }
         self.sync(cx);
@@ -147,15 +223,32 @@ impl Shell {
                     view.update(cx, |view, cx| view.reload(cx));
                 }
                 let mine = message.sender_mri().ends_with(&backend.me);
+                let is_new = message.properties.get("edittime").is_none();
                 match self.chats.iter().position(|r| r.id == conv) {
                     Some(ix) => {
                         let mut row = self.chats.remove(ix);
-                        if !message.is_deleted() && !message.message_type.starts_with("ThreadActivity") {
+                        let real = !message.is_deleted() && !message.message_type.starts_with("ThreadActivity");
+                        if real {
                             row.preview = preview(&message.content).into();
                             row.time = format_time(message.arrival_ms()).into();
                         }
                         row.unread |= open.is_none() && !mine;
-                        self.chats.insert(0, row);
+                        let looking = open.is_some() && cx.active_window().is_some();
+                        let dnd = self.my_presence.as_ref().is_some_and(|(a, _)| *a == Availability::DoNotDisturb);
+                        if real && is_new && !mine && !row.muted && !looking && !dnd {
+                            let sender = message.display_name.clone().unwrap_or_default();
+                            let title = if row.partner.is_some() || sender.is_empty() { row.name.to_string() } else { format!("{sender} in {}", row.name) };
+                            cx.show_system_notification(SystemNotification {
+                                tag: conv.clone().into(),
+                                title: title.into(),
+                                body: row.preview.clone(),
+                                actions: Vec::new(),
+                            });
+                        }
+                        // Favorites keep their place; other chats move to the top of "Chats".
+                        let at = if row.favorite { ix } else { self.chats.iter().take_while(|r| r.favorite).count() };
+                        self.chats.insert(at, row);
+                        self.rebuild_list();
                     }
                     // Unknown conversation: a new chat, or a channel (channels live in the Teams tab).
                     None if !conv.ends_with("@thread.tacv2") => self.sync(cx),
@@ -177,7 +270,51 @@ impl Shell {
                 self.online = online;
                 self.status = (!online).then(|| "Offline, reconnecting…".into());
             }
+            UiEvent::Presence(list) => {
+                for (mri, a, activity) in list {
+                    self.presence.insert(mri, (a, activity));
+                }
+                self.update_conversation_subtitle(cx);
+            }
+            UiEvent::MyPresence(a, activity) => self.my_presence = Some((a, activity)),
         }
+        self.update_badge();
+        cx.notify();
+    }
+
+    fn update_badge(&self) {
+        platform::set_badge(self.chats.iter().filter(|r| r.unread && !r.muted).count());
+    }
+
+    /// 1:1 chats show the other person's status under the title.
+    fn update_conversation_subtitle(&self, cx: &mut Context<Self>) {
+        let Some(view) = &self.conversation else { return };
+        let conv = view.read(cx).conv().to_string();
+        let subtitle = self
+            .chats
+            .iter()
+            .find(|r| r.id == conv)
+            .and_then(|r| r.partner.as_ref())
+            .and_then(|p| self.presence.get(p))
+            .map(|(a, activity)| status_text(*a, activity));
+        view.update(cx, |view, cx| view.set_subtitle(subtitle.map(Into::into), cx));
+    }
+
+    fn set_status(&mut self, status: Option<Availability>, cx: &mut Context<Self>) {
+        self.status_menu_open = false;
+        let Some(backend) = self.backend() else { return };
+        let task = backend.set_status(status);
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |shell, cx| {
+                match result {
+                    Ok(p) => shell.my_presence = Some(p),
+                    Err(e) => shell.status = Some(format!("Could not set status: {e}").into()),
+                }
+                cx.notify();
+            })
+        })
+        .detach();
         cx.notify();
     }
 
@@ -199,6 +336,12 @@ impl Shell {
                         if shell.online {
                             shell.status = None;
                         }
+                        // Partners of chats created since we connected aren't subscribed yet.
+                        let new: Vec<String> =
+                            shell.chats.iter().filter_map(|r| r.partner.clone()).filter(|p| !shell.presence.contains_key(p)).collect();
+                        if shell.online && !new.is_empty() {
+                            backend.watch_presence(new);
+                        }
                     }
                     Err(e) => shell.status = Some(format!("Sync failed: {e}").into()),
                 }
@@ -212,22 +355,73 @@ impl Shell {
     }
 
     fn set_data(&mut self, data: SidebarData, me: &str) {
-        let mut chats: Vec<&Chat> = data.sidebar.chats.iter().filter(|c| !c.hidden).collect();
-        chats.sort_by(|a, b| last_activity(b).cmp(last_activity(a)));
-        self.chats = chats
-            .into_iter()
-            .map(|c| ChatRow {
-                id: c.id.clone(),
-                name: chat_name(c, &data, me).into(),
-                preview: c.last_message.as_ref().map(|m| preview(&m.content)).unwrap_or_default().into(),
-                time: chrono::DateTime::parse_from_rfc3339(last_activity(c))
-                    .map(|t| format_time(t.timestamp_millis()))
-                    .unwrap_or_default()
-                    .into(),
-                unread: !c.is_read,
-            })
+        let my_name = self.backend().map(|b| b.my_name.clone()).unwrap_or_default();
+        let by_id: HashMap<&str, &Chat> = data.sidebar.chats.iter().map(|c| (c.id.as_str(), c)).collect();
+        let mut rows = Vec::new();
+        let mut pinned = HashSet::new();
+        for item in data.sidebar.favorites() {
+            let row = if let Some(chat) = by_id.get(item.conversation_id.as_str()) {
+                Some(chat_row(chat, &data, me, true))
+            } else if item.thread_type == "streamofnotes" {
+                let name: SharedString = format!("{my_name} (You)").into();
+                Some(ChatRow {
+                    id: item.conversation_id.clone(),
+                    title: name.clone(),
+                    name,
+                    preview: "Notes to self".into(),
+                    time: SharedString::default(),
+                    unread: false,
+                    muted: true,
+                    partner: None,
+                    favorite: true,
+                })
+            } else {
+                data.sidebar.channel(&item.conversation_id).map(|(team, channel)| ChatRow {
+                    id: item.conversation_id.clone(),
+                    name: channel.display_name.clone().into(),
+                    title: format!("{} › {}", team.display_name, channel.display_name).into(),
+                    preview: team.display_name.clone().into(),
+                    time: SharedString::default(),
+                    unread: false,
+                    muted: channel.is_muted,
+                    partner: None,
+                    favorite: true,
+                })
+            };
+            if let Some(row) = row {
+                pinned.insert(row.id.clone());
+                rows.push(row);
+            }
+        }
+        // "Chats": everything else by recency. New Teams ignores CSA's `hidden` here
+        // (it is set on every 1:1 chat), so only never-used chats are left out.
+        let mut recent: Vec<&Chat> = data
+            .sidebar
+            .chats
+            .iter()
+            .filter(|c| !pinned.contains(&c.id) && c.last_message.as_ref().is_some_and(|m| !m.id.is_empty()))
             .collect();
+        recent.sort_by(|a, b| last_activity(b).cmp(last_activity(a)));
+        rows.extend(recent.into_iter().map(|c| chat_row(c, &data, me, false)));
+        self.chats = rows;
         self.data = Some(data);
+        self.rebuild_list();
+        self.update_badge();
+    }
+
+    fn rebuild_list(&mut self) {
+        let favorites = self.chats.iter().take_while(|r| r.favorite).count();
+        let mut items = Vec::with_capacity(self.chats.len() + 2);
+        if favorites > 0 {
+            items.push(ListItem::Header("Favorites"));
+            items.extend((0..favorites).map(ListItem::Row));
+        }
+        items.push(ListItem::Header("Chats"));
+        items.extend((favorites..self.chats.len()).map(ListItem::Row));
+        let scroll = self.chat_list.logical_scroll_top();
+        self.chat_list.reset(items.len());
+        self.chat_list.scroll_to(scroll);
+        self.list_items = items;
     }
 
     fn sign_in(&mut self, cx: &mut Context<Self>) {
@@ -258,10 +452,13 @@ impl Shell {
             return;
         }
         if let Some(row) = self.chats.iter_mut().find(|r| r.id == conv) {
-            row.unread = false; // Local only until read receipts are sent (M5).
+            row.unread = false; // The conversation view sends the read receipt.
         }
+        cx.dismiss_system_notification(&conv);
         let members = self.members(&conv);
         self.conversation = Some(cx.new(|cx| ConversationView::new(backend, conv, title, members, cx)));
+        self.update_conversation_subtitle(cx);
+        self.update_badge();
         cx.notify();
     }
 
@@ -326,6 +523,19 @@ impl Shell {
                     cx.notify();
                 }))
         };
+        let me_name = self.backend().map(|b| b.my_name.clone()).unwrap_or_default();
+        let (my_a, my_activity) = self.my_presence.clone().unwrap_or_default();
+        let me_button = div()
+            .id("me")
+            .relative()
+            .mb_2()
+            .cursor_pointer()
+            .child(Avatar::new().name(avatar_name(&me_name)))
+            .child(presence_dot(my_a, &my_activity).absolute().bottom_0().right_0())
+            .on_click(cx.listener(|shell, _, _, cx| {
+                shell.status_menu_open = !shell.status_menu_open;
+                cx.notify();
+            }));
         div()
             .w(px(68.))
             .flex_none()
@@ -333,10 +543,12 @@ impl Shell {
             .pt_3()
             .flex()
             .flex_col()
+            .items_center()
             .gap_1()
             .bg(theme.sidebar)
             .border_r_1()
             .border_color(theme.border)
+            .child(me_button)
             .child(item(Tab::Activity, IconName::Bell, "Activity", cx))
             .child(item(Tab::Chat, IconName::MessagesSquare, "Chat", cx))
             .child(item(Tab::Teams, IconName::Users, "Teams", cx))
@@ -384,12 +596,23 @@ impl Shell {
     }
 
     fn render_chats(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        uniform_list(
-            "chats",
-            self.chats.len(),
-            cx.processor(|shell, range: std::ops::Range<usize>, _window, cx| {
+        list(
+            self.chat_list.clone(),
+            cx.processor(|shell, ix: usize, _window, cx| {
                 let selected = shell.selected(cx);
-                range.map(|ix| shell.render_chat_row(ix, selected.as_deref(), cx)).collect::<Vec<_>>()
+                match shell.list_items.get(ix) {
+                    Some(ListItem::Header(label)) => div()
+                        .px_4()
+                        .pt_3()
+                        .pb_1()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(*label)
+                        .into_any_element(),
+                    Some(ListItem::Row(row)) => shell.render_chat_row(*row, selected.as_deref(), cx),
+                    None => div().into_any_element(),
+                }
             }),
         )
         .size_full()
@@ -399,7 +622,7 @@ impl Shell {
         let row = &self.chats[ix];
         let theme = cx.theme();
         let is_selected = selected == Some(row.id.as_str());
-        let (id, name) = (row.id.clone(), row.name.clone());
+        let (id, name) = (row.id.clone(), row.title.clone());
         let item = div()
             .id(ix)
             .size_full()
@@ -411,7 +634,13 @@ impl Shell {
             .cursor_pointer()
             .when(is_selected, |d| d.bg(theme.list_active))
             .hover(|d| d.bg(theme.list_hover))
-            .child(Avatar::new().name(avatar_name(&row.name)))
+            .child(
+                div().relative().flex_none().child(Avatar::new().name(avatar_name(&row.name))).children(
+                    row.partner.as_ref().and_then(|p| self.presence.get(p)).map(|(a, activity)| {
+                        presence_dot(*a, activity).absolute().bottom_0().right_0()
+                    }),
+                ),
+            )
             .child(
                 div()
                     .flex_1()
@@ -443,6 +672,57 @@ impl Shell {
             )
             .on_click(cx.listener(move |shell, _, _, cx| shell.open(id.clone(), name.clone(), cx)));
         div().w_full().h(px(CHAT_ROW_HEIGHT)).px_2().child(item).into_any_element()
+    }
+
+    fn render_status_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let current = self.my_presence.as_ref().map(|(a, _)| *a);
+        let entry = |id: SharedString, dot: Availability, label: &'static str, active: bool, theme: &gpui_component::Theme| {
+            div()
+                .id(id)
+                .px_3()
+                .py_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .cursor_pointer()
+                .hover(|d| d.bg(theme.list_hover))
+                .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+                .child(presence_dot(dot, ""))
+                .child(label)
+        };
+        let mut menu = div()
+            .absolute()
+            .top(px(56.))
+            .left(px(72.))
+            .w(px(220.))
+            .py_1()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .shadow_lg()
+            .flex()
+            .flex_col();
+        for a in presence::SELECTABLE {
+            let label = if a == Availability::Offline { "Appear offline" } else { a.label() };
+            menu = menu.child(
+                entry(format!("status-{a:?}").into(), a, label, current == Some(a), theme)
+                    .on_click(cx.listener(move |shell, _, _, cx| shell.set_status(Some(a), cx))),
+            );
+        }
+        menu.child(div().h(px(1.)).my_1().bg(theme.border)).child(
+            div()
+                .id("status-reset")
+                .px_3()
+                .py_1()
+                .text_sm()
+                .cursor_pointer()
+                .hover(|d| d.bg(theme.list_hover))
+                .child("Reset status")
+                .on_click(cx.listener(|shell, _, _, cx| shell.set_status(None, cx))),
+        )
     }
 
     fn render_teams(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -504,6 +784,60 @@ impl Shell {
     }
 }
 
+fn chat_row(c: &Chat, data: &SidebarData, me: &str, favorite: bool) -> ChatRow {
+    let name: SharedString = chat_name(c, data, me).into();
+    ChatRow {
+        id: c.id.clone(),
+        title: name.clone(),
+        name,
+        preview: c.last_message.as_ref().map(|m| preview(&m.content)).unwrap_or_default().into(),
+        time: chrono::DateTime::parse_from_rfc3339(last_activity(c))
+            .map(|t| format_time(t.timestamp_millis()))
+            .unwrap_or_default()
+            .into(),
+        unread: !c.is_read,
+        muted: c.is_muted,
+        partner: c.is_one_on_one.then(|| c.members.iter().find(|m| !m.mri.ends_with(me)).map(|m| m.mri.clone())).flatten(),
+        favorite,
+    }
+}
+
+/// Teams' presence colours; out-of-office shows purple whatever the availability.
+fn presence_color(a: Availability, activity: &str) -> Hsla {
+    let hex = if activity == "OutOfOffice" {
+        0xb4009e
+    } else {
+        match a {
+            Availability::Available | Availability::AvailableIdle => 0x6bb700,
+            Availability::Busy | Availability::BusyIdle | Availability::DoNotDisturb => 0xc50f1f,
+            Availability::Away | Availability::BeRightBack => 0xffaa44,
+            Availability::Offline | Availability::PresenceUnknown => 0x8a8886,
+        }
+    };
+    rgb(hex).into()
+}
+
+fn presence_dot(a: Availability, activity: &str) -> Div {
+    div().size(px(10.)).rounded_full().border_1().border_color(gpui::white()).bg(presence_color(a, activity))
+}
+
+/// "Busy · In a call", "Away", "Out of office"…
+fn status_text(a: Availability, activity: &str) -> String {
+    let detail = match activity {
+        "InACall" | "InAConferenceCall" => Some("In a call"),
+        "InAMeeting" => Some("In a meeting"),
+        "Presenting" => Some("Presenting"),
+        "OutOfOffice" => return "Out of office".into(),
+        "OffWork" => Some("Off work"),
+        "Focusing" => Some("Focusing"),
+        _ => None,
+    };
+    match detail {
+        Some(d) => format!("{} · {d}", a.label()),
+        None => a.label().into(),
+    }
+}
+
 /// Initials source for avatars: drops words without letters or digits ("DevOps - Sync" → "DevOps Sync").
 fn avatar_name(name: &str) -> SharedString {
     name.split_whitespace()
@@ -558,6 +892,7 @@ impl Render for Shell {
         let main = match &self.state {
             State::SignedOut { busy, error } => self.render_signed_out(*busy, error.clone(), cx),
             State::Ready(_) => div()
+                .relative()
                 .flex()
                 .size_full()
                 .child(self.render_rail(cx))
@@ -572,6 +907,7 @@ impl Render for Shell {
                             .child("Select a chat to start reading.")
                     },
                 ))
+                .when(self.status_menu_open, |d| d.child(self.render_status_menu(cx)))
                 .into_any_element(),
         };
         let theme = cx.theme();

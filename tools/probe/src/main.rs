@@ -9,6 +9,7 @@
 //!     probe send <conv> <text>  send a plain-text message (use 48:notes to message yourself)
 //!     probe act <conv> <edit|delete|react|unreact|read|typing> <msgid> [text|key]
 //!     probe sendimg <conv> <png>  upload an inline image and send it
+//!     probe presence [<status>|reset]  show own presence, or set it (Available, Busy, DoNotDisturb, BeRightBack, Away, Offline)
 //!     probe listen [secs]      print real-time Trouter events
 //!     probe sync               refresh sidebar (teams, channels, chats) + profiles into the cache
 //!     probe chats [n]          list cached chats, most recent first (* = unread)
@@ -56,6 +57,7 @@ fn main() {
             println!("uploaded {} and sent, id {id}", img.id);
             Ok(())
         }),
+        Some("presence") => rt.block_on(presence_cmd(args.get(1).map(String::as_str))),
         Some("listen") => rt.block_on(listen(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(60))),
         Some("chats") => chats(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(30)),
         Some("history") if args.len() >= 2 => rt.block_on(history(&args[1], args.get(2).is_some_and(|a| a == "--older"))),
@@ -304,7 +306,15 @@ async fn listen(secs: u64) -> Result<()> {
     use teams_core::trouter::{self, Event};
     let session = std::sync::Arc::new(Session::restore(http_client())?);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(trouter::run(session, tx));
+    let epid = trouter::uuid_v4();
+    tokio::spawn(trouter::run(session.clone(), epid.clone(), tx));
+    // Presence of 1:1 chat partners (from the cache), subscribed once connected.
+    let me = session.account().await.oid;
+    let partners: Vec<String> = store()?
+        .sidebar()
+        .map_err(store_err)?
+        .map(|sb| sb.chats.into_iter().filter(|c| c.is_one_on_one).flat_map(|c| c.members).map(|m| m.mri).filter(|m| !m.ends_with(&me)).collect())
+        .unwrap_or_default();
     let deadline = tokio::time::sleep(std::time::Duration::from_secs(secs));
     tokio::pin!(deadline);
     let t = Instant::now();
@@ -312,10 +322,23 @@ async fn listen(secs: u64) -> Result<()> {
         tokio::select! {
             _ = &mut deadline => return Ok(()),
             ev = rx.recv() => match ev {
+                Some(Event::Push(p)) if p.is_presence() => {
+                    let batch: teams_core::presence::PresenceBatch = serde_json::from_value(p.body).unwrap_or_default();
+                    for u in batch.presence {
+                        println!("{:6.1}s presence {} {:?} {}", t.elapsed().as_secs_f32(), u.mri, u.presence.availability, u.presence.activity);
+                    }
+                }
                 Some(Event::Push(p)) => {
-                    let mt = p.resource.get("messagetype").and_then(|v| v.as_str()).unwrap_or("");
-                    println!("{:6.1}s push {:22} {:18} conv={}", t.elapsed().as_secs_f32(), p.resource_type, mt,
-                        p.conversation_id().unwrap_or_default());
+                    let e = p.event().unwrap_or_default();
+                    let mt = e.resource.get("messagetype").and_then(|v| v.as_str()).unwrap_or("");
+                    println!("{:6.1}s push {:22} {:18} conv={}", t.elapsed().as_secs_f32(), e.resource_type, mt,
+                        e.conversation_id().unwrap_or_default());
+                }
+                Some(Event::Connected { surl }) => {
+                    println!("{:6.1}s Connected; subscribing presence of {} people", t.elapsed().as_secs_f32(), partners.len());
+                    if let Err(e) = teams_core::presence::subscribe(&session, &epid, &surl, &partners, true).await {
+                        println!("subscribe failed: {e}");
+                    }
                 }
                 Some(other) => println!("{:6.1}s {other:?}", t.elapsed().as_secs_f32()),
                 None => return Ok(()),
@@ -344,5 +367,24 @@ async fn act(conv: &str, action: &str, msg_id: &str, arg: Option<&str>) -> Resul
         other => return Err(Error::Other(format!("unknown action {other}"))),
     }
     println!("{action} ok");
+    Ok(())
+}
+
+async fn presence_cmd(set: Option<&str>) -> Result<()> {
+    use teams_core::presence::{self, Availability};
+    let session = Session::restore(http_client())?;
+    let epid = teams_core::trouter::uuid_v4();
+    let me = format!("8:orgid:{}", session.account().await.oid);
+    match set {
+        Some("reset") => presence::force_availability(&session, &epid, None).await?,
+        Some(s) => {
+            let a: Availability = serde_json::from_value(serde_json::json!(s)).map_err(|e| Error::Other(e.to_string()))?;
+            presence::force_availability(&session, &epid, Some(a)).await?;
+        }
+        None => {}
+    }
+    for u in presence::get(&session, &epid, &[me]).await? {
+        println!("{:?} / {}", u.presence.availability, u.presence.activity);
+    }
     Ok(())
 }

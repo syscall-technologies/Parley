@@ -1,5 +1,6 @@
 mod backend;
 mod composer;
+mod platform;
 mod conversation;
 mod shell;
 mod stats;
@@ -22,6 +23,7 @@ fn main() {
         });
     }
     gpui_platform::application().with_assets(gpui_kit_assets::AllAssets).run(|cx: &mut App| {
+        cx.set_app_identity("dev.msteams-rework.app", "msteams");
         gpui_component::init(cx);
         theme::apply(cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
