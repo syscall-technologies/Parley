@@ -1,0 +1,13 @@
+[package]
+name = "teams-store"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+dirs = "7.0.0"
+log = "0.4.34"
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+serde_json = "1.0.154"
+teams-core.workspace = true
+thiserror = "2.0.21"

@@ -3,6 +3,12 @@
 //!     probe login [--device]   sign in (webview, or device code)
 //!     probe whoami             show account, skypetoken and service hosts
 //!     probe logout             forget the stored session
+//!     probe gtms [filter]      print regionGtms service hosts
+//!     probe get <svc> <path>   raw authenticated GET (svc: chat | csa | mt | url)
+//!     probe profile <mri>...   fetch short profiles
+//!     probe sync               refresh sidebar (teams, channels, chats) + profiles into the cache
+//!     probe chats [n]          list cached chats, most recent first (* = unread)
+//!     probe history <n|id> [--older]   sync and print a conversation (n = index from `chats`)
 
 mod login;
 
@@ -10,7 +16,9 @@ use std::time::Instant;
 
 use teams_core::auth::{self, Pkce, Redirect};
 use teams_core::session::{Session, http_client};
+use teams_core::csa::Chat;
 use teams_core::{Error, Result};
+use teams_store::{Store, sync};
 
 fn main() {
     env_logger::init();
@@ -22,8 +30,14 @@ fn main() {
         Some("login") => webview_login(&rt),
         Some("whoami") => rt.block_on(whoami()),
         Some("logout") => Session::logout().map(|()| println!("logged out")),
+        Some("gtms") => rt.block_on(gtms(args.get(1).map(String::as_str).unwrap_or(""))),
+        Some("sync") => rt.block_on(sync()),
+        Some("chats") => chats(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(30)),
+        Some("history") if args.len() >= 2 => rt.block_on(history(&args[1], args.get(2).is_some_and(|a| a == "--older"))),
+        Some("profile") => rt.block_on(profiles(&args[1..])),
+        Some("get") if args.len() == 3 => rt.block_on(raw_get(&args[1], &args[2])),
         _ => {
-            eprintln!("usage: probe login [--device] | whoami | logout");
+            eprintln!("usage: probe login [--device] | whoami | logout | gtms | get | profile | sync | chats [n] | history <n|id> [--older]");
             std::process::exit(2);
         }
     };
@@ -89,4 +103,173 @@ async fn print_whoami(session: &Session) -> Result<()> {
         println!("token     {scope} -> {ok}");
     }
     Ok(())
+}
+
+async fn gtms(filter: &str) -> Result<()> {
+    let skype = Session::restore(http_client())?.skype_token().await?;
+    let mut entries: Vec<_> = skype.region_gtms.iter().filter(|(k, _)| k.contains(filter)).collect();
+    entries.sort_by_key(|(k, _)| k.as_str());
+    for (k, v) in entries {
+        println!("{k:40} {v}");
+    }
+    Ok(())
+}
+
+/// Raw GET for protocol exploration. Prints status and pretty JSON to stdout.
+async fn raw_get(svc: &str, path: &str) -> Result<()> {
+    let session = Session::restore(http_client())?;
+    let skype = session.skype_token().await?;
+    let req = match svc {
+        "chat" => session
+            .http()
+            .get(format!("{}{path}", skype.gtms("chatService").unwrap_or_default()))
+            .header("Authentication", format!("skypetoken={}", skype.token)),
+        "csa" => session
+            .http()
+            .get(format!("{}{path}", skype.gtms("chatSvcAggAfd").unwrap_or_default()))
+            .bearer_auth(session.access_token(auth::scope::CHATSVCAGG).await?)
+            .header("x-skypetoken", &skype.token),
+        "mt" => session
+            .http()
+            .get(format!("{}{path}", skype.gtms("middleTier").unwrap_or_default()))
+            .bearer_auth(session.access_token(auth::scope::SKYPE).await?)
+            .header("x-skypetoken", &skype.token),
+        "url" => session.http().get(path).header("Authentication", format!("skypetoken={}", skype.token)),
+        _ => return Err(Error::Other(format!("unknown service {svc}"))),
+    };
+    let resp = req.send().await?;
+    eprintln!("HTTP {}", resp.status());
+    let body = resp.text().await?;
+    match serde_json::from_str::<serde_json::Value>(&body) {
+        Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),
+        Err(_) => println!("{body}"),
+    }
+    Ok(())
+}
+
+async fn profiles(mris: &[String]) -> Result<()> {
+    let session = Session::restore(http_client())?;
+    for p in teams_core::mt::fetch_short_profiles(&session, mris).await? {
+        println!("{:50} {:30} {}", p.mri, p.display_name.unwrap_or_default(), p.job_title.unwrap_or_default());
+    }
+    Ok(())
+}
+
+fn store() -> Result<Store> {
+    Store::open(&teams_store::default_path()).map_err(|e| Error::Other(e.to_string()))
+}
+
+fn store_err(e: teams_store::Error) -> Error {
+    match e {
+        teams_store::Error::Teams(e) => e,
+        e => Error::Other(e.to_string()),
+    }
+}
+
+async fn sync() -> Result<()> {
+    let session = Session::restore(http_client())?;
+    let mut store = store()?;
+    let t = Instant::now();
+    let sb = sync::sync_sidebar(&session, &mut store).await.map_err(store_err)?;
+    let channels: usize = sb.teams.iter().map(|t| t.channels.len()).sum();
+    println!("{} teams, {channels} channels, {} chats in {:?}", sb.teams.len(), sb.chats.len(), t.elapsed());
+    println!("cache: {}", teams_store::default_path().display());
+    Ok(())
+}
+
+/// Chats in the order Teams shows them: most recent activity first, hidden ones skipped.
+fn sorted_chats(store: &Store) -> Result<Vec<Chat>> {
+    let sb = store.sidebar().map_err(store_err)?.ok_or(Error::Other("no cache yet, run `probe sync`".into()))?;
+    let mut chats: Vec<Chat> = sb.chats.into_iter().filter(|c| !c.hidden).collect();
+    chats.sort_by(|a, b| last_activity(b).cmp(last_activity(a)));
+    Ok(chats)
+}
+
+fn last_activity(c: &Chat) -> &str {
+    c.last_message.as_ref().and_then(|m| m.original_arrival_time.as_deref()).unwrap_or("")
+}
+
+/// Title, or the other members' names for untitled chats (like Teams does).
+fn chat_name(store: &Store, me: &str, chat: &Chat) -> String {
+    if let Some(t) = chat.title.as_deref().filter(|t| !t.is_empty()) {
+        return t.to_string();
+    }
+    let names: Vec<String> = chat
+        .members
+        .iter()
+        .filter(|m| !m.mri.ends_with(me))
+        .filter_map(|m| store.profile(&m.mri).ok().flatten()?.display_name)
+        .collect();
+    if names.is_empty() { "(unnamed chat)".into() } else { names.join(", ") }
+}
+
+fn chats(limit: usize) -> Result<()> {
+    let store = store()?;
+    let me = Session::restore(http_client())?;
+    let me = tokio::runtime::Runtime::new().unwrap().block_on(me.account()).oid;
+    for (i, c) in sorted_chats(&store)?.iter().take(limit).enumerate() {
+        let unread = if c.is_read { ' ' } else { '*' };
+        let kind = if c.chat_type == "meeting" { "meeting" } else if c.is_one_on_one { "1:1" } else { "group" };
+        let when = last_activity(c).get(..16).unwrap_or("").replace('T', " ");
+        let preview = c.last_message.as_ref().map(|m| html_to_text(&m.content)).unwrap_or_default();
+        println!("{i:3} {unread} {when}  {kind:7} {:32.32}  {:.60}", chat_name(&store, &me, c), preview);
+    }
+    Ok(())
+}
+
+async fn history(which: &str, older: bool) -> Result<()> {
+    let session = Session::restore(http_client())?;
+    let mut store = store()?;
+    let conv = match which.parse::<usize>() {
+        Ok(i) => sorted_chats(&store)?.get(i).ok_or(Error::Other(format!("no chat #{i}")))?.id.clone(),
+        Err(_) => which.to_string(),
+    };
+    let t = Instant::now();
+    let n = if older {
+        sync::load_older(&session, &mut store, &conv).await
+    } else {
+        sync::sync_messages(&session, &mut store, &conv).await
+    }
+    .map_err(store_err)?;
+    let messages = store.messages(&conv, 40).map_err(store_err)?;
+    for m in &messages {
+        let when = m.arrival_time.as_deref().and_then(|t| t.get(..16)).unwrap_or("").replace('T', " ");
+        let who = m.display_name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| m.sender_mri().to_string());
+        let body = if m.is_deleted() {
+            "(deleted)".to_string()
+        } else if m.message_type.starts_with("RichText") || m.message_type == "Text" {
+            html_to_text(&m.content)
+        } else {
+            format!("[{}]", m.message_type)
+        };
+        let edited = if m.is_edited() { " (edited)" } else { "" };
+        println!("{when}  {who:24.24}  {body:.100}{edited}");
+    }
+    eprintln!("-- {conv}: {n} received in {:?}, showing last {}", t.elapsed(), messages.len());
+    Ok(())
+}
+
+/// Plain-text preview for the terminal; the GUI renders the HTML properly.
+fn html_to_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    let out = out
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }

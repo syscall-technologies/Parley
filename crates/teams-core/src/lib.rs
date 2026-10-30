@@ -2,7 +2,12 @@
 
 pub mod auth;
 pub mod authz;
+pub mod chat;
+pub mod csa;
+mod de;
 pub mod error;
+pub mod mt;
+mod secret;
 pub mod session;
 
 pub use error::{Error, Result};

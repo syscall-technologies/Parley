@@ -94,3 +94,23 @@ Other endpoints seen: `PUT me/endpoints/`, `POST presence/getpresence/`, `POST p
 
 ## Pseudo-conversations (feeds)
 `48:notifications` (activity), `48:mentions`, `48:calllogs`, `48:saved`, `48:starred`, `48:threads`, `48:annotations`, `48:notes`, `48:tagmentions`. Read them with `GET .../conversations/{id}/messages`.
+
+## Sidebar (CSA)
+- Request: `GET {regionGtms.chatSvcAggAfd}/api/v3/teams/users/me?isPrefetch=false&enableMembershipSummary=true`
+- Headers: `Authorization: Bearer <chatsvcagg token>`, `x-skypetoken`.
+- Response: `{teams[], chats[], users, metadata, conversationFolders, privateFeeds}`.
+  - `teams[].channels[]` carries `displayName`, `isGeneral`, `channelType`, `isFavorite`, `isMuted` and `lastMessage`.
+  - `chats[]` carries `title` (null for 1:1 and untitled chats), `chatType` (`chat`/`meeting`), `isOneOnOne`, `isRead`, `hidden`, `members[{mri, role}]`, `lastMessage` and `consumptionHorizon`.
+- Many fields can be explicit `null`: `isMuted`, and every field of an empty `lastMessage`.
+
+## History (chatsvc)
+- Request: `GET {chatService}/v1/users/ME/conversations/{urlencoded conv}/messages?view=msnp24Equivalent|supportsMessageProperties&pageSize=N&startTime=<ms>`
+- Messages come newest first and include only those at or after `startTime` (`1` = everything).
+- To page older, follow `_metadata.backwardLink`.
+- `_metadata.syncState` has the same value as `backwardLink`; it is **not** a "what's new" cursor.
+
+## Profiles (middle tier)
+- Request: `POST {regionGtms.middleTier}/beta/users/fetchShortProfile?isMailAddress=false&enableGuest=true&skypeTeamsInfo=true&canBeSmtpAddress=false&includeIBBarredUsers=true&includeDisabledAccounts=true`
+- Body: a JSON array of MRIs; send at most 100 per request.
+- Headers: `Authorization: Bearer <api.spaces.skype.com token>`, `x-skypetoken`.
+- Response: `{value: [{mri, displayName, email, jobTitle, userPrincipalName, …}]}`.

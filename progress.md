@@ -2,6 +2,52 @@
 
 Newest first. Every session ends with an entry here. Milestone checkboxes are in `plan.md`.
 
+## 2026-10-30 (night): M2 read chat implemented (pending Boss spot-check)
+
+### Done
+- `teams-core`:
+  - `csa::sidebar`: `GET {chatSvcAggAfd}/api/v3/teams/users/me` returns all teams, channels and chats in one call: 27 teams, 275 channels, 217 chats.
+  - `chat::latest` and `chat::page`: chatsvc message pages.
+  - `mt::fetch_short_profiles`: batches of 100.
+  - `de::null_default`: Teams sends explicit `null` for normally non-null fields (`isMuted`, every field of an empty `lastMessage`), so all non-`Option` model fields map `null` to the default. There's a regression test.
+- New crate `teams-store`, an SQLite cache at `~/Library/Application Support/msteams-rework/cache.sqlite`:
+  - It keeps the raw JSON plus indexed keys. Messages are keyed by (conversation, id), so edits and deletes replace the row.
+  - On a schema version change, it drops the tables and resyncs.
+  - `sync::sync_sidebar` fetches profiles for any members not yet cached.
+  - `sync::sync_messages`: the first load takes the latest 50; later calls fetch only newer messages.
+  - `sync::load_older`: follows `backwardLink`.
+  - 4 tests.
+- probe gained `sync`, `chats [n]`, `history <n|id> [--older]`, `profile <mri…>`, `gtms [filter]` and `get <svc> <path>`.
+
+### Protocol findings
+- chatsvc `_metadata.syncState` is **not** an incremental cursor: it equals `backwardLink`. Our first version followed it and re-downloaded the whole history (493 messages).
+  - Incremental sync now uses `startTime=<newest cached ms>`, then pages along `backwardLink` until no newer messages remain.
+- Messages arrive newest first. `from` is a contact URL whose last path segment is the MRI. System events have type `ThreadActivity/*`.
+- Channel history (`19:…@thread.tacv2`) uses the same chatsvc messages endpoint. Threaded posts and replies come back flattened. The web client's threaded view uses `csa/…/containers/{id}/posts`; to do in M5/M7.
+- Untitled chats get their name from the other members' profiles (`fetchShortProfile` → `value[]`).
+
+### Dev-environment fixes (Keychain prompts and Santa)
+- Problem 1: the Keychain asked for the login password on every run after a rebuild, because ad-hoc signatures change with each build.
+- Failed attempt: signing dev builds with an Apple Development identity broke Santa's transitive compiler allowlist, since the post-build rewrite changes the hash. That made it worse, so it was reverted.
+- Fix (`teams-core/src/secret.rs`):
+  - macOS **debug** builds store the session through `/usr/bin/security` under service `msteams-rework-dev`. The secret is hex-encoded and passed on stdin, never on the command line.
+  - The item trusts that stable Apple tool, so rebuilds never prompt.
+  - Release builds use `keyring` with a per-app access list.
+- Result: `probe` runs take 0.04–0.06 s, and the first run after a rebuild about 1 s, which is Santa's one-time check.
+
+### Timings (cold process, including token minting)
+- `sync` (sidebar plus profiles): about 2.5 s. The first run, fetching every profile, took about 6 s.
+- First load of a chat's history (50 messages): 0.8–1.3 s. An incremental check with nothing new: about 0.6 s.
+
+### Waiting on Boss
+- Spot-check `probe chats 20` and `probe history <n>` against the web client: order, names, unread markers and the last messages. Then M2 can be ticked.
+- Optional cleanup:
+  - delete the old Keychain item `msteams-rework`
+  - remove the two Santa Signing ID rules, which are no longer needed
+
+### Next
+- M3: the gpui GUI shell (rail, list pane, conversation pane, HTML rendering).
+
 ## 2026-10-30 (evening): M1 auth spike passed (GO)
 
 ### Done

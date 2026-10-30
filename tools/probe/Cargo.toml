@@ -7,7 +7,9 @@ publish = false
 
 [dependencies]
 env_logger = "0.11.11"
+serde_json = "1.0.154"
 tao = "0.37.2"
 teams-core.workspace = true
+teams-store = { version = "0.1.0", path = "../../crates/teams-store" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
 wry = "0.57.1"

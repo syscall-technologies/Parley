@@ -1,4 +1,5 @@
-//! A logged-in account: refresh token in the OS keychain, access tokens cached in memory.
+//! A logged-in account: refresh token in the OS credential store (see `secret`),
+//! access tokens cached in memory.
 
 use std::collections::HashMap;
 
@@ -7,11 +8,7 @@ use tokio::sync::Mutex;
 
 use crate::auth::{self, AccessToken, Grant, IdClaims};
 use crate::authz::{self, SkypeToken};
-use crate::{Error, Result};
-
-const KEYCHAIN_SERVICE: &str = "msteams-rework";
-// Single account for now; multi-account will key entries by user oid.
-const KEYCHAIN_USER: &str = "default";
+use crate::{Error, Result, secret};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -29,8 +26,8 @@ pub struct Session {
     skype: Mutex<Option<SkypeToken>>,
 }
 
-fn keychain() -> Result<keyring::Entry> {
-    Ok(keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_USER)?)
+fn save_account(account: &Account) -> Result<()> {
+    secret::save(&serde_json::to_string(account)?)
 }
 
 pub fn http_client() -> reqwest::Client {
@@ -55,19 +52,12 @@ impl Session {
 
     /// Restores the session saved in the keychain, if any.
     pub fn restore(http: reqwest::Client) -> Result<Self> {
-        let raw = match keychain()?.get_password() {
-            Ok(raw) => raw,
-            Err(keyring::Error::NoEntry) => return Err(Error::NotLoggedIn),
-            Err(e) => return Err(e.into()),
-        };
+        let raw = secret::load()?.ok_or(Error::NotLoggedIn)?;
         Ok(Self::new(http, serde_json::from_str(&raw)?))
     }
 
     pub fn logout() -> Result<()> {
-        match keychain()?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        secret::delete()
     }
 
     fn new(http: reqwest::Client, account: Account) -> Self {
@@ -80,10 +70,9 @@ impl Session {
     }
 
     fn persist_blocking(&self) -> Result<()> {
-        let account = self.account.try_lock().unwrap();
-        keychain()?.set_password(&serde_json::to_string(&*account)?)?;
-        Ok(())
+        save_account(&self.account.try_lock().unwrap())
     }
+
 
     pub fn http(&self) -> &reqwest::Client {
         &self.http
@@ -103,7 +92,7 @@ impl Session {
         let grant = auth::refresh(&self.http, &account.tenant, &account.refresh_token, scope).await?;
         if let Some(rt) = grant.refresh_token.filter(|rt| *rt != account.refresh_token) {
             account.refresh_token = rt;
-            keychain()?.set_password(&serde_json::to_string(&*account)?)?;
+            save_account(&account)?;
         }
         let token = grant.access.token.clone();
         access.insert(scope, grant.access);
