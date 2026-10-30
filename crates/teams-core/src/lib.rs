@@ -1,5 +1,6 @@
 //! Protocol client for Microsoft Teams' internal APIs (auth, chat, realtime, presence).
 
+pub mod activity;
 pub mod ams;
 pub mod auth;
 pub mod authz;

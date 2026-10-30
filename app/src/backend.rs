@@ -259,6 +259,19 @@ impl Backend {
         });
     }
 
+    /// Profile from the cache, fetched from the middle tier when missing.
+    pub fn profile(&self, mri: String) -> JoinHandle<Result<Option<teams_core::mt::Profile>>> {
+        let (session, store) = (self.session.clone(), self.store.clone());
+        self.spawn(async move {
+            if let Some(p) = store.lock().unwrap().profile(&mri).ok().flatten() {
+                return Ok(Some(p));
+            }
+            let fetched = teams_core::mt::fetch_short_profiles(&session, std::slice::from_ref(&mri)).await.map_err(|e| e.to_string())?;
+            store.lock().unwrap().upsert_profiles(&fetched, sync::now_ms()).map_err(|e| e.to_string())?;
+            Ok(fetched.into_iter().next())
+        })
+    }
+
     pub fn settings(&self) -> crate::settings::Settings {
         let json = self.store.lock().unwrap().get_kv("settings").ok().flatten();
         json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()

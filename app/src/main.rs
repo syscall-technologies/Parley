@@ -26,7 +26,7 @@ fn main() {
     gpui_platform::application().with_assets(gpui_kit_assets::AllAssets).run(|cx: &mut App| {
         cx.set_app_identity("dev.msteams-rework.app", "msteams");
         gpui_component::init(cx);
-        theme::apply(cx);
+        theme::apply(settings::ThemePref::System, None, cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
         cx.open_window(
             WindowOptions {

@@ -7,4 +7,13 @@ use serde::{Deserialize, Serialize};
 pub struct Settings {
     /// Also list group chats Teams marks hidden (1:1 chats are always listed).
     pub show_hidden_chats: bool,
+    pub theme: ThemePref,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum ThemePref {
+    #[default]
+    System,
+    Light,
+    Dark,
 }

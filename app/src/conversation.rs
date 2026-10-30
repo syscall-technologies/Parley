@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 use gpui::{
-    AnyElement, Context, ElementId, Entity, FontWeight, ListAlignment, ListState, SharedString, Window, div, list,
-    prelude::*, px,
+    AnyElement, Context, ElementId, Entity, EventEmitter, FontWeight, ListAlignment, ListState, SharedString, Window,
+    div, list, prelude::*, px,
 };
 use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::{ActiveTheme, Sizable, avatar::Avatar};
 use teams_core::chat::{Message, QUICK_REACTIONS, Reaction, reaction_emoji};
+use teams_core::mt::Profile;
 use teams_core::richtext::{self, Display};
 
 use crate::backend::{Action, Backend, VISIBLE_MESSAGES};
@@ -24,6 +25,16 @@ const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
 const TYPING_TIMEOUT: Duration = Duration::from_secs(6);
 /// Extra indent for replies in channel threads.
 const REPLY_INDENT: f32 = 40.;
+
+/// Asks the shell to open the 1:1 chat with someone (from a profile card).
+pub struct OpenChatWith(pub String);
+
+/// Profile card state: who, and their profile once loaded.
+struct ProfileCard {
+    mri: String,
+    name: SharedString,
+    profile: Option<Profile>,
+}
 
 struct Row {
     /// Index into `ConversationView::messages`.
@@ -39,7 +50,12 @@ struct Row {
     thread_reply: bool,
     /// Channel post: offer "Reply".
     thread_root: bool,
+    /// "Show N earlier replies" for a collapsed thread: (post id, hidden count).
+    expand: Option<(String, usize)>,
 }
+
+/// Collapsed threads show this many of their latest replies (like Teams).
+const VISIBLE_REPLIES: usize = 2;
 
 pub struct ConversationView {
     backend: Arc<Backend>,
@@ -60,8 +76,13 @@ pub struct ConversationView {
     /// e.g. the other person's status in a 1:1 chat.
     subtitle: Option<SharedString>,
     last_read: Option<String>,
+    profile_card: Option<ProfileCard>,
+    /// Channel threads the user expanded.
+    expanded: std::collections::HashSet<String>,
     error: Option<SharedString>,
 }
+
+impl EventEmitter<OpenChatWith> for ConversationView {}
 
 impl ConversationView {
     pub fn new(
@@ -96,6 +117,8 @@ impl ConversationView {
             composer: None,
             subtitle: None,
             last_read: None,
+            profile_card: None,
+            expanded: Default::default(),
             error: None,
         };
         view.set_messages(backend.cached_messages(&conv));
@@ -205,7 +228,7 @@ impl ConversationView {
 
     fn rebuild_rows(&mut self) {
         self.rows = if self.is_channel {
-            thread_rows(&self.messages, &self.backend.me)
+            thread_rows(&self.messages, &self.backend.me, &self.expanded)
         } else {
             chat_rows(&self.messages, &self.backend.me)
         };
@@ -253,6 +276,113 @@ impl ConversationView {
         let mut message = message;
         message.conversation_id = self.conv.clone();
         composer.update(cx, |c, cx| c.start_edit(message, window, cx));
+    }
+
+    fn show_profile(&mut self, msg: usize, cx: &mut Context<Self>) {
+        let Some(m) = self.messages.get(msg) else { return };
+        let mri = m.sender_mri().to_string();
+        if !mri.starts_with("8:") {
+            return; // bots and connectors have no profile
+        }
+        let name: SharedString = m.display_name.clone().unwrap_or_default().into();
+        self.profile_card = Some(ProfileCard { mri: mri.clone(), name, profile: None });
+        let task = self.backend.profile(mri.clone());
+        cx.spawn(async move |this, cx| {
+            let result = task.await.ok().and_then(|r| r.ok()).flatten();
+            this.update(cx, |view, cx| {
+                if let Some(card) = view.profile_card.as_mut().filter(|c| c.mri == mri) {
+                    card.profile = result;
+                }
+                cx.notify();
+            })
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn render_profile_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let card = self.profile_card.as_ref()?;
+        let theme = cx.theme();
+        let p = card.profile.as_ref();
+        let line = |text: Option<String>| text.filter(|t| !t.is_empty()).map(|t| div().text_sm().text_color(theme.muted_foreground).child(t));
+        let email = p.and_then(|p| p.email.clone().or_else(|| p.user_principal_name.clone()));
+        let mri = card.mri.clone();
+        Some(
+            div()
+                .absolute()
+                .top(px(64.))
+                .right(px(24.))
+                .w(px(320.))
+                .p_4()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(Avatar::new().name(card.name.clone()))
+                        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(card.name.clone())),
+                )
+                .children(line(p.and_then(|p| p.job_title.clone())))
+                .children(line(p.and_then(|p| p.department.clone())))
+                .children(email.clone().map(|e| {
+                    let mailto = format!("mailto:{e}");
+                    div()
+                        .id("profile-email")
+                        .text_sm()
+                        .text_color(theme.link)
+                        .cursor_pointer()
+                        .child(e)
+                        .on_click(move |_, _, cx| cx.open_url(&mailto))
+                }))
+                .when(p.is_none(), |d| d.child(div().text_xs().text_color(theme.muted_foreground).child("Loading profile…")))
+                .child(
+                    div()
+                        .pt_2()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("profile-chat")
+                                .px_3()
+                                .py_1()
+                                .rounded(px(4.))
+                                .bg(theme.primary)
+                                .text_color(theme.primary_foreground)
+                                .text_sm()
+                                .cursor_pointer()
+                                .child("Chat")
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.profile_card = None;
+                                    cx.emit(OpenChatWith(mri.clone()));
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("profile-close")
+                                .px_3()
+                                .py_1()
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_sm()
+                                .cursor_pointer()
+                                .child("Close")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.profile_card = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Chats: quote the message. Channels: reply in its thread.
@@ -303,11 +433,33 @@ impl ConversationView {
 
     fn render_row(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
+        if let Some((root, hidden)) = row.expand.clone() {
+            let theme = cx.theme();
+            return div()
+                .pl(px(24. + 40. + REPLY_INDENT))
+                .pt_1()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("expand-{root}")))
+                        .text_xs()
+                        .text_color(theme.primary)
+                        .cursor_pointer()
+                        .child(format!("Show {hidden} earlier {}", if hidden == 1 { "reply" } else { "replies" }))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.expanded.insert(root.clone());
+                            view.rebuild_rows();
+                            view.list.reset(view.rows.len());
+                            cx.notify();
+                        })),
+                )
+                .into_any_element();
+        }
         let deleted = matches!(row.display, Display::Deleted);
         let toolbar = (self.hovered == Some(ix) && !deleted && !matches!(row.display, Display::Notice(_)))
             .then(|| self.render_toolbar(row.msg, row.mine, cx).into_any_element());
         let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
         let Some(message) = self.messages.get(row.msg) else { return div().into_any_element() };
+        let palette = theme::palette(cx);
         let theme = cx.theme();
         let top = if row.show_header { px(14.) } else { px(2.) };
         let indent = if row.thread_reply { px(REPLY_INDENT) } else { px(0.) };
@@ -353,7 +505,7 @@ impl ConversationView {
             .px_3()
             .py_2()
             .rounded(px(6.))
-            .bg(theme::color(if row.mine { theme::OWN_BUBBLE } else { theme::OTHER_BUBBLE }))
+            .bg(if row.mine { palette.own_bubble } else { palette.other_bubble })
             .child(body)
             .children(edited)
             .children(toolbar);
@@ -412,15 +564,27 @@ impl ConversationView {
                 .into_any_element();
         }
 
-        let avatar_col = div().w(px(32.)).flex_none().when(row.show_header, |d| {
-            d.child(Avatar::new().name(row.sender.clone()).with_size(gpui_component::Size::Small))
-        });
+        let avatar_col = div()
+            .id(SharedString::from(format!("avatar-{}", message.id)))
+            .w(px(32.))
+            .flex_none()
+            .cursor_pointer()
+            .when(row.show_header, |d| d.child(Avatar::new().name(row.sender.clone()).with_size(gpui_component::Size::Small)))
+            .on_click(cx.listener(move |view, _, _, cx| view.show_profile(msg, cx)));
         let header = row.show_header.then(|| {
             div()
                 .flex()
                 .gap_2()
                 .text_xs()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(row.sender.clone()))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("sender-{}", message.id)))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(|d| d.underline())
+                        .child(row.sender.clone())
+                        .on_click(cx.listener(move |view, _, _, cx| view.show_profile(msg, cx))),
+                )
                 .child(div().text_color(theme.muted_foreground).child(row.time.clone()))
         });
         row_el
@@ -493,6 +657,7 @@ fn row_for(m: &Message, msg: usize, me: &str, show_header: bool) -> Row {
         display,
         thread_reply: false,
         thread_root: false,
+        expand: None,
     }
 }
 
@@ -514,7 +679,8 @@ fn chat_rows(messages: &[Message], me: &str) -> Vec<Row> {
 }
 
 /// Channels: each post followed by its replies (indented), threads ordered by the post's time.
-fn thread_rows(messages: &[Message], me: &str) -> Vec<Row> {
+/// Threads not in `expanded` show only their latest replies, behind a "Show N earlier" link.
+fn thread_rows(messages: &[Message], me: &str, expanded: &std::collections::HashSet<String>) -> Vec<Row> {
     let mut threads: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut order: Vec<&str> = Vec::new();
     for (i, m) in messages.iter().enumerate() {
@@ -530,9 +696,24 @@ fn thread_rows(messages: &[Message], me: &str) -> Vec<Row> {
     let mut out = Vec::with_capacity(messages.len());
     for root in order {
         let mut prev: Option<&str> = None;
-        for &i in &threads[root] {
+        let members = &threads[root];
+        let replies = members.iter().filter(|&&i| messages[i].id != root).count();
+        let hide = if expanded.contains(root) { 0 } else { replies.saturating_sub(VISIBLE_REPLIES) };
+        let mut skipped = 0;
+        for &i in members {
             let m = &messages[i];
             let is_root = m.id == root;
+            if !is_root && skipped < hide {
+                skipped += 1;
+                if skipped == hide {
+                    let anchor = out.last().map(|r: &Row| r.msg).unwrap_or(i);
+                    let mut row = row_for(m, anchor, me, false);
+                    row.expand = Some((root.to_string(), hide));
+                    out.push(row);
+                    prev = None;
+                }
+                continue;
+            }
             let show_header = is_root || prev != Some(m.sender_mri());
             let mut row = row_for(m, i, me, show_header);
             row.thread_reply = !is_root;
@@ -561,6 +742,7 @@ pub fn format_time(ms: i64) -> String {
 impl Render for ConversationView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let composer = self.ensure_composer(window, cx);
+        let profile_card = self.render_profile_card(cx);
         let theme = cx.theme();
         let header = div()
             .h(px(56.))
@@ -579,13 +761,15 @@ impl Render for ConversationView {
             }));
         let error = self.error.clone().map(|e| div().px_6().py_1().text_xs().text_color(theme.danger).child(e));
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme::color(theme::CHAT_BG))
+            .bg(theme::palette(cx).chat_bg)
             .child(header)
             .children(error)
             .child(list(self.list.clone(), cx.processor(Self::render_row)).flex_1().pb_4())
             .child(composer)
+            .children(profile_card)
     }
 }

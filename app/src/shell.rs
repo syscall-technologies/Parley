@@ -13,15 +13,17 @@ use gpui_component::switch::Switch;
 use gpui_component::{ActiveTheme, Disableable, Icon, Sizable, avatar::Avatar};
 use gpui_kit_assets::IconName;
 use teams_core::Session;
+use teams_core::activity::{self, Activity};
 use teams_core::csa::Chat;
 use teams_core::presence::{self, Availability};
 use teams_core::session::http_client;
 use tokio::sync::mpsc;
 
 use crate::backend::{Backend, SidebarData, UiEvent};
-use crate::conversation::{ConversationView, format_time};
+use crate::conversation::{ConversationView, OpenChatWith, format_time};
 use crate::platform;
-use crate::settings::Settings;
+use crate::settings::{Settings, ThemePref};
+use crate::theme;
 use crate::stats::StatsView;
 
 const CHAT_ROW_HEIGHT: f32 = 64.;
@@ -86,7 +88,11 @@ pub struct Shell {
     idle: bool,
     settings: Settings,
     show_settings: bool,
+    /// Activity feed, newest first.
+    activities: Vec<Activity>,
 }
+
+const ACTIVITY_ROW_HEIGHT: f32 = 72.;
 
 impl Shell {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -110,6 +116,7 @@ impl Shell {
             idle: false,
             settings: Settings::default(),
             show_settings: false,
+            activities: Vec::new(),
         };
         // Clicking a notification opens its chat (the tag is the conversation id).
         let weak = cx.entity().downgrade();
@@ -156,6 +163,7 @@ impl Shell {
         })
         .detach();
         self.settings = backend.settings();
+        theme::apply(self.settings.theme, None, cx);
         self.state = State::Ready(backend.clone());
         if let Some(data) = backend.cached_sidebar() {
             self.set_data(data, &backend.me);
@@ -197,9 +205,23 @@ impl Shell {
             });
         }
         self.state = State::Ready(backend);
-        // Dev aid for screenshots/tests: open the n-th chat (or a conversation id) at startup.
+        // Dev aid for screenshots/tests: open the n-th chat, a conversation id, or `tab:<name>`.
         if let Ok(target) = std::env::var("MSTEAMS_DEBUG_OPEN") {
-            match target.parse::<usize>() {
+            let tab = match target.as_str() {
+                "tab:activity" => Some(Tab::Activity),
+                "tab:teams" => Some(Tab::Teams),
+                "tab:calendar" => Some(Tab::Calendar),
+                "tab:settings" => {
+                    self.show_settings = true;
+                    None
+                }
+                _ => None,
+            };
+            if let Some(tab) = tab {
+                self.tab = tab;
+            }
+            if target.starts_with("tab:") {
+            } else { match target.parse::<usize>() {
                 Ok(ix) => {
                     if let Some(row) = self.chats.get(ix) {
                         let (id, name) = (row.id.clone(), row.name.clone());
@@ -210,9 +232,119 @@ impl Shell {
                     let title = self.chats.iter().find(|r| r.id == target).map(|r| r.title.clone()).unwrap_or(target.clone().into());
                     self.open(target, title, cx)
                 }
-            }
+            } }
         }
         self.sync(cx);
+        self.load_activity(cx);
+    }
+
+    /// Activity feed: cache first, then the server.
+    fn load_activity(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        self.set_activities(&backend.cached_window(activity::FEED, 100));
+        let task = backend.sync_messages(activity::FEED.to_string(), 100);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(messages)) = task.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.set_activities(&messages);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn set_activities(&mut self, messages: &[teams_core::chat::Message]) {
+        let mut list: Vec<Activity> = messages.iter().filter_map(Activity::from_message).collect();
+        list.sort_by(|a, b| b.at_ms.cmp(&a.at_ms));
+        self.activities = list;
+    }
+
+    fn open_activity(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(a) = self.activities.get_mut(ix) else { return };
+        a.is_read = true;
+        let Some(thread) = a.thread_id.clone() else { return };
+        let title = self
+            .chats
+            .iter()
+            .find(|r| r.id == thread)
+            .map(|r| r.title.clone())
+            .or_else(|| {
+                let data = self.data.as_ref()?;
+                data.sidebar.channel(&thread).map(|(t, c)| SharedString::from(format!("{} › {}", t.display_name, c.display_name)))
+            })
+            .unwrap_or_else(|| a.location.clone().unwrap_or_else(|| a.actor.clone()).into());
+        self.open(thread, title, cx);
+    }
+
+    fn render_activity(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        gpui::uniform_list(
+            "activity",
+            self.activities.len(),
+            cx.processor(|shell, range: std::ops::Range<usize>, _window, cx| {
+                range
+                    .filter_map(|ix| {
+                        let a = shell.activities.get(ix)?;
+                        let theme = cx.theme();
+                        let headline = format!("{} {}", a.actor, a.summary);
+                        Some(
+                            div()
+                                .w_full()
+                                .h(px(ACTIVITY_ROW_HEIGHT))
+                                .px_2()
+                                .child(
+                                    div()
+                                        .id(("activity", ix))
+                                        .size_full()
+                                        .px_2()
+                                        .rounded(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .gap_3()
+                                        .cursor_pointer()
+                                        .hover(|d| d.bg(theme.list_hover))
+                                        .child(Avatar::new().name(avatar_name(&a.actor)))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .text_sm()
+                                                                .when(!a.is_read, |d| d.font_weight(FontWeight::BOLD))
+                                                                .child(headline),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_none()
+                                                                .text_xs()
+                                                                .text_color(theme.muted_foreground)
+                                                                .child(format_time(a.at_ms)),
+                                                        ),
+                                                )
+                                                .child(div().truncate().text_xs().text_color(theme.muted_foreground).child(a.preview.clone()))
+                                                .children(a.location.clone().map(|l| {
+                                                    div().truncate().text_xs().text_color(theme.muted_foreground).child(l)
+                                                })),
+                                        )
+                                        .on_click(cx.listener(move |shell, _, _, cx| shell.open_activity(ix, cx))),
+                                )
+                                .into_any_element(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .size_full()
     }
 
     fn backend(&self) -> Option<Arc<Backend>> {
@@ -225,6 +357,9 @@ impl Shell {
     fn on_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
         let Some(backend) = self.backend() else { return };
         match event {
+            UiEvent::Message { conv, .. } if conv == activity::FEED => {
+                self.set_activities(&backend.cached_window(activity::FEED, 100));
+            }
             UiEvent::Message { conv, message } => {
                 let open = self.conversation.as_ref().filter(|c| c.read(cx).conv() == conv).cloned();
                 if let Some(view) = &open {
@@ -258,8 +393,9 @@ impl Shell {
                         self.chats.insert(at, row);
                         self.rebuild_list();
                     }
-                    // Unknown conversation: a new chat, or a channel (channels live in the Teams tab).
-                    None if !conv.ends_with("@thread.tacv2") => self.sync(cx),
+                    // Unknown conversation: a new chat. Channels live in the Teams tab and
+                    // `48:*` pseudo-conversations (notes, saved…) aren't chats.
+                    None if !conv.ends_with("@thread.tacv2") && !conv.starts_with("48:") => self.sync(cx),
                     None => {}
                 }
             }
@@ -270,6 +406,7 @@ impl Shell {
             }
             UiEvent::Resync => {
                 self.sync(cx);
+                self.load_activity(cx);
                 if let Some(view) = &self.conversation {
                     view.update(cx, |view, cx| view.refresh(cx));
                 }
@@ -298,6 +435,15 @@ impl Shell {
                 self.set_data(data, &backend.me);
             }
         }
+        cx.notify();
+    }
+
+    fn set_theme(&mut self, pref: ThemePref, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.theme = pref;
+        if let Some(backend) = self.backend() {
+            backend.save_settings(&self.settings);
+        }
+        theme::apply(pref, Some(window), cx);
         cx.notify();
     }
 
@@ -332,6 +478,31 @@ impl Shell {
                 Switch::new("show-hidden")
                     .checked(self.settings.show_hidden_chats)
                     .on_change(cx.listener(|shell, checked: &bool, _, cx| shell.set_show_hidden(*checked, cx)))
+                    .into_any_element(),
+                theme,
+            ))
+            .child(section("Appearance"))
+            .child(setting(
+                "Theme",
+                "System follows macOS light/dark mode.",
+                div()
+                    .flex()
+                    .gap_1()
+                    .children([ThemePref::System, ThemePref::Light, ThemePref::Dark].into_iter().map(|pref| {
+                        let active = self.settings.theme == pref;
+                        div()
+                            .id(SharedString::from(format!("theme-{pref:?}")))
+                            .px_3()
+                            .py_1()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(if active { theme.primary } else { theme.border })
+                            .text_sm()
+                            .cursor_pointer()
+                            .when(active, |d| d.text_color(theme.primary))
+                            .child(format!("{pref:?}"))
+                            .on_click(cx.listener(move |shell, _, window, cx| shell.set_theme(pref, window, cx)))
+                    }))
                     .into_any_element(),
                 theme,
             ))
@@ -514,10 +685,27 @@ impl Shell {
         cx.dismiss_system_notification(&conv);
         self.show_settings = false;
         let members = self.members(&conv);
-        self.conversation = Some(cx.new(|cx| ConversationView::new(backend, conv, title, members, cx)));
+        let view = cx.new(|cx| ConversationView::new(backend, conv, title, members, cx));
+        cx.subscribe(&view, |shell, _, event: &OpenChatWith, cx| shell.open_chat_with(&event.0, cx)).detach();
+        self.conversation = Some(view);
         self.update_conversation_subtitle(cx);
         self.update_badge();
         cx.notify();
+    }
+
+    /// Opens the existing 1:1 chat with `mri` (starting new chats comes with M7 chat management).
+    fn open_chat_with(&mut self, mri: &str, cx: &mut Context<Self>) {
+        let found = self.chats.iter().find(|r| r.partner.as_deref() == Some(mri)).map(|r| (r.id.clone(), r.title.clone()));
+        match found {
+            Some((id, title)) => {
+                self.tab = Tab::Chat;
+                self.open(id, title, cx);
+            }
+            None => {
+                self.status = Some("No existing chat with this person yet; starting new chats is coming.".into());
+                cx.notify();
+            }
+        }
     }
 
     /// Members of a chat with known names (for @mentions); channels use recent senders instead.
@@ -560,11 +748,14 @@ impl Shell {
         let (primary, muted) = (cx.theme().primary, cx.theme().muted_foreground);
         let gear_color = if self.show_settings { primary } else { muted };
         let theme = cx.theme();
+        let activity_unread = self.activities.iter().filter(|a| !a.is_read).count();
         let item = |tab: Tab, icon: IconName, label: &'static str, cx: &mut Context<Self>| {
             let active = self.tab == tab;
             let theme = cx.theme();
+            let count = if tab == Tab::Activity { activity_unread } else { 0 };
             div()
                 .id(label)
+                .relative()
                 .w_full()
                 .py_2()
                 .flex()
@@ -578,6 +769,20 @@ impl Shell {
                 .hover(|d| d.text_color(theme.primary))
                 .child(Icon::new(icon).size_5())
                 .child(label)
+                .when(count > 0, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(2.))
+                            .right(px(10.))
+                            .px(px(5.))
+                            .rounded_full()
+                            .bg(rgb(0xc4314b))
+                            .text_color(gpui::white())
+                            .text_size(px(10.))
+                            .child(count.to_string()),
+                    )
+                })
                 .on_click(cx.listener(move |shell, _, _, cx| {
                     shell.tab = tab;
                     cx.notify();
@@ -635,7 +840,8 @@ impl Shell {
         let body = match self.tab {
             Tab::Chat => self.render_chats(cx).into_any_element(),
             Tab::Teams => self.render_teams(cx).into_any_element(),
-            Tab::Activity | Tab::Calendar => div()
+            Tab::Activity => self.render_activity(cx).into_any_element(),
+            Tab::Calendar => div()
                 .p_4()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)

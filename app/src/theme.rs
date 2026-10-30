@@ -1,31 +1,60 @@
-//! Teams look: brand purple accent and chat surfaces (light mode for now;
-//! dark and high-contrast themes are on the parity list).
+//! Teams look: brand purple accent and chat surfaces, light and dark.
 
-use gpui::{App, Hsla, rgb};
-use gpui_component::Theme;
+use gpui::{App, Hsla, Window, WindowAppearance, rgb};
+use gpui_component::{Theme, ThemeMode};
+
+use crate::settings::ThemePref;
 
 pub const BRAND: u32 = 0x5b5fc7;
 const BRAND_HOVER: u32 = 0x4f52b2;
-/// Conversation background; messages sit on it as bubbles.
-pub const CHAT_BG: u32 = 0xf5f5f5;
-pub const OWN_BUBBLE: u32 = 0xe8ebfa;
-pub const OTHER_BUBBLE: u32 = 0xffffff;
-const RAIL_BG: u32 = 0xebebeb;
-const LIST_HOVER: u32 = 0xfafafa;
+const BRAND_DARK: u32 = 0x7f85f5;
+
+/// Chat surfaces that gpui-component's theme has no slot for.
+pub struct Palette {
+    /// Conversation background; messages sit on it as bubbles.
+    pub chat_bg: Hsla,
+    pub own_bubble: Hsla,
+    pub other_bubble: Hsla,
+}
 
 pub fn color(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
-pub fn apply(cx: &mut App) {
+pub fn palette(cx: &App) -> Palette {
+    if Theme::global(cx).is_dark() {
+        Palette { chat_bg: color(0x1f1f1f), own_bubble: color(0x2f2f4a), other_bubble: color(0x2d2d2d) }
+    } else {
+        Palette { chat_bg: color(0xf5f5f5), own_bubble: color(0xe8ebfa), other_bubble: color(0xffffff) }
+    }
+}
+
+/// Applies the user's theme choice (`System` follows the window's appearance).
+pub fn apply(pref: ThemePref, window: Option<&mut Window>, cx: &mut App) {
+    let dark = match pref {
+        ThemePref::Light => false,
+        ThemePref::Dark => true,
+        ThemePref::System => matches!(
+            window.map(|w| w.appearance()).unwrap_or(cx.window_appearance()),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        ),
+    };
+    Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
     Theme::update(cx, |theme| {
-        theme.primary = color(BRAND);
-        theme.primary_hover = color(BRAND_HOVER);
-        theme.link = color(BRAND);
-        theme.link_hover = color(BRAND_HOVER);
-        theme.ring = color(BRAND);
-        theme.sidebar = color(RAIL_BG);
-        theme.list_active = color(OTHER_BUBBLE);
-        theme.list_hover = color(LIST_HOVER);
+        let (brand, hover) = if dark { (BRAND_DARK, BRAND) } else { (BRAND, BRAND_HOVER) };
+        theme.primary = color(brand);
+        theme.primary_hover = color(hover);
+        theme.link = color(brand);
+        theme.link_hover = color(hover);
+        theme.ring = color(brand);
+        if dark {
+            theme.sidebar = color(0x141414);
+            theme.list_active = color(0x2d2d2d);
+            theme.list_hover = color(0x262626);
+        } else {
+            theme.sidebar = color(0xebebeb);
+            theme.list_active = color(0xffffff);
+            theme.list_hover = color(0xfafafa);
+        }
     });
 }
