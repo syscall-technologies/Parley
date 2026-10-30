@@ -9,6 +9,8 @@ use gpui::{
     Window, div, list, prelude::*, px, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::switch::Switch;
 use gpui_component::{ActiveTheme, Disableable, Icon, Sizable, avatar::Avatar};
 use gpui_kit_assets::IconName;
@@ -16,6 +18,7 @@ use teams_core::Session;
 use teams_core::activity::{self, Activity};
 use teams_core::csa::Chat;
 use teams_core::presence::{self, Availability};
+use teams_core::search::{MessageHit, PersonHit};
 use teams_core::session::http_client;
 use tokio::sync::mpsc;
 
@@ -58,6 +61,17 @@ struct ChatRow {
     favorite: bool,
     /// Title for the conversation pane (channels: "Team › Channel").
     title: SharedString,
+    picture: RowPicture,
+}
+
+/// What the row's avatar shows.
+#[derive(Clone)]
+enum RowPicture {
+    Initials,
+    /// Group chat: up to 3 other members (mri, name).
+    Group(Vec<(String, String)>),
+    /// Channel or team: the team's group id.
+    Team(String),
 }
 
 /// Chat list entries: section headers and rows (index into `Shell::chats`).
@@ -93,6 +107,17 @@ pub struct Shell {
     /// Activity feed, newest first.
     activities: Vec<Activity>,
     calendar: Option<Entity<CalendarView>>,
+    search_input: Option<Entity<InputState>>,
+    /// Search results (`None` = show the normal list).
+    search: Option<SearchResults>,
+}
+
+struct SearchResults {
+    query: String,
+    loading: bool,
+    people: Vec<PersonHit>,
+    messages: Vec<MessageHit>,
+    error: Option<SharedString>,
 }
 
 const ACTIVITY_ROW_HEIGHT: f32 = 72.;
@@ -121,6 +146,8 @@ impl Shell {
             show_settings: false,
             activities: Vec::new(),
             calendar: None,
+            search_input: None,
+            search: None,
         };
         // Clicking a notification opens its chat (the tag is the conversation id).
         let weak = cx.entity().downgrade();
@@ -228,7 +255,9 @@ impl Shell {
             if let Some(tab) = tab {
                 self.tab = tab;
             }
-            if target.starts_with("tab:") {
+            if let Some(q) = target.strip_prefix("search:") {
+                self.run_search(q.to_string(), cx);
+            } else if target.starts_with("tab:") {
             } else { match target.parse::<usize>() {
                 Ok(ix) => {
                     if let Some(row) = self.chats.get(ix) {
@@ -355,6 +384,176 @@ impl Shell {
         .size_full()
     }
 
+    fn ensure_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some(i) = &self.search_input {
+            return i.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search messages and people"));
+        cx.subscribe_in(&input, window, |shell, input, event: &InputEvent, _window, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                let q = input.read(cx).value().trim().to_string();
+                shell.run_search(q, cx);
+            }
+        })
+        .detach();
+        self.search_input = Some(input.clone());
+        input
+    }
+
+    fn run_search(&mut self, query: String, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        if query.is_empty() {
+            self.search = None;
+            cx.notify();
+            return;
+        }
+        self.tab = Tab::Chat;
+        self.search = Some(SearchResults { query: query.clone(), loading: true, people: Vec::new(), messages: Vec::new(), error: None });
+        let task = backend.search(query.clone());
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |shell, cx| {
+                if let Some(s) = shell.search.as_mut().filter(|s| s.query == query) {
+                    s.loading = false;
+                    match result {
+                        Ok((people, messages)) => {
+                            s.people = people;
+                            s.messages = messages;
+                        }
+                        Err(e) => s.error = Some(e.into()),
+                    }
+                }
+                cx.notify();
+            })
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search = None;
+        if let Some(i) = &self.search_input {
+            i.update(cx, |i, cx| i.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    fn render_search_results(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let Some(s) = &self.search else { return div().id("search-results") };
+        let header = |t: &'static str| div().px_4().pt_3().pb_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child(t);
+        let mut col = div().id("search-results").size_full().overflow_y_scroll().pb_4().flex().flex_col();
+        if s.loading {
+            col = col.child(div().px_4().py_2().text_sm().text_color(theme.muted_foreground).child("Searching…"));
+        }
+        if let Some(e) = &s.error {
+            col = col.child(div().px_4().py_2().text_xs().text_color(theme.danger).child(e.clone()));
+        }
+        if !s.people.is_empty() {
+            col = col.child(header("People"));
+            for (i, p) in s.people.iter().enumerate() {
+                let mri = p.mri.clone();
+                col = col.child(
+                    div()
+                        .id(("search-person", i))
+                        .mx_2()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(theme.list_hover))
+                        .child(self.avatar_for(Some(&p.mri), &p.name))
+                        .child(div().flex().flex_col().min_w_0().child(div().text_sm().truncate().child(p.name.clone())).child(
+                            div().text_xs().truncate().text_color(theme.muted_foreground).child(p.email.clone()),
+                        ))
+                        .on_click(cx.listener(move |shell, _, _, cx| shell.open_chat_with(&mri, cx))),
+                );
+            }
+        }
+        if !s.loading && s.messages.is_empty() && s.people.is_empty() && s.error.is_none() {
+            col = col.child(div().px_4().py_2().text_sm().text_color(theme.muted_foreground).child("No results."));
+        }
+        if !s.messages.is_empty() {
+            col = col.child(header("Messages"));
+            for (i, m) in s.messages.iter().enumerate() {
+                let (conv, fallback) = (m.conversation_id.clone(), m.location.clone());
+                let location = self.chats.iter().find(|r| r.id == m.conversation_id).map(|r| r.title.to_string()).unwrap_or(m.location.clone());
+                let when = chrono::DateTime::parse_from_rfc3339(&m.sent).map(|t| format_time(t.timestamp_millis())).unwrap_or_default();
+                col = col.child(
+                    div()
+                        .id(("search-msg", i))
+                        .overflow_hidden()
+                        .mx_2()
+                        .px_2()
+                        .py_2()
+                        .rounded(px(6.))
+                        .flex()
+                        .flex_col()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(theme.list_hover))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .text_xs()
+                                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(m.sender.clone()))
+                                .child(div().flex_none().text_color(theme.muted_foreground).child(when)),
+                        )
+                        .child(div().text_sm().line_clamp(2).child(m.preview.clone()))
+                        .child(div().text_xs().truncate().text_color(theme.muted_foreground).child(location))
+                        .on_click(cx.listener(move |shell, _, _, cx| {
+                            let title = shell.chats.iter().find(|r| r.id == conv).map(|r| r.title.clone()).unwrap_or(fallback.clone().into());
+                            shell.open(conv.clone(), title, cx);
+                        })),
+                );
+            }
+        }
+        col
+    }
+
+    fn manage_chat(&mut self, conv: String, pin: Option<bool>, mute: Option<bool>, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        let folders = self.data.as_ref().and_then(|d| d.sidebar.conversation_folders.clone());
+        let task = backend.manage_chat(conv, pin, mute, folders);
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |shell, cx| {
+                match result {
+                    Ok(data) => {
+                        if let Some(b) = shell.backend() {
+                            shell.set_data(data, &b.me);
+                        }
+                    }
+                    Err(e) => shell.status = Some(format!("Could not update chat: {e}").into()),
+                }
+                cx.notify();
+            })
+        })
+        .detach();
+    }
+
+    fn set_unread(&mut self, conv: String, unread: bool, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        if let Some(row) = self.chats.iter_mut().find(|r| r.id == conv) {
+            row.unread = unread;
+        }
+        self.update_badge();
+        let task = backend.set_unread(conv, unread);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(e)) = task.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.status = Some(format!("Could not mark chat: {e}").into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn calendar_view(&mut self, cx: &mut Context<Self>) -> Option<Entity<CalendarView>> {
         if self.calendar.is_none() {
             let backend = self.backend()?;
@@ -367,6 +566,21 @@ impl Shell {
             self.calendar = Some(view);
         }
         self.calendar.clone()
+    }
+
+    fn row_avatar(&self, row: &ChatRow) -> Avatar {
+        let Some(backend) = self.backend() else { return Avatar::new().name(avatar_name(&row.name)) };
+        let image = match &row.picture {
+            _ if row.partner.is_some() => return self.avatar_for(row.partner.as_deref(), &row.name),
+            RowPicture::Group(members) => backend.group_avatar(&row.id, members.clone()),
+            RowPicture::Team(group) => backend.team_avatar(group, &row.name),
+            RowPicture::Initials => None,
+        };
+        let avatar = Avatar::new().name(avatar_name(&row.name));
+        match image {
+            Some(img) => avatar.src(gpui::ImageSource::Image(img)),
+            None => avatar,
+        }
     }
 
     fn avatar_for(&self, mri: Option<&str>, name: &str) -> Avatar {
@@ -647,6 +861,7 @@ impl Shell {
                     muted: true,
                     partner: None,
                     favorite: true,
+                    picture: RowPicture::Initials,
                 })
             } else {
                 data.sidebar.channel(&item.conversation_id).map(|(team, channel)| ChatRow {
@@ -659,6 +874,7 @@ impl Shell {
                     muted: channel.is_muted,
                     partner: None,
                     favorite: true,
+                    picture: team.group_id().map(|g| RowPicture::Team(g.to_string())).unwrap_or(RowPicture::Initials),
                 })
             };
             if let Some(row) = row {
@@ -883,8 +1099,9 @@ impl Shell {
             )
     }
 
-    fn render_list_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_list_pane(&self, search: Option<Entity<InputState>>, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.tab {
+            Tab::Chat if self.search.is_some() => self.render_search_results(cx).into_any_element(),
             Tab::Chat => self.render_chats(cx).into_any_element(),
             Tab::Teams => self.render_teams(cx).into_any_element(),
             Tab::Activity => self.render_activity(cx).into_any_element(),
@@ -921,6 +1138,17 @@ impl Shell {
             .border_r_1()
             .border_color(theme.border)
             .child(header)
+            .children(search.filter(|_| self.tab == Tab::Chat).map(|input| {
+                div()
+                    .px_3()
+                    .pb_2()
+                    .on_key_down(cx.listener(|shell, ev: &gpui::KeyDownEvent, window, cx| {
+                        if ev.keystroke.key == "escape" {
+                            shell.clear_search(window, cx);
+                        }
+                    }))
+                    .child(Input::new(&input))
+            }))
             .child(div().flex_1().min_h_0().child(body))
     }
 
@@ -964,7 +1192,7 @@ impl Shell {
             .when(is_selected, |d| d.bg(theme.list_active))
             .hover(|d| d.bg(theme.list_hover))
             .child(
-                div().relative().flex_none().child(self.avatar_for(row.partner.as_deref(), &row.name)).children(
+                div().relative().flex_none().child(self.row_avatar(row)).children(
                     row.partner.as_ref().and_then(|p| self.presence.get(p)).map(|(a, activity)| {
                         presence_dot(*a, activity).absolute().bottom_0().right_0()
                     }),
@@ -1000,6 +1228,33 @@ impl Shell {
                     ),
             )
             .on_click(cx.listener(move |shell, _, _, cx| shell.open(id.clone(), name.clone(), cx)));
+        let (shell, conv, favorite, muted, unread) = (cx.entity().downgrade(), row.id.clone(), row.favorite, row.muted, row.unread);
+        let is_chat = !conv.ends_with("@thread.tacv2") && !conv.starts_with("48:");
+        let item = item.context_menu(move |menu, _, _| {
+            let action = |label: &'static str, f: Box<dyn Fn(&mut Shell, &mut Context<Shell>)>| {
+                let shell = shell.clone();
+                PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                    if let Some(s) = shell.upgrade() {
+                        s.update(cx, |s, cx| f(s, cx));
+                    }
+                })
+            };
+            let c = conv.clone();
+            let mut menu = menu.item(action(
+                if favorite { "Unpin" } else { "Pin" },
+                Box::new(move |s, cx| s.manage_chat(c.clone(), Some(!favorite), None, cx)),
+            ));
+            if is_chat {
+                let (c1, c2) = (conv.clone(), conv.clone());
+                menu = menu
+                    .item(action(if muted { "Unmute" } else { "Mute" }, Box::new(move |s, cx| s.manage_chat(c1.clone(), None, Some(!muted), cx))))
+                    .item(action(
+                        if unread { "Mark as read" } else { "Mark as unread" },
+                        Box::new(move |s, cx| s.set_unread(c2.clone(), !unread, cx)),
+                    ));
+            }
+            menu
+        });
         div().w_full().h(px(CHAT_ROW_HEIGHT)).px_2().child(item).into_any_element()
     }
 
@@ -1079,7 +1334,16 @@ impl Shell {
                     .cursor_pointer()
                     .hover(|d| d.bg(theme.list_hover))
                     .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size_4())
-                    .child(Avatar::new().name(avatar_name(&team.display_name)).with_size(gpui_component::Size::Small))
+                    .child({
+                        let a = Avatar::new().name(avatar_name(&team.display_name)).with_size(gpui_component::Size::Small);
+                        match (self.backend(), team.group_id()) {
+                            (Some(b), Some(g)) => match b.team_avatar(g, &team.display_name) {
+                                Some(img) => a.src(gpui::ImageSource::Image(img)),
+                                None => a,
+                            },
+                            _ => a,
+                        }
+                    })
                     .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(team.display_name.clone()))
                     .on_click(cx.listener(move |shell, _, _, cx| {
                         if !shell.expanded_teams.remove(&team_id) {
@@ -1133,6 +1397,18 @@ fn chat_row(c: &Chat, data: &SidebarData, me: &str, favorite: bool) -> ChatRow {
         muted: c.is_muted,
         partner: c.is_one_on_one.then(|| c.members.iter().find(|m| !m.mri.ends_with(me)).map(|m| m.mri.clone())).flatten(),
         favorite,
+        picture: if c.chat_type == "chat" && !c.is_one_on_one {
+            RowPicture::Group(
+                c.members
+                    .iter()
+                    .filter(|m| m.mri.starts_with("8:") && !m.mri.ends_with(me))
+                    .filter_map(|m| Some((m.mri.clone(), data.names.get(&m.mri)?.clone())))
+                    .take(3)
+                    .collect(),
+            )
+        } else {
+            RowPicture::Initials
+        },
     }
 }
 
@@ -1215,7 +1491,8 @@ fn preview(html: &str) -> String {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let search = matches!(self.state, State::Ready(_)).then(|| self.ensure_search_input(window, cx));
         let calendar = (self.tab == Tab::Calendar && !self.show_settings && matches!(self.state, State::Ready(_)))
             .then(|| self.calendar_view(cx))
             .flatten();
@@ -1226,7 +1503,7 @@ impl Render for Shell {
                 .flex()
                 .size_full()
                 .child(self.render_rail(cx))
-                .when(calendar.is_none(), |d| d.child(self.render_list_pane(cx)))
+                .when(calendar.is_none(), |d| d.child(self.render_list_pane(search.clone(), cx)))
                 .when(self.show_settings, |d| d.child(div().flex_1().min_w_0().h_full().child(self.render_settings(cx))))
                 .when_some(calendar.clone(), |d, c| d.child(div().flex_1().min_w_0().h_full().child(c)))
                 .when(!self.show_settings && calendar.is_none(), |d| d.child(div().flex_1().min_w_0().h_full().children(self.conversation.clone()).when(

@@ -10,6 +10,8 @@
 //!     probe act <conv> <edit|delete|react|unreact|read|typing|quote> <msgid> [text|key]
 //!     probe sendimg <conv> <png>  upload an inline image and send it
 //!     probe presence [<status>|reset]  show own presence, or set it (Available, Busy, DoNotDisturb, BeRightBack, Away, Offline)
+//!     probe search <query>     search messages and people
+//!     probe manage <conv> <pin|unpin|mute|unmute>   chat management (personal settings)
 //!     probe listen [secs]      print real-time Trouter events
 //!     probe sync               refresh sidebar (teams, channels, chats) + profiles into the cache
 //!     probe chats [n]          list cached chats, most recent first (* = unread)
@@ -58,6 +60,36 @@ fn main() {
             Ok(())
         }),
         Some("presence") => rt.block_on(presence_cmd(args.get(1).map(String::as_str))),
+        Some("search") if args.len() >= 2 => rt.block_on(async {
+            let session = Session::restore(http_client())?;
+            let q = args[1..].join(" ");
+            for p in teams_core::search::people(&session, &q, 5).await? {
+                println!("person  {} <{}>", p.name, p.email);
+            }
+            for m in teams_core::search::messages(&session, &q, 5).await? {
+                println!("message {} | {} | {:.70}", m.sent.get(..16).unwrap_or(""), m.location, m.preview);
+            }
+            Ok(())
+        }),
+        Some("manage") if args.len() == 3 => rt.block_on(async {
+            let session = Session::restore(http_client())?;
+            let conv = &args[1];
+            match args[2].as_str() {
+                "pin" | "unpin" => {
+                    let sb = teams_core::csa::sidebar(&session).await?;
+                    let folders = sb.conversation_folders.ok_or(Error::Other("no folders".into()))?;
+                    teams_core::csa::set_pinned(&session, &folders, conv, args[2] == "pin").await?;
+                }
+                "mute" => teams_core::chat::set_muted(&session, conv, true).await?,
+                "unmute" => teams_core::chat::set_muted(&session, conv, false).await?,
+                other => return Err(Error::Other(format!("unknown action {other}"))),
+            }
+            let sb = teams_core::csa::sidebar(&session).await?;
+            let pinned = sb.favorites().iter().any(|i| &i.conversation_id == conv);
+            let muted = sb.chats.iter().find(|c| &c.id == conv).map(|c| c.is_muted);
+            println!("{} ok -> pinned={pinned} muted={muted:?}", args[2]);
+            Ok(())
+        }),
         Some("listen") => rt.block_on(listen(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(60))),
         Some("chats") => chats(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(30)),
         Some("history") if args.len() >= 2 => rt.block_on(history(&args[1], args.get(2).is_some_and(|a| a == "--older"))),

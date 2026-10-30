@@ -167,3 +167,32 @@ Other endpoints seen: `PUT me/endpoints/`, `POST presence/getpresence/`, `POST p
 
 ## Profile pictures (verified)
 `GET {regionGtms.middleTier}/beta/users/{my oid}/profilepicturev2/{mri}?displayname={name}&size=HR64x64|HR96x96` with Bearer (spaces token) and `x-skypetoken`. Returns `image/jpeg`.
+
+## Chat management (verified in M7)
+- **Pin / unpin:**
+  - Request: `POST {chatSvcAggAfd}/api/v1/teams/users/me/conversationFolders?supportsAdditionalSystemGeneratedFolders=true&supportsSliceItems=true`
+  - Body: `{"folderHierarchyVersion":<current>,"supportsAdditionalSystemGeneratedFolders":true,"supportsSliceItems":true,"actions":[{"action":"AddItem"|"RemoveItem","folderId":"<…~Favorites>","itemId":<conv>}]}`
+  - The response is the updated folder set with a new `folderHierarchyVersion`.
+- **Mute:** `PUT {chatService}/v1/users/ME/conversations/{conv}/properties?name=alerts` with `{"alerts":"false"}` (mute) or `"true"` (unmute).
+- **Mark unread:** `PUT …/properties?name=consumptionHorizonBookmark` with `{"consumptionHorizonBookmark":"{msgId};{now};{clientmessageid}"}`. To clear it: `"0;{now};0"`.
+- **Mark all read:** `PATCH {chatService}/v1/users/ME/conversations` with `{"conversations":[{"id":…,"properties":{"consumptionhorizon":"{msgId};{now};{clientId}"}}…]}`. Returns 202.
+- Seen but not confirmed: `PUT …/properties?name=unpinnedTime` (number) together with `PUT …/properties?name=historyHiddenTime` (string). This is probably "hide" or "delete chat".
+- `PUT /v1/users/ME/properties?name=appConsumptionHorizon` with `{"appConsumptionHorizon":"{\"chat\":<ms>,\"channel\":<ms>,…}"}` (app-level badge horizon).
+
+## Search (Substrate, verified)
+- Auth: Bearer `https://substrate.office.com/.default`.
+- Headers: `x-anchormailbox: Oid:{oid}@{tid}`, `x-routingparameter-sessionkey: OID:{oid}@{tid}`, `x-client-version: T2.1`, `client-request-id`.
+- **Messages:** `POST https://substrate.office.com/searchservice/api/v2/query`
+  - Body: `{"EntityRequests":[{"entityType":"Message","contentSources":["Teams"],"propertySet":"Optimized","query":{"queryString":"NOT (isClientSoftDeleted:TRUE) AND <q>","displayQueryString":"<q>"},"size":N,"from":0}],"cvid","logicalId","scenario":{"Name":"powerbar",…}}`
+  - Results are at `EntitySets[].ResultSets[].Results[]`:
+    - `HitHighlightedSummary` (hits wrapped in `<c0>`)
+    - `Source.ClientThreadId` (conversation), `Source.InternetMessageId` (message id)
+    - `Source.From.EmailAddress.Name`, `Source.DateTimeSent`
+    - `Source.TeamName` / `ChannelName` / `ConversationTopic` / `DisplayTo`
+- **People:** `POST https://substrate.office.com/search/api/v1/suggestions?scenario=peoplepicker.newChat`
+  - Body: `{"EntityRequests":[{"Query":{"QueryString":<q>},"EntityType":"People","Size":N,"Provenances":["Mailbox","Directory"]}],"Scenario":{"Name":"peoplepicker.newChat"},…}`
+  - Results: `Groups[].Suggestions[]` with `MRI`, `DisplayName`, `EmailAddresses[]`, `UserPrincipalName`.
+
+## Pictures (verified)
+- **Group chat:** `GET {middleTier}/beta/users/{me}/mergedProfilePicturev2?usersInfo=[{"userId":<mri>,"displayName":…}…]&size=HR64x64` (up to 3 users), returns JPEG.
+- **Team:** `GET {middleTier}/beta/users/{me}/profilepicturev2/teams/{groupId}?etag=&displayName=…` returns JPEG.

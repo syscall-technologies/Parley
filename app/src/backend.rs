@@ -262,6 +262,48 @@ impl Backend {
         });
     }
 
+    /// Pins/unpins (`Some(bool)`) and/or mutes/unmutes a chat, then refreshes the sidebar.
+    pub fn manage_chat(&self, conv: String, pin: Option<bool>, mute: Option<bool>, folders: Option<teams_core::csa::ConversationFolders>) -> JoinHandle<Result<SidebarData>> {
+        let (session, store) = (self.session.clone(), self.store.clone());
+        self.spawn(async move {
+            if let (Some(pin), Some(folders)) = (pin, folders.as_ref()) {
+                teams_core::csa::set_pinned(&session, folders, &conv, pin).await.map_err(|e| e.to_string())?;
+            }
+            if let Some(mute) = mute {
+                chat::set_muted(&session, &conv, mute).await.map_err(|e| e.to_string())?;
+            }
+            let sidebar = sync::sync_sidebar(&session, &store).await.map_err(|e| e.to_string())?;
+            Ok(with_names(&store.lock().unwrap(), sidebar))
+        })
+    }
+
+    /// Marks a chat unread from its newest cached message (or clears the unread bookmark).
+    pub fn set_unread(&self, conv: String, unread: bool) -> JoinHandle<Result<()>> {
+        let (session, store) = (self.session.clone(), self.store.clone());
+        self.spawn(async move {
+            if !unread {
+                return chat::clear_unread_bookmark(&session, &conv).await.map_err(|e| e.to_string());
+            }
+            let newest = store.lock().unwrap().messages(&conv, 1).map_err(|e| e.to_string())?.pop();
+            let newest = match newest {
+                Some(m) => m,
+                None => chat::latest(&session, &conv, 1, 1).await.map_err(|e| e.to_string())?.messages.pop().ok_or("empty chat")?,
+            };
+            chat::mark_unread(&session, &conv, &newest).await.map_err(|e| e.to_string())
+        })
+    }
+
+    pub fn search(&self, query: String) -> JoinHandle<Result<(Vec<teams_core::search::PersonHit>, Vec<teams_core::search::MessageHit>)>> {
+        let session = self.session.clone();
+        self.spawn(async move {
+            let (people, messages) = tokio::join!(
+                teams_core::search::people(&session, &query, 8),
+                teams_core::search::messages(&session, &query, 25)
+            );
+            Ok((people.unwrap_or_default(), messages.map_err(|e| e.to_string())?))
+        })
+    }
+
     /// Calendar events overlapping `[from, to)` (RFC 3339 UTC).
     pub fn calendar(&self, from: String, to: String) -> JoinHandle<Result<Vec<teams_core::calendar::Event>>> {
         let session = self.session.clone();
@@ -295,7 +337,19 @@ impl Backend {
 
     /// Profile picture for `mri`, if downloaded; starts the download otherwise.
     pub fn avatar(&self, mri: &str, name: &str) -> Option<Arc<Image>> {
-        self.avatars.get(mri, name)
+        if !mri.starts_with("8:") {
+            return None; // bots, connectors, phone numbers
+        }
+        self.avatars.get(mri, teams_core::mt::Picture::Person { mri: mri.into(), name: name.into() })
+    }
+
+    /// Merged picture of a group chat (cache key: the conversation id).
+    pub fn group_avatar(&self, conv: &str, members: Vec<(String, String)>) -> Option<Arc<Image>> {
+        (!members.is_empty()).then(|| self.avatars.get(conv, teams_core::mt::Picture::Group { members })).flatten()
+    }
+
+    pub fn team_avatar(&self, group_id: &str, name: &str) -> Option<Arc<Image>> {
+        self.avatars.get(&format!("team:{group_id}"), teams_core::mt::Picture::Team { group_id: group_id.into(), name: name.into() })
     }
 
     pub fn images(&self) -> Arc<ImageCache> {
@@ -516,7 +570,8 @@ fn sniff_format(bytes: &[u8]) -> Option<ImageFormat> {
     }
 }
 
-/// Profile pictures: memory + disk cache (refreshed daily), downloaded on demand.
+/// Pictures of people, group chats and teams: memory + disk cache (refreshed
+/// daily), downloaded on demand. Keyed by MRI, conversation id or `team:{group}`.
 pub struct AvatarCache {
     session: Arc<Session>,
     rt: tokio::runtime::Handle,
@@ -544,10 +599,7 @@ impl AvatarCache {
         Some(self.dir.as_ref()?.join(format!("{safe}.jpg")))
     }
 
-    fn get(self: &Arc<Self>, mri: &str, name: &str) -> Option<Arc<Image>> {
-        if !mri.starts_with("8:") {
-            return None; // bots, connectors, phone numbers
-        }
+    fn get(self: &Arc<Self>, mri: &str, which: teams_core::mt::Picture) -> Option<Arc<Image>> {
         let mut images = self.images.lock().unwrap();
         if let Some(entry) = images.get(mri) {
             return entry.clone();
@@ -565,9 +617,9 @@ impl AvatarCache {
             images.insert(mri.to_string(), Some(img));
         }
         if !fresh {
-            let (this, mri, name) = (self.clone(), mri.to_string(), name.to_string());
+            let (this, mri) = (self.clone(), mri.to_string());
             self.rt.spawn(async move {
-                match teams_core::mt::profile_picture(&this.session, &this.me, &mri, &name, AVATAR_SIZE).await {
+                match teams_core::mt::picture(&this.session, &this.me, &which, AVATAR_SIZE).await {
                     Ok(bytes) => {
                         let bytes = bytes.unwrap_or_default();
                         if let Some(p) = this.path(&mri) {

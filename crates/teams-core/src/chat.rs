@@ -410,6 +410,57 @@ pub async fn mark_read(session: &Session, conversation_id: &str, message: &Messa
     check(resp, "chatsvc mark read").await
 }
 
+async fn put_property(session: &Session, conversation_id: &str, name: &str, value: serde_json::Value) -> Result<()> {
+    let (base, token) = chat_base(session).await?;
+    let resp = session
+        .http()
+        .put(format!("{base}/v1/users/ME/conversations/{}/properties?name={name}", encode(conversation_id)))
+        .header("Authentication", format!("skypetoken={token}"))
+        .header("behavioroverride", "redirectAs404")
+        .json(&serde_json::json!({ name: value }))
+        .send()
+        .await?;
+    check(resp, "chatsvc property").await
+}
+
+/// Mutes (no notifications) or unmutes a chat (`alerts` property, as strings).
+pub async fn set_muted(session: &Session, conversation_id: &str, muted: bool) -> Result<()> {
+    put_property(session, conversation_id, "alerts", (if muted { "false" } else { "true" }).into()).await
+}
+
+/// Marks a chat unread from `message` on (Teams' "Mark as unread").
+pub async fn mark_unread(session: &Session, conversation_id: &str, message: &Message) -> Result<()> {
+    let client_id = message.client_message_id.clone().unwrap_or_else(|| message.id.clone());
+    put_property(session, conversation_id, "consumptionHorizonBookmark", format!("{};{};{client_id}", message.id, now_ms()).into()).await
+}
+
+/// Clears an unread bookmark (after "Mark as unread", reading it again).
+pub async fn clear_unread_bookmark(session: &Session, conversation_id: &str) -> Result<()> {
+    put_property(session, conversation_id, "consumptionHorizonBookmark", format!("0;{};0", now_ms()).into()).await
+}
+
+/// "Mark all as read": one consumption horizon per (conversation, newest message).
+pub async fn mark_all_read(session: &Session, newest: &[(String, Message)]) -> Result<()> {
+    let (base, token) = chat_base(session).await?;
+    let now = now_ms();
+    let conversations: Vec<_> = newest
+        .iter()
+        .map(|(conv, m)| {
+            let client_id = m.client_message_id.clone().unwrap_or_else(|| m.id.clone());
+            serde_json::json!({"id": conv, "properties": {"consumptionhorizon": format!("{};{now};{client_id}", m.id)}})
+        })
+        .collect();
+    let resp = session
+        .http()
+        .patch(format!("{base}/v1/users/ME/conversations"))
+        .header("Authentication", format!("skypetoken={token}"))
+        .header("behavioroverride", "redirectAs404")
+        .json(&serde_json::json!({ "conversations": conversations }))
+        .send()
+        .await?;
+    check(resp, "chatsvc mark all read").await
+}
+
 async fn check(resp: reqwest::Response, what: &'static str) -> Result<()> {
     let status = resp.status();
     if !status.is_success() {

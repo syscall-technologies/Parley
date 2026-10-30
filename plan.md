@@ -265,6 +265,9 @@ For each platform, the verify step is the full parity checklist passing on that 
   5. **Calendar:** Day, Work week and Week; ‹ › and Today navigate; click an event, then **Open chat** opens the meeting chat, and **Join (browser)** opens Teams in your browser until our own meetings exist (M9+).
   6. **Right-click a message:** Reply (quote in chats, thread reply in channels) and Copy text. On your own messages, also Edit and Delete. Hovering now shows only the quick reactions.
   7. **Profile pictures:** in the chat list (1:1 chats), next to messages, in the Activity feed, on profile cards and in the rail. People without a photo keep their initials.
+  8. **Group chats** show the merged member picture; teams and pinned channels show the team picture.
+  9. **Right-click a chat:** Pin/Unpin (moves to/from Favorites), Mute/Unmute, Mark as unread/read.
+  10. **Search box** at the top of the chat list: Enter shows People and Messages; clicking a message opens its chat; Esc clears.
 - [x] **Chat list "hidden" question**: Boss says keep hidden group chats hidden by default, with a "Show hidden chats" setting.: CSA marks all 50 of your 1:1 chats and 38 old group chats `hidden`. New Teams clearly ignores this for 1:1 chats, so the app now lists them all. Do you see those old group chats (last active before 21/10) in official Teams? If not, I'll filter hidden group chats out again.
 
 ## Verification approach

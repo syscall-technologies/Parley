@@ -19,6 +19,8 @@ pub struct Sidebar {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ConversationFolders {
+    /// Optimistic-concurrency version; every folder change must send the current one.
+    pub folder_hierarchy_version: Option<i64>,
     #[serde(deserialize_with = "crate::de::null_default")]
     pub conversation_folders: Vec<Folder>,
 }
@@ -26,6 +28,8 @@ pub struct ConversationFolders {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Folder {
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub id: String,
     #[serde(deserialize_with = "crate::de::null_default")]
     pub name: String,
     /// `Favorites`, `RecentChats`, `TeamsAndChannels`, or a custom folder.
@@ -45,7 +49,17 @@ pub struct FolderItem {
     pub thread_type: String,
 }
 
+impl Team {
+    pub fn group_id(&self) -> Option<&str> {
+        self.channels.iter().find_map(|c| c.group_id.as_deref()).filter(|g| !g.is_empty())
+    }
+}
+
 impl Sidebar {
+    pub fn favorites_folder(&self) -> Option<&Folder> {
+        self.conversation_folders.as_ref()?.conversation_folders.iter().find(|f| f.folder_type == "Favorites")
+    }
+
     /// Pinned items, in the user's order.
     pub fn favorites(&self) -> &[FolderItem] {
         self.conversation_folders
@@ -84,6 +98,8 @@ pub struct Team {
 pub struct Channel {
     #[serde(deserialize_with = "crate::de::null_default")]
     pub id: String,
+    /// The team's AAD group id (same on every channel of a team).
+    pub group_id: Option<String>,
     #[serde(deserialize_with = "crate::de::null_default")]
     pub display_name: String,
     #[serde(deserialize_with = "crate::de::null_default")]
@@ -203,4 +219,35 @@ mod tests {
         assert_eq!(sb.channel("19:c@thread.tacv2").unwrap().1.display_name, "Ops");
         assert_eq!(sb.channel("19:team@thread.tacv2").unwrap().1.display_name, "General");
     }
+}
+
+/// Pins (`pin = true`) or unpins a chat/channel in the Favorites folder.
+/// Returns the folders as updated by the server (with the new version).
+pub async fn set_pinned(session: &Session, folders: &ConversationFolders, conversation_id: &str, pin: bool) -> Result<ConversationFolders> {
+    let skype = session.skype_token().await?;
+    let base = skype.gtms("chatSvcAggAfd").ok_or(Error::Other("no chatSvcAggAfd in regionGtms".into()))?;
+    let folder = folders
+        .conversation_folders
+        .iter()
+        .find(|f| f.folder_type == "Favorites")
+        .ok_or(Error::Other("no Favorites folder".into()))?;
+    let body = serde_json::json!({
+        "folderHierarchyVersion": folders.folder_hierarchy_version.unwrap_or(0),
+        "supportsAdditionalSystemGeneratedFolders": true,
+        "supportsSliceItems": true,
+        "actions": [{"action": if pin { "AddItem" } else { "RemoveItem" }, "folderId": folder.id, "itemId": conversation_id}],
+    });
+    let resp = session
+        .http()
+        .post(format!("{base}/api/v1/teams/users/me/conversationFolders?supportsAdditionalSystemGeneratedFolders=true&supportsSliceItems=true"))
+        .bearer_auth(session.access_token(auth::scope::CHATSVCAGG).await?)
+        .header("x-skypetoken", &skype.token)
+        .json(&body)
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(Error::Status("csa folders", status.as_u16(), resp.text().await?));
+    }
+    Ok(resp.json().await?)
 }

@@ -11,6 +11,7 @@ mod de;
 pub mod error;
 pub mod mt;
 pub mod presence;
+pub mod search;
 pub mod richtext;
 mod secret;
 pub mod session;

@@ -2,6 +2,29 @@
 
 Newest first. Every session ends with an entry here. Milestone checkboxes are in `plan.md`.
 
+## 2026-10-30 (night 8): teams3.har → chat management, search, group/team pictures
+
+- `captures/teams3.har` analysed (complete, 1,398 entries). Written up in `docs/protocol.md`.
+- **Chat management** (verified live on one chat, then restored: pin, unpin, mute, unmute):
+  - Pin/unpin: `csa::set_pinned` uses CSA `POST …/teams/users/me/conversationFolders` with an `AddItem` or `RemoveItem` action on the Favorites folder, plus `folderHierarchyVersion`.
+  - Mute: `chat::set_muted` sets `properties?name=alerts` to `"false"`/`"true"` (as strings).
+  - Mark unread: `chat::mark_unread` sets `consumptionHorizonBookmark = "{msgId};{now};{clientId}"`; `clear_unread_bookmark` sets it to `"0;{now};0"`.
+  - Mark all read: `chat::mark_all_read` sends `PATCH /v1/users/ME/conversations` with a horizon for each conversation. Not wired to the UI yet.
+  - UI: right-clicking a chat row offers Pin/Unpin, Mute/Unmute and Mark as unread/read.
+  - **Not done: hide/delete chat.** The capture had `unpinnedTime` + `historyHiddenTime` set together, which may be Teams' *delete chat*; waiting for Boss to confirm before implementing.
+- **Search** (`teams-core::search`, Substrate with a `substrate.office.com` token plus `x-anchormailbox: Oid:{oid}@{tid}`):
+  - Messages: `POST /searchservice/api/v2/query` (Message entity, Teams source). Hits include `ClientThreadId`, `InternetMessageId`, sender, a highlighted summary and team/channel.
+  - People: `POST /search/api/v1/suggestions` (peoplepicker scenario).
+  - Verified live for "netbird" (messages) and "tristan" (people).
+  - UI: a search box at the top of the chat list showing People and Messages results; click opens the chat; Esc clears. `MSTEAMS_DEBUG_OPEN=search:<q>`.
+- **Group chat and team pictures:**
+  - Group chats: `mergedProfilePicturev2?usersInfo=[…]` with up to 3 members.
+  - Teams: `profilepicturev2/teams/{groupId}`, where `groupId` comes from CSA channels.
+  - The avatar cache is generalised over people, group chats and teams.
+- Remaining M7 from the capture:
+  - **Files** (OneDrive/SharePoint): plan to use Graph `/me/drive` and the team drive via `groupId`, since the web client uses SharePoint's own REST.
+  - **Org chart**: not in the capture; Graph `/users/{id}/manager` and `/directReports` to try.
+
 ## 2026-10-30 (night 7): resource bar setting
 
 - Settings → Appearance → **Show resource usage bar** (on by default). When it's off, the `StatsView` entity is dropped, so CPU/RAM sampling stops too. The bottom bar still appears while there's a status message (e.g. "Offline, reconnecting…").
