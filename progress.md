@@ -2,6 +2,39 @@
 
 Newest first. Every session ends with an entry here. Milestone checkboxes are in `plan.md`.
 
+## 2026-10-30 (evening 2): M4 real-time (pending Boss device checks)
+
+### Done
+- `teams-core::trouter`: the Trouter `/v4/c` client. The protocol was taken from the web client's WebSocket frames in the HAR.
+  - It opens the socket directly; the old `/v4/a` handshake is no longer used.
+  - Auth: `user.authenticate` with an **`ic3.teams.office.com`** bearer token.
+  - On `trouter.connected`, it registers with the registrar (`TeamsCDLWebWorker`, TTL 3600) using `X-Skypetoken`.
+  - Every `3:::` push is acknowledged, echoing `MS-CV` and `trouter-request`.
+  - `trouter.message_loss` is acknowledged with `trouter.processed_message_loss`, then the app resyncs over REST.
+  - Ping every 30 s. A watchdog treats 95 s of silence as a dead socket.
+  - It reconnects proactively every 50 min to keep tokens and registration fresh, with exponential backoff from 1 s to 60 s.
+  - 4 tests.
+- `chat::send_html`, using the web client's exact body. `probe send <conv> <text>` and `probe listen [secs]` were added.
+- App:
+  - The backend stores pushed `NewMessage` and `MessageUpdate` events in SQLite, then emits UI events.
+  - The shell moves the chat to the top with a new preview and time, marks it unread unless it's open or the message is yours, and re-reads the open conversation from the cache.
+  - An unknown chat triggers a sidebar sync. `ConversationUpdate`, `ThreadUpdate`, (re)connect and `message_loss` also trigger a sidebar sync plus a refresh of the open conversation.
+  - "Name is typing…" shows in the conversation header (from `Control/Typing`, cleared after 6 s or on `ClearTyping`).
+  - The status bar shows "Offline, reconnecting…" while the socket is down.
+- **Fix:** the sync functions held the store lock across network calls, so UI reads could stall for seconds. `teams-store::sync` now takes `&Mutex<Store>` and locks only around each SQLite call.
+
+### Verification so far
+- `probe listen`: connected and registered in about 1 s.
+- `probe send 48:notes …` (your private notes-to-self chat) produced a `NewMessage` push about **0.3 s** after sending.
+- GUI: a note sent from `probe` appeared live in the open conversation within the 2 s capture.
+
+### Waiting on Boss
+- Send a message to yourself or a colleague from your phone: it should appear in the app within about 1 s, and the chat should jump to the top.
+- Sleep the Mac for a minute, wake it, then switch Wi-Fi. The status bar should show "Offline, reconnecting…" briefly, then recover, and messages sent meanwhile should appear.
+
+### Notes
+- `48:notes` (your private notes-to-self chat) is not part of the CSA chat list. Teams shows it as a pinned chat; that's tracked for M7 (chat management).
+
 ## 2026-10-30 (late): M3 GUI shell (pending Boss checks)
 
 ### Done

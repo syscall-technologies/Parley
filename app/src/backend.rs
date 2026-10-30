@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use gpui::{Image, ImageFormat, ImageSource};
 use teams_core::chat::Message;
 use teams_core::csa::Sidebar;
+use teams_core::trouter::{self, Event};
 use teams_core::{Session, ams};
 use teams_store::{Store, sync};
 use tokio::runtime::Runtime;
@@ -24,10 +25,21 @@ pub const VISIBLE_MESSAGES: u32 = 200;
 pub struct Backend {
     rt: Runtime,
     session: Arc<Session>,
-    store: Arc<tokio::sync::Mutex<Store>>,
+    store: Arc<Mutex<Store>>,
     /// Our user's object id (without the `8:orgid:` prefix).
     pub me: String,
     images: Arc<ImageCache>,
+}
+
+/// Real-time changes for the UI, after the cache has been updated.
+pub enum UiEvent {
+    /// A message was added, edited or deleted (already stored).
+    Message { conv: String, message: Message },
+    /// Someone is typing (`None` = stopped).
+    Typing { conv: String, who: Option<String> },
+    /// Pushes may have been missed or a chat appeared/changed: resync over REST.
+    Resync,
+    Online(bool),
 }
 
 /// Sidebar plus display names of chat members (`mri` → name).
@@ -45,7 +57,7 @@ impl Backend {
         let store = Store::open(&teams_store::default_path()).map_err(|e| e.to_string())?;
         let session = Arc::new(session);
         let images = Arc::new(ImageCache::new(session.clone(), rt.handle().clone(), image_ready));
-        Ok(Arc::new(Self { rt, session, store: Arc::new(tokio::sync::Mutex::new(store)), me, images }))
+        Ok(Arc::new(Self { rt, session, store: Arc::new(Mutex::new(store)), me, images }))
     }
 
     fn spawn<F, T>(&self, f: F) -> JoinHandle<T>
@@ -56,13 +68,41 @@ impl Backend {
         self.rt.spawn(f)
     }
 
+    /// Starts the Trouter push channel; events arrive after the cache is updated.
+    pub fn start_realtime(&self) -> mpsc::UnboundedReceiver<UiEvent> {
+        let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+        let (tr_tx, mut tr_rx) = mpsc::unbounded_channel();
+        self.spawn(trouter::run(self.session.clone(), tr_tx));
+        let store = self.store.clone();
+        self.spawn(async move {
+            while let Some(event) = tr_rx.recv().await {
+                let ui = match event {
+                    Event::Connected => {
+                        let _ = ui_tx.send(UiEvent::Online(true));
+                        UiEvent::Resync
+                    }
+                    Event::MessageLoss => UiEvent::Resync,
+                    Event::Disconnected(_) => UiEvent::Online(false),
+                    Event::Push(push) => match handle_push(&store, push).await {
+                        Some(ui) => ui,
+                        None => continue,
+                    },
+                };
+                if ui_tx.send(ui).is_err() {
+                    break;
+                }
+            }
+        });
+        ui_rx
+    }
+
     pub fn images(&self) -> Arc<ImageCache> {
         self.images.clone()
     }
 
     /// Instant, from the local cache.
     pub fn cached_sidebar(&self) -> Option<SidebarData> {
-        let store = self.store.blocking_lock();
+        let store = self.store.lock().unwrap();
         let sidebar = store.sidebar().ok()??;
         Some(with_names(&store, sidebar))
     }
@@ -70,24 +110,27 @@ impl Backend {
     pub fn sync_sidebar(&self) -> JoinHandle<Result<SidebarData>> {
         let (session, store) = (self.session.clone(), self.store.clone());
         self.spawn(async move {
-            let mut store = store.lock().await;
-            let sidebar = sync::sync_sidebar(&session, &mut store).await.map_err(|e| e.to_string())?;
-            Ok(with_names(&store, sidebar))
+            let sidebar = sync::sync_sidebar(&session, &store).await.map_err(|e| e.to_string())?;
+            Ok(with_names(&store.lock().unwrap(), sidebar))
         })
     }
 
     /// Instant, from the local cache. Oldest first.
     pub fn cached_messages(&self, conv: &str) -> Vec<Message> {
-        self.store.blocking_lock().messages(conv, VISIBLE_MESSAGES).unwrap_or_default()
+        self.store.lock().unwrap().messages(conv, VISIBLE_MESSAGES).unwrap_or_default()
+    }
+
+    /// Instant, from the local cache: the newest `limit` messages, oldest first.
+    pub fn cached_window(&self, conv: &str, limit: u32) -> Vec<Message> {
+        self.store.lock().unwrap().messages(conv, limit).unwrap_or_default()
     }
 
     /// Fetches new messages, then returns the updated window (oldest first).
     pub fn sync_messages(&self, conv: String, limit: u32) -> JoinHandle<Result<Vec<Message>>> {
         let (session, store) = (self.session.clone(), self.store.clone());
         self.spawn(async move {
-            let mut store = store.lock().await;
-            sync::sync_messages(&session, &mut store, &conv).await.map_err(|e| e.to_string())?;
-            store.messages(&conv, limit).map_err(|e| e.to_string())
+            sync::sync_messages(&session, &store, &conv).await.map_err(|e| e.to_string())?;
+            store.lock().unwrap().messages(&conv, limit).map_err(|e| e.to_string())
         })
     }
 
@@ -95,13 +138,36 @@ impl Backend {
     pub fn load_older(&self, conv: String, limit: u32) -> JoinHandle<Result<Option<Vec<Message>>>> {
         let (session, store) = (self.session.clone(), self.store.clone());
         self.spawn(async move {
-            let mut store = store.lock().await;
-            let n = sync::load_older(&session, &mut store, &conv).await.map_err(|e| e.to_string())?;
+            let n = sync::load_older(&session, &store, &conv).await.map_err(|e| e.to_string())?;
             if n == 0 {
                 return Ok(None);
             }
-            store.messages(&conv, limit + n as u32).map(Some).map_err(|e| e.to_string())
+            store.lock().unwrap().messages(&conv, limit + n as u32).map(Some).map_err(|e| e.to_string())
         })
+    }
+}
+
+async fn handle_push(store: &Mutex<Store>, push: trouter::Push) -> Option<UiEvent> {
+    match push.resource_type.as_str() {
+        "NewMessage" | "MessageUpdate" => {
+            let conv = push.conversation_id()?;
+            let mut message: Message = serde_json::from_value(push.resource).ok()?;
+            message.conversation_id = conv.clone();
+            match message.message_type.as_str() {
+                "Control/Typing" => Some(UiEvent::Typing { conv, who: message.display_name.or(Some(String::new())) }),
+                "Control/ClearTyping" => Some(UiEvent::Typing { conv, who: None }),
+                t if t.starts_with("Control/") => None,
+                _ => {
+                    if let Err(e) = store.lock().unwrap().upsert_messages(&conv, std::slice::from_ref(&message)) {
+                        log::warn!("store push: {e}");
+                    }
+                    Some(UiEvent::Message { conv, message })
+                }
+            }
+        }
+        // New chats, renames, membership changes: the sidebar needs a refresh.
+        "ConversationUpdate" | "ThreadUpdate" => Some(UiEvent::Resync),
+        _ => None,
     }
 }
 

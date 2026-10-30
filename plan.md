@@ -129,7 +129,7 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
 - SQLite cache with incremental sync.
 - Verify: `probe chats` and `probe history <id>` match what the web client shows.
 
-- [ ] **M3 GUI shell**
+- [x] **M3 GUI shell** (done 2026-10-30, checked by Boss)
 - A Teams-like layout:
   - left rail: Activity, Chat, Teams, Calendar
   - list pane: chats, or teams with their channels

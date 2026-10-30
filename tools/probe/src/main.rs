@@ -6,6 +6,8 @@
 //!     probe gtms [filter]      print regionGtms service hosts
 //!     probe get <svc> <path>   raw authenticated GET (svc: chat | csa | mt | url | ams)
 //!     probe profile <mri>...   fetch short profiles
+//!     probe send <conv> <text>  send a plain-text message (use 48:notes to message yourself)
+//!     probe listen [secs]      print real-time Trouter events
 //!     probe sync               refresh sidebar (teams, channels, chats) + profiles into the cache
 //!     probe chats [n]          list cached chats, most recent first (* = unread)
 //!     probe history <n|id> [--older]   sync and print a conversation (n = index from `chats`)
@@ -30,6 +32,14 @@ fn main() {
         Some("logout") => Session::logout().map(|()| println!("logged out")),
         Some("gtms") => rt.block_on(gtms(args.get(1).map(String::as_str).unwrap_or(""))),
         Some("sync") => rt.block_on(sync()),
+        Some("send") if args.len() == 3 => rt.block_on(async {
+            let session = Session::restore(http_client())?;
+            let html = format!("<p>{}</p>", args[2].replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"));
+            let id = teams_core::chat::send_html(&session, &args[1], &html).await?;
+            println!("sent, id {id}");
+            Ok(())
+        }),
+        Some("listen") => rt.block_on(listen(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(60))),
         Some("chats") => chats(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(30)),
         Some("history") if args.len() >= 2 => rt.block_on(history(&args[1], args.get(2).is_some_and(|a| a == "--older"))),
         Some("profile") => rt.block_on(profiles(&args[1..])),
@@ -167,9 +177,9 @@ fn store_err(e: teams_store::Error) -> Error {
 
 async fn sync() -> Result<()> {
     let session = Session::restore(http_client())?;
-    let mut store = store()?;
+    let store = std::sync::Mutex::new(store()?);
     let t = Instant::now();
-    let sb = sync::sync_sidebar(&session, &mut store).await.map_err(store_err)?;
+    let sb = sync::sync_sidebar(&session, &store).await.map_err(store_err)?;
     let channels: usize = sb.teams.iter().map(|t| t.channels.len()).sum();
     println!("{} teams, {channels} channels, {} chats in {:?}", sb.teams.len(), sb.chats.len(), t.elapsed());
     println!("cache: {}", teams_store::default_path().display());
@@ -218,19 +228,19 @@ fn chats(limit: usize) -> Result<()> {
 
 async fn history(which: &str, older: bool) -> Result<()> {
     let session = Session::restore(http_client())?;
-    let mut store = store()?;
+    let store = std::sync::Mutex::new(store()?);
     let conv = match which.parse::<usize>() {
-        Ok(i) => sorted_chats(&store)?.get(i).ok_or(Error::Other(format!("no chat #{i}")))?.id.clone(),
+        Ok(i) => sorted_chats(&store.lock().unwrap())?.get(i).ok_or(Error::Other(format!("no chat #{i}")))?.id.clone(),
         Err(_) => which.to_string(),
     };
     let t = Instant::now();
     let n = if older {
-        sync::load_older(&session, &mut store, &conv).await
+        sync::load_older(&session, &store, &conv).await
     } else {
-        sync::sync_messages(&session, &mut store, &conv).await
+        sync::sync_messages(&session, &store, &conv).await
     }
     .map_err(store_err)?;
-    let messages = store.messages(&conv, 40).map_err(store_err)?;
+    let messages = store.lock().unwrap().messages(&conv, 40).map_err(store_err)?;
     for m in &messages {
         let when = m.arrival_time.as_deref().and_then(|t| t.get(..16)).unwrap_or("").replace('T', " ");
         let who = m.display_name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| m.sender_mri().to_string());
@@ -271,4 +281,28 @@ fn html_to_text(html: &str) -> String {
         .replace("&#39;", "'")
         .replace("&amp;", "&");
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+async fn listen(secs: u64) -> Result<()> {
+    use teams_core::trouter::{self, Event};
+    let session = std::sync::Arc::new(Session::restore(http_client())?);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(trouter::run(session, tx));
+    let deadline = tokio::time::sleep(std::time::Duration::from_secs(secs));
+    tokio::pin!(deadline);
+    let t = Instant::now();
+    loop {
+        tokio::select! {
+            _ = &mut deadline => return Ok(()),
+            ev = rx.recv() => match ev {
+                Some(Event::Push(p)) => {
+                    let mt = p.resource.get("messagetype").and_then(|v| v.as_str()).unwrap_or("");
+                    println!("{:6.1}s push {:22} {:18} conv={}", t.elapsed().as_secs_f32(), p.resource_type, mt,
+                        p.conversation_id().unwrap_or_default());
+                }
+                Some(other) => println!("{:6.1}s {other:?}", t.elapsed().as_secs_f32()),
+                None => return Ok(()),
+            }
+        }
+    }
 }

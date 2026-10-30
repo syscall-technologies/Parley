@@ -14,7 +14,7 @@ use teams_core::csa::Chat;
 use teams_core::session::http_client;
 use tokio::sync::mpsc;
 
-use crate::backend::{Backend, SidebarData};
+use crate::backend::{Backend, SidebarData, UiEvent};
 use crate::conversation::{ConversationView, format_time};
 use crate::stats::StatsView;
 
@@ -49,6 +49,9 @@ pub struct Shell {
     expanded_teams: HashSet<String>,
     conversation: Option<Entity<ConversationView>>,
     syncing: bool,
+    /// A resync was requested while one was running.
+    resync_pending: bool,
+    online: bool,
     status: Option<SharedString>,
     stats: Entity<StatsView>,
 }
@@ -63,6 +66,8 @@ impl Shell {
             expanded_teams: HashSet::new(),
             conversation: None,
             syncing: false,
+            resync_pending: false,
+            online: false,
             status: None,
             stats: cx.new(StatsView::new),
         };
@@ -101,6 +106,15 @@ impl Shell {
         if let Some(data) = backend.cached_sidebar() {
             self.set_data(data, &backend.me);
         }
+        let mut events = backend.start_realtime();
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = events.recv().await {
+                if this.update(cx, |shell, cx| shell.on_event(event, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         self.state = State::Ready(backend);
         // Dev aid for screenshots/tests: open the n-th chat (or a conversation id) at startup.
         if let Ok(target) = std::env::var("MSTEAMS_DEBUG_OPEN") {
@@ -124,8 +138,55 @@ impl Shell {
         }
     }
 
+    fn on_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        match event {
+            UiEvent::Message { conv, message } => {
+                let open = self.conversation.as_ref().filter(|c| c.read(cx).conv() == conv).cloned();
+                if let Some(view) = &open {
+                    view.update(cx, |view, cx| view.reload(cx));
+                }
+                let mine = message.sender_mri().ends_with(&backend.me);
+                match self.chats.iter().position(|r| r.id == conv) {
+                    Some(ix) => {
+                        let mut row = self.chats.remove(ix);
+                        if !message.is_deleted() && !message.message_type.starts_with("ThreadActivity") {
+                            row.preview = preview(&message.content).into();
+                            row.time = format_time(message.arrival_ms()).into();
+                        }
+                        row.unread |= open.is_none() && !mine;
+                        self.chats.insert(0, row);
+                    }
+                    // Unknown conversation: a new chat, or a channel (channels live in the Teams tab).
+                    None if !conv.ends_with("@thread.tacv2") => self.sync(cx),
+                    None => {}
+                }
+            }
+            UiEvent::Typing { conv, who } => {
+                if let Some(view) = self.conversation.as_ref().filter(|c| c.read(cx).conv() == conv) {
+                    view.update(cx, |view, cx| view.set_typing(who, cx));
+                }
+            }
+            UiEvent::Resync => {
+                self.sync(cx);
+                if let Some(view) = &self.conversation {
+                    view.update(cx, |view, cx| view.refresh(cx));
+                }
+            }
+            UiEvent::Online(online) => {
+                self.online = online;
+                self.status = (!online).then(|| "Offline, reconnecting…".into());
+            }
+        }
+        cx.notify();
+    }
+
     fn sync(&mut self, cx: &mut Context<Self>) {
         let Some(backend) = self.backend() else { return };
+        if self.syncing {
+            self.resync_pending = true;
+            return;
+        }
         self.syncing = true;
         let task = backend.sync_sidebar();
         cx.spawn(async move |this, cx| {
@@ -135,9 +196,14 @@ impl Shell {
                 match result {
                     Ok(data) => {
                         shell.set_data(data, &backend.me);
-                        shell.status = None;
+                        if shell.online {
+                            shell.status = None;
+                        }
                     }
                     Err(e) => shell.status = Some(format!("Sync failed: {e}").into()),
+                }
+                if std::mem::take(&mut shell.resync_pending) {
+                    shell.sync(cx);
                 }
                 cx.notify();
             })

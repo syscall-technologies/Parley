@@ -114,3 +114,20 @@ Other endpoints seen: `PUT me/endpoints/`, `POST presence/getpresence/`, `POST p
 - Body: a JSON array of MRIs; send at most 100 per request.
 - Headers: `Authorization: Bearer <api.spaces.skype.com token>`, `x-skypetoken`.
 - Response: `{value: [{mri, displayName, email, jobTitle, userPrincipalName, …}]}`.
+
+## Real-time: Trouter `/v4/c` (verified in M4)
+1. `wss://{host of regionGtms.calling_trouterUrl}/v4/c?tc={"cv":…,"ua":"TeamsCDL","hr":"","v":"1415/…"}&timeout=40&epid=<uuid>&cor_id=<uuid>&con_num=<ms>_<n>`
+   - Header: `Origin: https://teams.microsoft.com`.
+   - There's no pre-handshake.
+2. The server sends `1::`. Reply with `5:::{"name":"user.authenticate","args":[{"headers":{"X-Ms-Test-User":"False","Authorization":"Bearer <ic3.teams.office.com token>","X-MS-Migration":"True"}}]}`.
+3. The server sends `5:1::{"name":"trouter.connected","args":[{id, ccid, url, surl, …}]}`. Then register:
+   - Request: `POST regionGtms.calling_registrarUrl` with header `X-Skypetoken`.
+   - Body: `{"clientDescription":{"appId":"TeamsCDLWebWorker","aesKey":"","languageId":"en-US","platform":"chrome","templateKey":"TeamsCDLWebWorker_2.7","platformUIVersion":"1415/…"},"registrationId":<epid>,"nodeId":"","transports":{"TROUTER":[{"context":"","path":<surl>,"ttl":3600}]}}`
+   - Response: 202.
+4. `5:N::{"name":"trouter.message_loss","args":[{droppedIndicators:[…]}]}`: reply `5:K+::{"name":"trouter.processed_message_loss","args":<same>}`, then resync over REST.
+5. Pushes arrive as `3:::{"id":…,"method":"POST","url":"/v4/f/…/messaging","headers":{…},"body":"<json>"}`.
+   - Acknowledge with `3:::{"id":…,"status":200,"headers":{"MS-CV":…,"trouter-request":…,"trouter-client":"{\"cd\":1}"},"body":""}`.
+   - The body is `{"time","type":"EventMessage","resourceType":"NewMessage"|"MessageUpdate"|"ConversationUpdate"|"ThreadUpdate"|"CustomUserProperties"|…,"resourceLink","resource":{…}}`.
+   - For messages, `resource` is the message as chatsvc returns it, plus `conversationLink`.
+   - Typing indicators are `NewMessage` events with `messagetype` `Control/Typing` or `Control/ClearTyping`.
+6. Ping: `5:N+::{"name":"ping"}`; the server replies `6:::N+["pong"]`. Activity: `5:N+::{"name":"user.activity","args":[{"state":"active","cv":…}]}`.

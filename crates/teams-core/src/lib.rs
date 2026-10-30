@@ -11,6 +11,7 @@ pub mod mt;
 pub mod richtext;
 mod secret;
 pub mod session;
+pub mod trouter;
 
 pub use error::{Error, Result};
 pub use session::Session;

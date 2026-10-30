@@ -37,8 +37,13 @@ pub struct ConversationView {
     limit: u32,
     loading_older: bool,
     at_beginning: bool,
+    /// "Name is typing…", cleared by ClearTyping or after a few seconds.
+    typing: Option<(SharedString, std::time::Instant)>,
     error: Option<SharedString>,
 }
+
+/// Teams re-sends Control/Typing every few seconds while someone types.
+const TYPING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 
 impl ConversationView {
     pub fn new(backend: Arc<Backend>, conv: String, title: SharedString, cx: &mut Context<Self>) -> Self {
@@ -59,6 +64,7 @@ impl ConversationView {
             limit: VISIBLE_MESSAGES,
             loading_older: false,
             at_beginning: false,
+            typing: None,
             error: None,
         };
         view.set_messages(&backend.cached_messages(&conv));
@@ -82,6 +88,32 @@ impl ConversationView {
                 }
                 cx.notify();
             })
+        })
+        .detach();
+    }
+
+    /// Re-reads the visible window from the cache (after a pushed message was stored).
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        let messages = self.backend.cached_window(&self.conv, self.limit);
+        self.typing = None;
+        self.set_messages(&messages);
+        cx.notify();
+    }
+
+    pub fn set_typing(&mut self, who: Option<String>, cx: &mut Context<Self>) {
+        self.typing = who.map(|w| {
+            let name = if w.is_empty() { "Someone".to_string() } else { w };
+            (format!("{name} is typing…").into(), std::time::Instant::now())
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TYPING_TIMEOUT).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.typing.as_ref().is_some_and(|(_, at)| at.elapsed() >= TYPING_TIMEOUT) {
+                    view.typing = None;
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -260,8 +292,11 @@ impl Render for ConversationView {
             .items_center()
             .border_b_1()
             .border_color(theme.border)
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(self.title.clone());
+            .gap_3()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
+            .children(self.typing.as_ref().map(|(t, _)| {
+                div().text_xs().italic().text_color(theme.muted_foreground).child(t.clone())
+            }));
         let error = self.error.clone().map(|e| {
             div().px_6().py_1().text_xs().text_color(theme.danger).child(e)
         });
