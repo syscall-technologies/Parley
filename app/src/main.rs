@@ -1,4 +1,5 @@
 mod backend;
+mod composer;
 mod conversation;
 mod shell;
 mod stats;

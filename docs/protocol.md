@@ -131,3 +131,14 @@ Other endpoints seen: `PUT me/endpoints/`, `POST presence/getpresence/`, `POST p
    - For messages, `resource` is the message as chatsvc returns it, plus `conversationLink`.
    - Typing indicators are `NewMessage` events with `messagetype` `Control/Typing` or `Control/ClearTyping`.
 6. Ping: `5:N+::{"name":"ping"}`; the server replies `6:::N+["pong"]`. Activity: `5:N+::{"name":"user.activity","args":[{"state":"active","cv":…}]}`.
+
+## Message actions (verified in M5)
+- **Get one message:** `GET {chatService}/v1/users/ME/conversations/{conv}/messages/{id}?view=msnp24Equivalent|supportsMessageProperties`.
+- **Reactions:**
+  - Add: `PUT …/messages/{id}/properties?name=emotions` with `{"emotions":{"key":"like","value":<ms>}}`.
+  - Remove: `DELETE` the same URL with `{"emotions":{"key":"like"}}`. Afterwards the key stays in `emotions` with an empty `users` list.
+  - `properties.emotions` is an array of `{key, users:[{mri, time, value}]}`. It is sometimes a JSON string instead.
+- **Read:** `PUT …/conversations/{conv}/properties?name=consumptionhorizon` with `{"consumptionhorizon":"{msgId};{now_ms};{clientmessageid}"}`.
+- **Channel reply:** `POST …/conversations/{urlencoded "conv;messageid=root"}/messages`. Replies carry `rootMessageId`.
+- **Mentions:** in the content, `<span itemtype="http://schema.skype.com/Mention" itemscope itemid="{i}">Name</span>`. In the properties, `"mentions"` is a JSON string of `[{"@type":"http://schema.skype.com/Mention","itemid":i,"mri":…,"mentionType":"person"|"channel","displayName":…}]`.
+- **AMS upload** (`POST {amsV2}/v1/objects/`, then `PUT …/content/imgpsh`) needs `x-ms-client-version` (with the web client's platform id `1415`), `ms-cv`, `x-ms-migration`, `x-ms-test-user` and a browser User-Agent. Without them the response is 400 "platform id could not be created".

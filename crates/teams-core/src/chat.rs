@@ -132,6 +132,30 @@ pub async fn latest(session: &Session, conversation_id: &str, page_size: u32, st
     page(session, &url).await
 }
 
+/// One message, as currently stored on the server (after edits/reactions).
+pub async fn get_message(session: &Session, conversation_id: &str, message_id: &str) -> Result<Message> {
+    let (base, token) = chat_base(session).await?;
+    let resp = session
+        .http()
+        .get(format!(
+            "{base}/v1/users/ME/conversations/{}/messages/{message_id}?view=msnp24Equivalent|supportsMessageProperties",
+            encode(conversation_id)
+        ))
+        .header("Authentication", format!("skypetoken={token}"))
+        .header("behavioroverride", "redirectAs404")
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(Error::Status("chatsvc get message", status.as_u16(), resp.text().await?));
+    }
+    let mut message: Message = resp.json().await?;
+    if message.conversation_id.is_empty() {
+        message.conversation_id = conversation_id.to_string();
+    }
+    Ok(message)
+}
+
 /// Follows a `backwardLink` URL returned by the server.
 pub async fn page(session: &Session, url: &str) -> Result<MessagePage> {
     let skype = session.skype_token().await?;

@@ -2,6 +2,41 @@
 
 Newest first. Every session ends with an entry here. Milestone checkboxes are in `plan.md`.
 
+## 2026-10-30 (night 2): M5 compose implemented (UI checks deferred)
+
+### Done
+- **API** (`teams-core::chat`):
+  - `send(Outgoing{html, mentions, ams_refs, reply_to})`, `edit`, `delete` (soft), `send_typing`, `set_reaction` (add/remove), `mark_read` (consumption horizon), `get_message`.
+  - Channel replies go to `{conv};messageid={root}`.
+  - Mentions use `<span itemtype=…/Mention itemid=i>` plus a `properties.mentions` JSON string.
+- **AMS image upload** (`teams-core::ams`): create the object, then PUT the bytes to `content/imgpsh`.
+  - **AMS returns 400 "platform id could not be created" unless the request carries the web client's identifying headers** (`x-ms-client-version: 1415/…`, `ms-cv`, `x-ms-migration`, `x-ms-test-user`, plus a browser User-Agent).
+- `Message` now keeps every unknown field (`#[serde(flatten)] extra`), so the cache really does round-trip the server JSON. It also exposes `root_message_id` and `reactions(me)`.
+- `richtext::compose_html`, a markdown subset: paragraphs, `<br>`, fenced code, `inline code`, **bold**, _italic_, autolinks; `snake_case` is not italicised. Also `html_to_plain` for editing. Tests added.
+- **App:**
+  - **Composer** (`app/src/composer.rs`):
+    - Enter sends, Shift+Enter inserts a new line; the box auto-grows to 10 rows.
+    - Typing notifications at most every 4 s.
+    - `@` mention picker: chat members, or recent senders in channels.
+    - Pasted images show as thumbnails (✕ removes one) and are uploaded on send.
+    - Edit mode and reply mode each show a banner; Esc cancels.
+  - **Conversation:**
+    - A hover toolbar with 👍 ❤️ 😆 😮 😢 😡, plus ✎ (edit) and 🗑 (delete) on your own messages.
+    - Reaction pills under messages, outlined when one is yours; clicking toggles.
+    - Read receipt for the newest incoming message.
+    - **Channel threads:** each post is followed by its replies, indented, with "↩ Reply".
+  - Each action calls the API, re-fetches that one message into the cache, then reloads the view. Sending syncs the conversation.
+
+### Verified
+- Live in `48:notes` with `probe`: send, edit (content plus `edittime`), react, un-react (the `users` list for that key empties), mark read, typing, image upload (fetched back with 200), delete.
+- Not run live, to avoid notifying or posting for colleagues: sending with @mentions and channel thread replies. Their request format is covered by unit tests.
+- The GUI renders the composer and the deleted-message state. Interactive checks are in the **Deferred checks** list in `plan.md`.
+
+### Known gaps (tracked)
+- Channel threads show every reply; Teams collapses long threads. Polish in M7.
+- Formatting toolbar, GIF/sticker picker and full emoji picker: M7.
+- Read receipts ("Seen by") aren't shown yet. We send ours, but don't display other people's.
+
 ## 2026-10-30 (evening 2): M4 real-time (pending Boss device checks)
 
 ### Done

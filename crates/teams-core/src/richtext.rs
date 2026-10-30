@@ -91,6 +91,68 @@ fn attachments(m: &Message) -> Vec<(String, String)> {
         .collect()
 }
 
+re!(MD_BOLD, r"\*\*([^*\n]+)\*\*");
+re!(MD_ITALIC, r"(^|[\s(])_([^_\n]+)_");
+re!(MD_INLINE_CODE, r"`([^`\n]+)`");
+re!(URL, r#"https?://[^\s<>"]+[^\s<>".,;:!?)\]]"#);
+
+/// Composer text → Teams message HTML. Supports a small markdown subset:
+/// paragraphs (blank line), line breaks, ```code blocks```, `inline code`,
+/// **bold**, _italic_ and bare URLs. `@Name` mentions are handled by the caller.
+pub fn compose_html(text: &str) -> String {
+    let mut html = String::new();
+    for (i, part) in text.trim().split("```").enumerate() {
+        if i % 2 == 1 {
+            // Fenced code block; an optional language tag on the first line is dropped.
+            let code = part.split_once('\n').filter(|(lang, _)| !lang.contains(' ')).map(|(_, c)| c).unwrap_or(part);
+            html.push_str(&format!("<pre><code>{}</code></pre>", escape(code.trim_end_matches('\n'))));
+            continue;
+        }
+        for para in part.split("\n\n").map(str::trim).filter(|p| !p.is_empty()) {
+            html.push_str(&format!("<p>{}</p>", inline_markdown(para).replace('\n', "<br>")));
+        }
+    }
+    html
+}
+
+fn inline_markdown(text: &str) -> String {
+    // Code spans first so their content is not formatted further.
+    let mut out = String::new();
+    let mut last = 0;
+    for c in MD_INLINE_CODE.captures_iter(text) {
+        let m = c.get(0).unwrap();
+        out.push_str(&format_span(&text[last..m.start()]));
+        out.push_str(&format!("<code>{}</code>", escape(&c[1])));
+        last = m.end();
+    }
+    out.push_str(&format_span(&text[last..]));
+    out
+}
+
+fn format_span(text: &str) -> String {
+    let s = escape(text);
+    let s = MD_BOLD.replace_all(&s, "<b>$1</b>");
+    let s = MD_ITALIC.replace_all(&s, "$1<i>$2</i>");
+    URL.replace_all(&s, r#"<a href="$0">$0</a>"#).into_owned()
+}
+
+/// Plain text of message HTML, for editing in the composer (formatting is dropped).
+pub fn html_to_plain(html: &str) -> String {
+    let html = html.replace("<br>", "\n").replace("<br/>", "\n").replace("</p>", "</p>\n\n");
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
+        .replace("&amp;", "&").trim().to_string()
+}
+
 fn call_notice(xml: &str) -> String {
     let kind = if xml.contains("<meetingType>") || xml.contains("<meetingDetails>") { "Meeting" } else { "Call" };
     match (xml.contains("<ended"), xml_value(xml, "duration")) {
@@ -211,6 +273,22 @@ mod tests {
             display(&m),
             Display::Html(r#"<h3>Big &lt;news&gt;</h3><p>📎 <a href="https://x.sharepoint.com/plan.pdf">plan.pdf</a></p>"#.into())
         );
+    }
+
+    #[test]
+    fn compose_markdown_subset() {
+        assert_eq!(compose_html("hello"), "<p>hello</p>");
+        assert_eq!(compose_html("a\nb\n\nc"), "<p>a<br>b</p><p>c</p>");
+        assert_eq!(compose_html("**bold** and _it_ <x>"), "<p><b>bold</b> and <i>it</i> &lt;x&gt;</p>");
+        assert_eq!(compose_html("run `ls **x**` now"), "<p>run <code>ls **x**</code> now</p>");
+        assert_eq!(compose_html("see https://a.b/c?d=1."), r#"<p>see <a href="https://a.b/c?d=1">https://a.b/c?d=1</a>.</p>"#);
+        assert_eq!(compose_html("x\n```sh\nls -la\n```\ny"), "<p>x</p><pre><code>ls -la</code></pre><p>y</p>");
+        assert_eq!(compose_html("snake_case_name stays"), "<p>snake_case_name stays</p>");
+    }
+
+    #[test]
+    fn plain_from_html() {
+        assert_eq!(html_to_plain("<p>a&amp;b<br>c</p><p>d</p>"), "a&b\nc\n\nd");
     }
 
     #[test]

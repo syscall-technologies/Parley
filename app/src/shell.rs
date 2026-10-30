@@ -260,8 +260,19 @@ impl Shell {
         if let Some(row) = self.chats.iter_mut().find(|r| r.id == conv) {
             row.unread = false; // Local only until read receipts are sent (M5).
         }
-        self.conversation = Some(cx.new(|cx| ConversationView::new(backend, conv, title, cx)));
+        let members = self.members(&conv);
+        self.conversation = Some(cx.new(|cx| ConversationView::new(backend, conv, title, members, cx)));
         cx.notify();
+    }
+
+    /// Members of a chat with known names (for @mentions); channels use recent senders instead.
+    fn members(&self, conv: &str) -> Vec<(String, String)> {
+        let Some(data) = &self.data else { return Vec::new() };
+        let Some(chat) = data.sidebar.chats.iter().find(|c| c.id == conv) else { return Vec::new() };
+        chat.members
+            .iter()
+            .filter_map(|m| Some((m.mri.clone(), data.names.get(&m.mri)?.clone())))
+            .collect()
     }
 
     fn selected(&self, cx: &App) -> Option<String> {

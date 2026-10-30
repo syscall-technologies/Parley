@@ -1,52 +1,74 @@
-//! Conversation pane: message history of one chat or channel.
+//! Conversation pane: message history of one chat or channel, plus the composer.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 use gpui::{
-    AnyElement, Context, ElementId, FontWeight, ListAlignment, ListState, SharedString, Window, div, list,
+    AnyElement, Context, ElementId, Entity, FontWeight, ListAlignment, ListState, SharedString, Window, div, list,
     prelude::*, px,
 };
 use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::{ActiveTheme, Sizable, avatar::Avatar};
-use teams_core::chat::Message;
+use teams_core::chat::{Message, QUICK_REACTIONS, Reaction, reaction_emoji};
 use teams_core::richtext::{self, Display};
 
-use crate::backend::{Backend, VISIBLE_MESSAGES};
+use crate::backend::{Action, Backend, VISIBLE_MESSAGES};
+use crate::composer::{Composer, Sent};
 use crate::theme;
 
 /// Consecutive messages from the same sender within this window share one header (like Teams).
 const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
+/// Teams re-sends Control/Typing every few seconds while someone types.
+const TYPING_TIMEOUT: Duration = Duration::from_secs(6);
+/// Extra indent for replies in channel threads.
+const REPLY_INDENT: f32 = 40.;
 
 struct Row {
-    id: SharedString,
+    /// Index into `ConversationView::messages`.
+    msg: usize,
     sender: SharedString,
     mine: bool,
     time: SharedString,
     show_header: bool,
     display: Display,
     edited: bool,
+    reactions: Vec<Reaction>,
+    /// Channel reply (indented under its post).
+    thread_reply: bool,
+    /// Channel post: offer "Reply".
+    thread_root: bool,
 }
 
 pub struct ConversationView {
     backend: Arc<Backend>,
     conv: String,
     title: SharedString,
+    is_channel: bool,
+    members: Vec<(String, String)>,
+    messages: Vec<Message>,
     rows: Vec<Row>,
     list: ListState,
     limit: u32,
     loading_older: bool,
     at_beginning: bool,
+    hovered: Option<usize>,
     /// "Name is typing…", cleared by ClearTyping or after a few seconds.
-    typing: Option<(SharedString, std::time::Instant)>,
+    typing: Option<(SharedString, Instant)>,
+    composer: Option<Entity<Composer>>,
+    last_read: Option<String>,
     error: Option<SharedString>,
 }
 
-/// Teams re-sends Control/Typing every few seconds while someone types.
-const TYPING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
-
 impl ConversationView {
-    pub fn new(backend: Arc<Backend>, conv: String, title: SharedString, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        backend: Arc<Backend>,
+        conv: String,
+        title: SharedString,
+        members: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let list = ListState::new(0, ListAlignment::Bottom, px(800.));
         let weak = cx.entity().downgrade();
         list.set_scroll_handler(move |event, _window, cx| {
@@ -57,17 +79,23 @@ impl ConversationView {
         });
         let mut view = Self {
             backend: backend.clone(),
+            is_channel: conv.ends_with("@thread.tacv2"),
             conv: conv.clone(),
             title,
+            members,
+            messages: Vec::new(),
             rows: Vec::new(),
             list,
             limit: VISIBLE_MESSAGES,
             loading_older: false,
             at_beginning: false,
+            hovered: None,
             typing: None,
+            composer: None,
+            last_read: None,
             error: None,
         };
-        view.set_messages(&backend.cached_messages(&conv));
+        view.set_messages(backend.cached_messages(&conv));
         view.refresh(cx);
         view
     }
@@ -83,7 +111,7 @@ impl ConversationView {
             let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
             this.update(cx, |view, cx| {
                 match result {
-                    Ok(messages) => view.set_messages(&messages),
+                    Ok(messages) => view.set_messages(messages),
                     Err(e) => view.error = Some(e.into()),
                 }
                 cx.notify();
@@ -92,18 +120,18 @@ impl ConversationView {
         .detach();
     }
 
-    /// Re-reads the visible window from the cache (after a pushed message was stored).
+    /// Re-reads the visible window from the cache (after a push, send or action).
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let messages = self.backend.cached_window(&self.conv, self.limit);
         self.typing = None;
-        self.set_messages(&messages);
+        self.set_messages(messages);
         cx.notify();
     }
 
     pub fn set_typing(&mut self, who: Option<String>, cx: &mut Context<Self>) {
         self.typing = who.map(|w| {
             let name = if w.is_empty() { "Someone".to_string() } else { w };
-            (format!("{name} is typing…").into(), std::time::Instant::now())
+            (format!("{name} is typing…").into(), Instant::now())
         });
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -118,6 +146,11 @@ impl ConversationView {
         .detach();
     }
 
+    /// Called when content changed height (e.g. an image finished loading).
+    pub fn content_resized(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+    }
+
     fn load_older(&mut self, cx: &mut Context<Self>) {
         if self.loading_older || self.at_beginning {
             return;
@@ -130,11 +163,17 @@ impl ConversationView {
                 view.loading_older = false;
                 match result {
                     Ok(Some(messages)) => {
-                        let added = messages.len().saturating_sub(view.rows.len());
+                        let added = messages.len().saturating_sub(view.messages.len());
                         view.limit = messages.len() as u32;
-                        view.rows = rows(&messages, &view.backend.me);
-                        // Prepend without moving what the user is looking at.
-                        view.list.splice(0..0, added);
+                        view.messages = messages;
+                        view.rebuild_rows();
+                        // Channel threads reorder rows, so keep it simple there: full reset.
+                        if view.is_channel {
+                            view.list.reset(view.rows.len());
+                        } else {
+                            // Prepend without moving what the user is looking at.
+                            view.list.splice(0..0, added);
+                        }
                     }
                     Ok(None) => view.at_beginning = true,
                     Err(e) => view.error = Some(e.into()),
@@ -147,20 +186,113 @@ impl ConversationView {
 
     /// `reset` clears the scroll anchor; with bottom alignment the list then
     /// follows the newest message, re-measuring rows as they grow.
-    fn set_messages(&mut self, messages: &[Message]) {
-        self.rows = rows(messages, &self.backend.me);
+    fn set_messages(&mut self, messages: Vec<Message>) {
+        self.messages = messages;
+        self.rebuild_rows();
         self.list.reset(self.rows.len());
+        self.send_read_receipt();
     }
 
-    /// Called when content changed height (e.g. an image finished loading).
-    pub fn content_resized(&mut self, cx: &mut Context<Self>) {
-        cx.notify();
+    fn rebuild_rows(&mut self) {
+        self.rows = if self.is_channel {
+            thread_rows(&self.messages, &self.backend.me)
+        } else {
+            chat_rows(&self.messages, &self.backend.me)
+        };
+        self.hovered = None;
+    }
+
+    /// Read receipt for the newest message from someone else (once per message).
+    fn send_read_receipt(&mut self) {
+        let me = &self.backend.me;
+        let Some(newest) = self.messages.iter().rev().find(|m| !m.message_type.starts_with("Control/")) else { return };
+        if newest.sender_mri().ends_with(me.as_str()) || self.last_read.as_deref() == Some(newest.id.as_str()) {
+            return;
+        }
+        self.last_read = Some(newest.id.clone());
+        let mut m = newest.clone();
+        m.conversation_id = self.conv.clone();
+        self.backend.mark_read(m);
+    }
+
+    fn act(&mut self, msg: usize, action: Action, cx: &mut Context<Self>) {
+        let Some(mut message) = self.messages.get(msg).cloned() else { return };
+        message.conversation_id = self.conv.clone();
+        let task = self.backend.act(message, action);
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |view, cx| match result {
+                Ok(()) => view.reload(cx),
+                Err(e) => {
+                    view.error = Some(e.into());
+                    cx.notify();
+                }
+            })
+        })
+        .detach();
+    }
+
+    fn toggle_reaction(&mut self, msg: usize, key: &str, cx: &mut Context<Self>) {
+        let me = self.backend.me.clone();
+        let mine = self.messages.get(msg).is_some_and(|m| m.reactions(&me).iter().any(|r| r.key == key && r.mine));
+        self.act(msg, Action::React { key: key.to_string(), add: !mine }, cx);
+    }
+
+    fn edit(&mut self, msg: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(message), Some(composer)) = (self.messages.get(msg).cloned(), self.composer.clone()) else { return };
+        let mut message = message;
+        message.conversation_id = self.conv.clone();
+        composer.update(cx, |c, cx| c.start_edit(message, window, cx));
+    }
+
+    fn reply(&mut self, msg: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(message), Some(composer)) = (self.messages.get(msg), self.composer.clone()) else { return };
+        let root = message.root_message_id.clone().unwrap_or_else(|| message.id.clone());
+        let author: SharedString = message.display_name.clone().unwrap_or_default().into();
+        composer.update(cx, |c, cx| c.start_reply(root, author, window, cx));
+    }
+
+    fn ensure_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Composer> {
+        if let Some(c) = &self.composer {
+            return c.clone();
+        }
+        let members = self.mention_candidates();
+        let placeholder = if self.is_channel { "Start a post" } else { "Type a message" };
+        let (backend, conv) = (self.backend.clone(), self.conv.clone());
+        let composer = cx.new(|cx| Composer::new(backend, conv, members, placeholder, window, cx));
+        cx.subscribe(&composer, |view, _, _: &Sent, cx| view.reload(cx)).detach();
+        self.composer = Some(composer.clone());
+        composer
+    }
+
+    /// Chat members, or (for channels) recent senders; never ourselves.
+    fn mention_candidates(&self) -> Vec<(String, String)> {
+        let me = &self.backend.me;
+        let mut people: Vec<(String, String)> = self.members.clone();
+        for m in self.messages.iter().rev() {
+            let mri = m.sender_mri().to_string();
+            if let Some(name) = m.display_name.clone().filter(|n| !n.is_empty())
+                && mri.starts_with("8:")
+                && !people.iter().any(|(p, _)| *p == mri)
+            {
+                people.push((mri, name));
+            }
+        }
+        people.retain(|(mri, _)| !mri.ends_with(me.as_str()));
+        people
     }
 
     fn render_row(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
+        let deleted = matches!(row.display, Display::Deleted);
+        let toolbar = (self.hovered == Some(ix) && !deleted && !matches!(row.display, Display::Notice(_)))
+            .then(|| self.render_toolbar(row.msg, row.mine, cx).into_any_element());
+        let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
+        let Some(message) = self.messages.get(row.msg) else { return div().into_any_element() };
         let theme = cx.theme();
         let top = if row.show_header { px(14.) } else { px(2.) };
+        let indent = if row.thread_reply { px(REPLY_INDENT) } else { px(0.) };
+        let msg = row.msg;
 
         let body = match &row.display {
             Display::Notice(text) => {
@@ -182,7 +314,7 @@ impl ConversationView {
                 .into_any_element(),
             Display::Html(html) => {
                 let images = self.backend.images();
-                TextView::html(ElementId::Name(row.id.clone()), html.clone())
+                TextView::html(ElementId::Name(message.id.clone().into()), html.clone())
                     .style(TextViewStyle { paragraph_gap: gpui::rems(0.25), ..Default::default() })
                     .selectable(true)
                     .image_source(move |uri| images.resolve(uri))
@@ -197,24 +329,67 @@ impl ConversationView {
 
         let edited = row.edited.then(|| div().text_xs().text_color(theme.muted_foreground).child("Edited"));
         let bubble = div()
+            .relative()
             .max_w(px(720.))
             .px_3()
             .py_2()
             .rounded(px(6.))
             .bg(theme::color(if row.mine { theme::OWN_BUBBLE } else { theme::OTHER_BUBBLE }))
             .child(body)
-            .children(edited);
+            .children(edited)
+            .children(toolbar);
+
+        let reactions = (!row.reactions.is_empty()).then(|| {
+            div().flex().gap_1().children(row.reactions.iter().map(|r| {
+                let key = r.key.clone();
+                div()
+                    .id(SharedString::from(format!("rx-{}-{}", message.id, r.key)))
+                    .px_2()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(if r.mine { theme.primary } else { theme.border })
+                    .bg(theme.background)
+                    .text_xs()
+                    .cursor_pointer()
+                    .child(format!("{} {}", reaction_emoji(&r.key), r.count))
+                    .on_click(cx.listener(move |view, _, _, cx| view.toggle_reaction(msg, &key, cx)))
+            }))
+        });
+        let reply = (row.thread_root && !deleted).then(|| {
+            div()
+                .id(SharedString::from(format!("reply-{}", message.id)))
+                .text_xs()
+                .text_color(theme.primary)
+                .cursor_pointer()
+                .child("↩ Reply")
+                .on_click(cx.listener(move |view, _, window, cx| view.reply(msg, window, cx)))
+        });
+
+        let row_el = div()
+            .id(SharedString::from(format!("row-{}", message.id)))
+            .w_full()
+            .pt(top)
+            .pr_6()
+            .pl(px(24.) + indent)
+            .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                if *hovered {
+                    view.hovered = Some(ix);
+                } else if view.hovered == Some(ix) {
+                    view.hovered = None;
+                }
+                cx.notify();
+            }));
 
         if row.mine {
-            return div()
-                .w_full()
-                .pt(top)
-                .px_6()
+            return row_el
                 .flex()
                 .flex_col()
                 .items_end()
+                .gap_1()
                 .when(row.show_header, |d| d.child(div().text_xs().text_color(theme.muted_foreground).child(row.time.clone())))
                 .child(bubble)
+                .children(reactions)
+                .children(reply)
                 .into_any_element();
         }
 
@@ -229,45 +404,124 @@ impl ConversationView {
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(row.sender.clone()))
                 .child(div().text_color(theme.muted_foreground).child(row.time.clone()))
         });
-        div()
-            .w_full()
-            .pt(top)
-            .px_6()
+        row_el
             .flex()
             .gap_2()
             .child(avatar_col)
-            .child(div().flex().flex_col().gap_1().min_w_0().children(header).child(bubble))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .min_w_0()
+                    .children(header)
+                    .child(bubble)
+                    .children(reactions)
+                    .children(reply),
+            )
             .into_any_element()
+    }
+
+    /// Hover toolbar: quick reactions, plus edit/delete on our own messages.
+    fn render_toolbar(&self, msg: usize, mine: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let button = |id: SharedString, label: &'static str| {
+            div().id(id).px_1().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(theme.list_hover)).child(label)
+        };
+        let mut bar = div()
+            .absolute()
+            .top(px(-14.))
+            .right(px(8.))
+            .flex()
+            .gap_1()
+            .px_1()
+            .py(px(2.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .shadow_sm()
+            .text_sm();
+        for (key, emoji) in QUICK_REACTIONS {
+            bar = bar.child(
+                button(format!("q-{key}").into(), emoji)
+                    .on_click(cx.listener(move |view, _, _, cx| view.toggle_reaction(msg, key, cx))),
+            );
+        }
+        if mine {
+            bar = bar
+                .child(button("q-edit".into(), "✎").on_click(cx.listener(move |view, _, window, cx| view.edit(msg, window, cx))))
+                .child(button("q-delete".into(), "🗑").on_click(cx.listener(move |view, _, _, cx| view.act(msg, Action::Delete, cx))));
+        }
+        bar
     }
 }
 
-fn rows(messages: &[Message], me: &str) -> Vec<Row> {
-    let mut out: Vec<Row> = Vec::with_capacity(messages.len());
+fn row_for(m: &Message, msg: usize, me: &str, show_header: bool) -> Row {
+    let display = richtext::display(m);
+    Row {
+        msg,
+        sender: m.display_name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "Unknown".into()).into(),
+        mine: m.sender_mri().ends_with(me),
+        time: format_time(m.arrival_ms()).into(),
+        show_header,
+        edited: m.is_edited() && !m.is_deleted(),
+        reactions: if m.is_deleted() { Vec::new() } else { m.reactions(me) },
+        display,
+        thread_reply: false,
+        thread_root: false,
+    }
+}
+
+/// Chats: chronological, consecutive messages from one sender grouped under one header.
+fn chat_rows(messages: &[Message], me: &str) -> Vec<Row> {
+    let mut out = Vec::with_capacity(messages.len());
     let mut prev: Option<(&str, i64, bool)> = None;
-    for m in messages {
-        let display = richtext::display(m);
-        let is_notice = matches!(display, Display::Notice(_));
-        let sender_mri = m.sender_mri();
+    for (i, m) in messages.iter().enumerate() {
         let at = m.arrival_ms();
         let show_header = match prev {
-            Some((p, t, was_notice)) => was_notice || p != sender_mri || at - t > GROUP_WINDOW_MS,
+            Some((p, t, was_notice)) => was_notice || p != m.sender_mri() || at - t > GROUP_WINDOW_MS,
             None => true,
         };
-        prev = Some((sender_mri, at, is_notice));
-        out.push(Row {
-            id: m.id.clone().into(),
-            sender: m.display_name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "Unknown".into()).into(),
-            mine: sender_mri.ends_with(me),
-            time: format_time(at).into(),
-            show_header,
-            edited: m.is_edited() && !m.is_deleted(),
-            display,
-        });
+        let row = row_for(m, i, me, show_header);
+        prev = Some((m.sender_mri(), at, matches!(row.display, Display::Notice(_))));
+        out.push(row);
     }
     out
 }
 
-/// "14:05" today, "Mon 14:05" this week, "29/10 14:05" otherwise (local time).
+/// Channels: each post followed by its replies (indented), threads ordered by the post's time.
+fn thread_rows(messages: &[Message], me: &str) -> Vec<Row> {
+    let mut threads: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut order: Vec<&str> = Vec::new();
+    for (i, m) in messages.iter().enumerate() {
+        let root = m.root_message_id.as_deref().unwrap_or(&m.id);
+        threads.entry(root).or_insert_with(|| {
+            order.push(root);
+            Vec::new()
+        });
+        threads.get_mut(root).unwrap().push(i);
+    }
+    // The root id is the post's arrival time, so sorting by it orders threads by post time.
+    order.sort_by_key(|root| root.parse::<i64>().unwrap_or(i64::MAX));
+    let mut out = Vec::with_capacity(messages.len());
+    for root in order {
+        let mut prev: Option<&str> = None;
+        for &i in &threads[root] {
+            let m = &messages[i];
+            let is_root = m.id == root;
+            let show_header = is_root || prev != Some(m.sender_mri());
+            let mut row = row_for(m, i, me, show_header);
+            row.thread_reply = !is_root;
+            row.thread_root = is_root;
+            prev = Some(m.sender_mri());
+            out.push(row);
+        }
+    }
+    out
+}
+
+/// "14:05" today, "Mon 14:05" this week, "29/10/2026 14:05" otherwise (local time).
 pub fn format_time(ms: i64) -> String {
     let Some(t) = DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(&Local)) else {
         return String::new();
@@ -282,7 +536,8 @@ pub fn format_time(ms: i64) -> String {
 }
 
 impl Render for ConversationView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let composer = self.ensure_composer(window, cx);
         let theme = cx.theme();
         let header = div()
             .h(px(56.))
@@ -290,27 +545,23 @@ impl Render for ConversationView {
             .px_6()
             .flex()
             .items_center()
+            .gap_3()
             .border_b_1()
             .border_color(theme.border)
-            .gap_3()
+            .bg(theme.background)
             .child(div().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
             .children(self.typing.as_ref().map(|(t, _)| {
                 div().text_xs().italic().text_color(theme.muted_foreground).child(t.clone())
             }));
-        let error = self.error.clone().map(|e| {
-            div().px_6().py_1().text_xs().text_color(theme.danger).child(e)
-        });
+        let error = self.error.clone().map(|e| div().px_6().py_1().text_xs().text_color(theme.danger).child(e));
         div()
             .flex()
             .flex_col()
             .size_full()
             .bg(theme::color(theme::CHAT_BG))
-            .child(header.bg(theme.background))
+            .child(header)
             .children(error)
-            .child(
-                list(self.list.clone(), cx.processor(Self::render_row))
-                    .flex_1()
-                    .pb_4(),
-            )
+            .child(list(self.list.clone(), cx.processor(Self::render_row)).flex_1().pb_4())
+            .child(composer)
     }
 }

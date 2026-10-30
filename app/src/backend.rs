@@ -8,7 +8,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use gpui::{Image, ImageFormat, ImageSource};
-use teams_core::chat::Message;
+use teams_core::chat::{self, Message};
 use teams_core::csa::Sidebar;
 use teams_core::trouter::{self, Event};
 use teams_core::{Session, ams};
@@ -29,6 +29,31 @@ pub struct Backend {
     /// Our user's object id (without the `8:orgid:` prefix).
     pub me: String,
     images: Arc<ImageCache>,
+}
+
+/// A message being composed.
+#[derive(Default)]
+pub struct Draft {
+    pub text: String,
+    /// People picked with `@`: (mri, display name). Their `@Name` in `text` becomes a mention.
+    pub mentions: Vec<(String, String)>,
+    pub images: Vec<PastedImage>,
+    /// Channel post to reply to.
+    pub reply_to: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct PastedImage {
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// What a message action did, for updating the cache.
+pub enum Action {
+    Edit(String),
+    Delete,
+    React { key: String, add: bool },
 }
 
 /// Real-time changes for the UI, after the cache has been updated.
@@ -66,6 +91,73 @@ impl Backend {
         T: Send + 'static,
     {
         self.rt.spawn(f)
+    }
+
+    /// Sends a draft, then syncs the conversation so the new message is cached.
+    pub fn send(&self, conv: String, draft: Draft) -> JoinHandle<Result<()>> {
+        let (session, store) = (self.session.clone(), self.store.clone());
+        self.spawn(async move {
+            let mut out = chat::Outgoing { reply_to: draft.reply_to.clone(), ..Default::default() };
+            let mut html = teams_core::richtext::compose_html(&draft.text);
+            // Picked people whose `@Name` is still in the text become mentions; item ids
+            // are numbered by what's actually present so they stay contiguous.
+            for (mri, name) in &draft.mentions {
+                let needle = format!("@{}", escape_html(name));
+                if html.contains(&needle) {
+                    html = html.replacen(&needle, &chat::mention_html(out.mentions.len(), name), 1);
+                    out.mentions.push(chat::Mention { mri: mri.clone(), display_name: name.clone() });
+                }
+            }
+            for img in draft.images {
+                let (w, h) = display_size(img.width, img.height);
+                let up = ams::upload_image(&session, &conv, img.bytes, "image.png").await.map_err(|e| e.to_string())?;
+                html.push_str(&ams::image_html(&up, w, h));
+                out.ams_refs.push(up.id);
+            }
+            out.html = html;
+            chat::send(&session, &conv, &out).await.map_err(|e| e.to_string())?;
+            sync::sync_messages(&session, &store, &conv).await.map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    /// Edits, deletes or reacts to a message, then re-fetches it into the cache.
+    pub fn act(&self, message: Message, action: Action) -> JoinHandle<Result<()>> {
+        let (session, store) = (self.session.clone(), self.store.clone());
+        self.spawn(async move {
+            let conv = message.conversation_id.clone();
+            let res = match action {
+                Action::Edit(text) => {
+                    let out = chat::Outgoing { html: teams_core::richtext::compose_html(&text), ..Default::default() };
+                    chat::edit(&session, &message, &out).await
+                }
+                Action::Delete => chat::delete(&session, &conv, &message.id).await,
+                Action::React { key, add } => chat::set_reaction(&session, &conv, &message.id, &key, add).await,
+            };
+            res.map_err(|e| e.to_string())?;
+            let fresh = chat::get_message(&session, &conv, &message.id).await.map_err(|e| e.to_string())?;
+            store.lock().unwrap().upsert_messages(&conv, &[fresh]).map_err(|e| e.to_string())
+        })
+    }
+
+    /// Fire-and-forget "is typing" notification.
+    pub fn typing(&self, conv: String) {
+        let session = self.session.clone();
+        self.spawn(async move {
+            if let Err(e) = chat::send_typing(&session, &conv).await {
+                log::debug!("typing: {e}");
+            }
+        });
+    }
+
+    /// Fire-and-forget read receipt up to `message`.
+    pub fn mark_read(&self, message: Message) {
+        let session = self.session.clone();
+        self.spawn(async move {
+            if let Err(e) = chat::mark_read(&session, &message.conversation_id, &message).await {
+                log::warn!("mark read: {e}");
+            }
+        });
     }
 
     /// Starts the Trouter push channel; events arrive after the cache is updated.
@@ -145,6 +237,16 @@ impl Backend {
             store.lock().unwrap().messages(&conv, limit + n as u32).map(Some).map_err(|e| e.to_string())
         })
     }
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// Inline images are shown at most 250 px tall (like Teams), keeping the aspect ratio.
+fn display_size(w: u32, h: u32) -> (u32, u32) {
+    const MAX_H: u32 = 250;
+    if h <= MAX_H || h == 0 { (w, h) } else { (w * MAX_H / h, MAX_H) }
 }
 
 async fn handle_push(store: &Mutex<Store>, push: trouter::Push) -> Option<UiEvent> {

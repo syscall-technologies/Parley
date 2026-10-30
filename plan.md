@@ -144,7 +144,7 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
 - On `message_loss`, catch up over REST.
 - Verify: messages sent from your phone appear in the app within about 1 s, and the app survives sleep and a network change.
 
-- [ ] **M5 Compose**
+- [ ] **M5 Compose** (implemented 2026-10-30; API verified live; UI checks deferred, see below)
 - Send rich text, edit, delete, reactions, @mentions, typing indicators, mark as read, reply in channel threads, paste images (AMS upload).
 - Verify: each action shows up correctly in the official client.
 
@@ -241,6 +241,15 @@ For each platform, the verify step is the full parity checklist passing on that 
 ## Deferred checks (Boss to run when convenient)
 - [ ] **M4 resilience**: sleep the Mac for ~1 min then wake, and switch Wi-Fi networks. Expect "Offline, reconnecting…" briefly, then recovery, with messages sent in the meantime appearing.
 - [ ] **M3 sign-in button**: `probe logout`, then the in-app "Sign in" flow (requires MFA).
+- [ ] **M5 compose UI**: about 2 minutes in your notes-to-self chat. Launch with `MSTEAMS_DEBUG_OPEN=48:notes ./target/release/msteams`, then:
+  1. Type `hello **bold** _it_ \`code\``, then Enter: it is sent, formatted.
+  2. Shift+Enter inserts a line break instead of sending.
+  3. Hover a message, click 👍: a pill shows `👍 1`. Click the pill: the reaction is removed.
+  4. Hover your message, click ✎, change the text, Enter: the message is updated and marked "Edited". Esc cancels editing.
+  5. Hover, click 🗑: "This message has been deleted."
+  6. Copy a screenshot (⌘⌃⇧4), paste it into the composer: a thumbnail appears. Enter sends it and the image shows inline.
+  7. In a group chat, typing `@` and a few letters suggests names. Pick one but **don't send** unless you want to notify that person.
+  8. In a channel, posts show replies indented with "↩ Reply". Replying would post publicly, so only check that the "Replying to …" banner appears, then press Esc.
 
 ## Verification approach
 - Every milestone has a concrete check, listed above. It is run, and the result is logged in `progress.md`.
