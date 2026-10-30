@@ -15,6 +15,10 @@ pub struct MessageHit {
     pub conversation_id: String,
     pub message_id: String,
     pub sender: String,
+    /// Sender MRI (for the avatar), when the hit carries it.
+    pub sender_mri: Option<String>,
+    /// Byte ranges of the matched terms within `preview` (for bolding).
+    pub highlights: Vec<std::ops::Range<usize>>,
     pub preview: String,
     /// Chat topic or "Team › Channel".
     pub location: String,
@@ -71,6 +75,16 @@ pub async fn messages(session: &Session, query: &str, size: u32) -> Result<Vec<M
             "entityType": "Message",
             "contentSources": ["Teams"],
             "propertySet": "Optimized",
+            // Same extension fields as the web client: sender MRI, thread type, parent message…
+            "fields": [
+                "Extension_SkypeSpaces_ConversationPost_Extension_FromSkypeInternalId_String",
+                "Extension_SkypeSpaces_ConversationPost_Extension_FileData_String",
+                "Extension_SkypeSpaces_ConversationPost_Extension_ThreadType_String",
+                "Extension_SkypeSpaces_ConversationPost_Extension_SkypeGroupId_String",
+                "Extension_SkypeSpaces_ConversationPost_Extension_ParentMessageId_String",
+                "Extension_SkypeSpaces_ConversationPost_Extension_ImageSrc_String",
+                "Extension_SkypeSpaces_ConversationPost_Extension_AmsReferences_StringArray"
+            ],
             "query": {"queryString": format!("NOT (isClientSoftDeleted:TRUE) AND {query}"), "displayQueryString": query},
             "size": size,
             "from": 0,
@@ -100,16 +114,41 @@ fn parse_messages(v: &Value) -> Vec<MessageHit> {
                 _ => text(&s["DisplayTo"]),
             };
             let highlighted = r["HitHighlightedSummary"].as_str().filter(|h| !h.is_empty()).unwrap_or(s["Preview"].as_str().unwrap_or(""));
+            let (preview, highlights) = highlight_ranges(highlighted);
+            let sender_mri = s["Extensions"]["SkypeSpaces_ConversationPost_Extension_FromSkypeInternalId"]
+                .as_str()
+                .filter(|m| m.starts_with("8:"))
+                .map(str::to_string);
             Some(MessageHit {
                 conversation_id: s["ClientThreadId"].as_str().filter(|c| !c.is_empty())?.to_string(),
                 message_id: text(&s["InternetMessageId"]),
                 sender: text(&s["From"]["EmailAddress"]["Name"]),
-                preview: strip_highlight(highlighted),
+                sender_mri,
+                highlights,
+                preview,
                 location,
                 sent: text(&s["DateTimeSent"]),
             })
         })
         .collect()
+}
+
+/// Text without the `<c0>` hit markers, plus the byte ranges they marked.
+fn highlight_ranges(s: &str) -> (String, Vec<std::ops::Range<usize>>) {
+    let s = s.replace("<ddd/>", "…");
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (mut out, mut ranges, mut rest) = (String::new(), Vec::new(), s.as_str());
+    while let Some(start) = rest.find("<c0>") {
+        out.push_str(&rest[..start]);
+        rest = &rest[start + 4..];
+        let end = rest.find("</c0>").unwrap_or(rest.len());
+        let from = out.len();
+        out.push_str(&rest[..end]);
+        ranges.push(from..out.len());
+        rest = rest.get(end + 5..).unwrap_or("");
+    }
+    out.push_str(rest);
+    (out, ranges)
 }
 
 /// Substrate marks hits with `<c0>…</c0>`; drop the tags (and collapse whitespace).
@@ -223,6 +262,7 @@ mod tests {
         let hits = parse_messages(&v);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].preview, "the build is red");
+        assert_eq!(&hits[0].preview[hits[0].highlights[0].clone()], "build");
         assert_eq!(hits[0].location, "Infra › CI");
         assert_eq!(hits[0].conversation_id, "19:c@thread.tacv2");
     }

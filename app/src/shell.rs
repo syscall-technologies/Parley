@@ -9,13 +9,14 @@ use gpui::{
     Window, div, list, prelude::*, px, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::menu::DropdownMenu;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::switch::Switch;
 use gpui_component::{ActiveTheme, Disableable, Icon, Sizable, avatar::Avatar};
 use gpui_kit_assets::IconName;
 use teams_core::Session;
-use teams_core::activity::{self, Activity};
+use teams_core::activity::{self, Activity, Kind};
 use teams_core::csa::Chat;
 use teams_core::presence::{self, Availability};
 use teams_core::search::{MessageHit, PersonHit};
@@ -122,6 +123,8 @@ pub struct Shell {
     resync_pending: bool,
     online: bool,
     status: Option<SharedString>,
+    /// Errors stay until dismissed; info messages fade after a few seconds.
+    status_is_error: bool,
     /// Only exists while the resource bar is shown (it samples every 2 s).
     stats: Option<Entity<StatsView>>,
     /// Other people's presence by MRI: (availability, activity).
@@ -133,6 +136,13 @@ pub struct Shell {
     show_settings: bool,
     /// Activity feed, newest first.
     activities: Vec<Activity>,
+    activity_filter: ActivityFilter,
+    /// Text filter (search icon in the Activity header).
+    activity_search: Option<Entity<InputState>>,
+    activity_query: String,
+    activity_list: ListState,
+    /// Indices into `activities` currently shown.
+    activity_items: Vec<usize>,
     calendar: Option<Entity<CalendarView>>,
     search_input: Option<Entity<InputState>>,
     /// Top search bar and its suggestions dropdown.
@@ -152,7 +162,13 @@ struct SearchResults {
     error: Option<SharedString>,
 }
 
-const ACTIVITY_ROW_HEIGHT: f32 = 72.;
+#[derive(Clone, Copy, PartialEq)]
+enum ActivityFilter {
+    All,
+    Unread,
+    Mentions,
+    TagMentions,
+}
 
 impl Shell {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -176,6 +192,7 @@ impl Shell {
             resync_pending: false,
             online: false,
             status: None,
+            status_is_error: false,
             stats: Some(cx.new(StatsView::new)),
             presence: HashMap::new(),
             my_presence: None,
@@ -184,6 +201,11 @@ impl Shell {
             settings: Settings::default(),
             show_settings: false,
             activities: Vec::new(),
+            activity_filter: ActivityFilter::All,
+            activity_search: None,
+            activity_query: String::new(),
+            activity_list: ListState::new(0, ListAlignment::Top, px(600.)),
+            activity_items: Vec::new(),
             calendar: None,
             search_input: None,
             top_search: None,
@@ -346,11 +368,82 @@ impl Shell {
         let mut list: Vec<Activity> = messages.iter().filter_map(Activity::from_message).collect();
         list.sort_by(|a, b| b.at_ms.cmp(&a.at_ms));
         self.activities = list;
+        self.rebuild_activity();
+    }
+
+    fn rebuild_activity(&mut self) {
+        let q = self.activity_query.to_lowercase();
+        self.activity_items = self
+            .activities
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| match self.activity_filter {
+                ActivityFilter::All => true,
+                ActivityFilter::Unread => !a.is_read,
+                ActivityFilter::Mentions => matches!(a.kind, Kind::Mention | Kind::GroupMention),
+                ActivityFilter::TagMentions => a.kind == Kind::TagMention,
+            })
+            .filter(|(_, a)| {
+                q.is_empty()
+                    || [&a.actor, &a.summary, &a.preview].iter().any(|t| t.to_lowercase().contains(&q))
+                    || a.location.as_ref().is_some_and(|l| l.to_lowercase().contains(&q))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        self.activity_list.reset(self.activity_items.len());
+    }
+
+    fn mark_all_activity_read(&mut self, cx: &mut Context<Self>) {
+        for a in &mut self.activities {
+            a.is_read = true;
+        }
+        if let Some(b) = self.backend() {
+            b.mark_activity_read();
+        }
+        self.rebuild_activity();
+        cx.notify();
+    }
+
+    fn toggle_activity_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.activity_search.take().is_some() {
+            self.activity_query.clear();
+            self.rebuild_activity();
+        } else {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter activity"));
+            input.update(cx, |i, cx| i.focus(window, cx));
+            cx.subscribe_in(&input, window, |shell, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    shell.activity_query = input.read(cx).value().trim().to_string();
+                    shell.rebuild_activity();
+                    cx.notify();
+                }
+            })
+            .detach();
+            self.activity_search = Some(input);
+        }
+        cx.notify();
+    }
+
+    /// "Team › Channel" or "Chat with …", like Teams.
+    fn activity_location(&self, a: &Activity) -> Option<String> {
+        let thread = a.thread_id.as_deref()?;
+        if let Some((team, channel)) = self.data.as_ref().and_then(|d| d.sidebar.channel(thread)) {
+            return Some(format!("{} › {}", team.display_name, channel.display_name));
+        }
+        if let Some(row) = self.chats.iter().find(|r| r.id == thread) {
+            return Some(if row.kind == RowKind::Meeting { row.name.to_string() } else { format!("Chat with {}", row.name) });
+        }
+        a.location.clone()
     }
 
     fn open_activity(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(a) = self.activities.get_mut(ix) else { return };
         a.is_read = true;
+        let a = a.clone();
+        if self.activity_filter == ActivityFilter::Unread {
+            self.rebuild_activity();
+        }
+        let a = &a;
         let Some(thread) = a.thread_id.clone() else { return };
         let title = self
             .chats
@@ -366,73 +459,124 @@ impl Shell {
     }
 
     fn render_activity(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        gpui::uniform_list(
-            "activity",
-            self.activities.len(),
-            cx.processor(|shell, range: std::ops::Range<usize>, _window, cx| {
-                range
-                    .filter_map(|ix| {
-                        let a = shell.activities.get(ix)?;
-                        let theme = cx.theme();
-                        let headline = format!("{} {}", a.actor, a.summary);
-                        Some(
-                            div()
-                                .w_full()
-                                .h(px(ACTIVITY_ROW_HEIGHT))
-                                .px_2()
-                                .child(
-                                    div()
-                                        .id(("activity", ix))
-                                        .size_full()
-                                        .px_2()
-                                        .rounded(px(6.))
-                                        .flex()
-                                        .items_center()
-                                        .gap_3()
-                                        .cursor_pointer()
-                                        .hover(|d| d.bg(theme.list_hover))
-                                        .child(shell.avatar_for(a.actor_mri.as_deref(), &a.actor))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_col()
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .gap_2()
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .truncate()
-                                                                .text_sm()
-                                                                .when(!a.is_read, |d| d.font_weight(FontWeight::BOLD))
-                                                                .child(headline),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex_none()
-                                                                .text_xs()
-                                                                .text_color(theme.muted_foreground)
-                                                                .child(format_time(a.at_ms)),
-                                                        ),
-                                                )
-                                                .child(div().truncate().text_xs().text_color(theme.muted_foreground).child(a.preview.clone()))
-                                                .children(a.location.clone().map(|l| {
-                                                    div().truncate().text_xs().text_color(theme.muted_foreground).child(l)
-                                                })),
-                                        )
-                                        .on_click(cx.listener(move |shell, _, _, cx| shell.open_activity(ix, cx))),
-                                )
-                                .into_any_element(),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .size_full()
+        let theme = cx.theme();
+        let chips = div().px_3().pb_2().flex().gap_1().children(
+            [(ActivityFilter::Unread, "Unread"), (ActivityFilter::Mentions, "@Mentions"), (ActivityFilter::TagMentions, "Tag mentions")]
+                .into_iter()
+                .map(|(f, label)| {
+                    let active = self.activity_filter == f;
+                    div()
+                        .id(label)
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if active { theme.primary } else { theme.border })
+                        .when(active, |d| d.bg(theme.primary.opacity(0.15)).text_color(theme.primary))
+                        .text_xs()
+                        .cursor_pointer()
+                        .child(label)
+                        .on_click(cx.listener(move |shell, _, _, cx| {
+                            shell.activity_filter = if shell.activity_filter == f { ActivityFilter::All } else { f };
+                            shell.rebuild_activity();
+                            cx.notify();
+                        }))
+                }),
+        );
+        let empty = self.activity_items.is_empty().then(|| {
+            div().px_4().py_3().text_sm().text_color(theme.muted_foreground).child("Nothing here.")
+        });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .children(self.activity_search.clone().map(|i| div().px_3().pb_2().child(Input::new(&i))))
+            .child(chips)
+            .children(empty)
+            .child(
+                list(self.activity_list.clone(), cx.processor(|shell, ix: usize, _, cx| shell.render_activity_row(ix, cx)))
+                    .flex_1(),
+            )
+    }
+
+    fn render_activity_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(&i) = self.activity_items.get(ix) else { return div().into_any_element() };
+        let Some(a) = self.activities.get(i) else { return div().into_any_element() };
+        let theme = cx.theme();
+        let badge = match &a.kind {
+            Kind::Mention | Kind::GroupMention | Kind::TagMention => Some("@".to_string()),
+            Kind::Reaction(key) => Some(teams_core::chat::reaction_emoji(key)),
+            Kind::Reply => Some("↩".into()),
+            Kind::Post => Some("✎".into()),
+            Kind::Meeting => Some("📅".into()),
+            Kind::Call => Some("📞".into()),
+            Kind::Other => None,
+        };
+        let avatar = div().relative().flex_none().child(self.avatar_for(a.actor_mri.as_deref(), &a.actor)).children(badge.map(|b| {
+            div()
+                .absolute()
+                .bottom(px(-2.))
+                .right(px(-4.))
+                .size(px(18.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme.background)
+                .border_1()
+                .border_color(theme.border)
+                .text_size(px(10.))
+                .child(b)
+        }));
+        let title = format!("{} {}", a.actor, a.summary);
+        div()
+            .px_2()
+            .py_1()
+            .child(
+                div()
+                    .id(("activity", ix))
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .flex()
+                    .gap_3()
+                    .cursor_pointer()
+                    .when(!a.is_read, |d| d.bg(theme.list_active).border_l_2().border_color(theme.primary))
+                    .hover(|d| d.bg(theme.list_hover))
+                    .child(avatar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .line_clamp(2)
+                                            .when(!a.is_read, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                            .child(title),
+                                    )
+                                    .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(format_time(a.at_ms))),
+                            )
+                            .children((!a.preview.is_empty()).then(|| {
+                                div().w_full().truncate().text_xs().text_color(theme.muted_foreground).child(a.preview.clone())
+                            }))
+                            .children(self.activity_location(a).map(|l| {
+                                div().w_full().truncate().text_xs().text_color(theme.muted_foreground).child(l)
+                            })),
+                    )
+                    .on_click(cx.listener(move |shell, _, _, cx| shell.open_activity(i, cx))),
+            )
+            .into_any_element()
     }
 
     fn ensure_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
@@ -556,9 +700,21 @@ impl Shell {
         let theme = cx.theme();
         let Some(s) = &self.search else { return div().id("search-page") };
         let (max_people, max_messages, max_files) = s.tab.limits();
-        let header = |t: &'static str| div().pt_4().pb_2().text_sm().font_weight(FontWeight::SEMIBOLD).child(t);
+        let header = |t: &'static str| div().w_full().max_w(px(900.)).flex_none().pt_6().pb_3().text_base().font_weight(FontWeight::SEMIBOLD).child(t);
         let card = |id: SharedString| {
-            div().id(id).flex_none().p_3().mb_2().rounded(px(8.)).bg(theme.secondary).cursor_pointer().hover(|d| d.bg(theme.list_hover)).overflow_hidden()
+            div()
+                .id(id)
+                .w_full()
+                .max_w(px(900.))
+                .flex_none()
+                .px_5()
+                .py_4()
+                .mb_3()
+                .rounded(px(8.))
+                .bg(theme.secondary)
+                .cursor_pointer()
+                .hover(|d| d.bg(theme.list_hover))
+                .overflow_hidden()
         };
         let tabs = div().flex().gap_2().pb_2().children(SearchTab::ALL.into_iter().map(|(tab, label)| {
             let active = s.tab == tab;
@@ -585,11 +741,12 @@ impl Shell {
             .size_full()
             .overflow_y_scroll()
             .px_8()
-            .py_4()
+            .py_6()
             .flex()
             .flex_col()
-            .child(div().text_xl().font_weight(FontWeight::BOLD).pb_3().child(format!("Results for \"{}\"", s.query)))
-            .child(tabs);
+            .items_center()
+            .child(div().w_full().max_w(px(900.)).text_xl().font_weight(FontWeight::BOLD).pb_3().child(format!("Results for \"{}\"", s.query)))
+            .child(div().w_full().max_w(px(900.)).child(tabs));
         if s.loading {
             col = col.child(div().py_2().text_sm().text_color(theme.muted_foreground).child("Searching…"));
         }
@@ -627,17 +784,34 @@ impl Shell {
                     card(format!("sm-{i}").into())
                         .flex()
                         .flex_col()
-                        .gap_1()
-                        .child(div().w_full().text_xs().text_color(theme.muted_foreground).truncate().child(location))
+                        .gap_3()
+                        .child(div().w_full().pb_2().border_b_1().border_color(theme.border).text_xs().text_color(theme.muted_foreground).truncate().child(location))
                         .child(
                             div()
                                 .flex()
-                                .gap_2()
-                                .text_sm()
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child(m.sender.clone()))
-                                .child(div().text_color(theme.muted_foreground).child(when)),
+                                .gap_3()
+                                .child(self.avatar_for(m.sender_mri.as_deref(), &m.sender))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap_2()
+                                                .text_sm()
+                                                .child(div().font_weight(FontWeight::SEMIBOLD).child(m.sender.clone()))
+                                                .child(div().text_color(theme.muted_foreground).child(when)),
+                                        )
+                                        .child(div().w_full().text_sm().line_clamp(3).child(highlighted(
+                                            &m.preview,
+                                            &if m.highlights.is_empty() { crate::search::term_ranges(&m.preview, &s.query) } else { m.highlights.clone() },
+                                        ))),
+                                ),
                         )
-                        .child(div().w_full().text_sm().line_clamp(3).child(m.preview.clone()))
                         .on_click(cx.listener(move |shell, _, _, cx| shell.open_message_hit(conv.clone(), fallback.clone(), cx))),
                 );
             }
@@ -678,8 +852,8 @@ impl Shell {
                 }))
                 .absolute()
                 .top(px(40.))
-                .left_0()
-                .right_0()
+                .left(px(-60.))
+                .right(px(-60.))
                 .py_2()
                 .rounded(px(8.))
                 .border_1()
@@ -688,23 +862,50 @@ impl Shell {
                 .shadow_lg()
                 .flex()
                 .flex_col()
-                .child(div().px_4().pb_1().text_xs().text_color(theme.muted_foreground).child("Recent messages"))
+                .child(div().px_4().pt_1().pb_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child("Recent messages"))
                 .children(self.suggestions.iter().enumerate().map(|(i, m)| {
                     let (conv, fallback) = (m.conversation_id.clone(), m.location.clone());
                     let when = chrono::DateTime::parse_from_rfc3339(&m.sent).map(|t| format_time(t.timestamp_millis())).unwrap_or_default();
+                    let location = self.chats.iter().find(|x| x.id == m.conversation_id).map(|x| x.title.to_string()).unwrap_or(m.location.clone());
+                    let text = format!("{}: {}", m.sender.split_whitespace().next().unwrap_or(""), m.preview);
+                    let offset = text.len() - m.preview.len();
+                    let query = self.top_search.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
+                    let base = if m.highlights.is_empty() { crate::search::term_ranges(&m.preview, &query) } else { m.highlights.clone() };
+                    let ranges: Vec<_> = base.iter().map(|r| r.start + offset..r.end + offset).collect();
                     div()
                         .id(("suggestion", i))
                         .px_4()
-                        .py_1()
+                        .py_2()
                         .flex()
-                        .gap_2()
+                        .gap_3()
                         .cursor_pointer()
                         .hover(|d| d.bg(theme.list_hover))
-                        .child(div().flex_1().min_w_0().text_sm().truncate().child(format!("{}: {}", m.sender, m.preview)))
+                        .child(self.avatar_for(m.sender_mri.as_deref(), &m.sender))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(div().w_full().text_sm().line_clamp(2).child(highlighted(&text, &ranges)))
+                                .child(div().w_full().text_xs().truncate().text_color(theme.muted_foreground).child(location)),
+                        )
                         .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(when))
                         .on_click(cx.listener(move |shell, _, _, cx| shell.open_message_hit(conv.clone(), fallback.clone(), cx)))
                 }))
-                .child(div().px_4().pt_1().text_xs().text_color(theme.primary).child("Press Enter to see all results"))
+                .child(
+                    div()
+                        .mt_1()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(theme.primary)
+                        .child("Press Enter to view all results"),
+                )
         });
         div()
             .h(px(48.))
@@ -747,7 +948,7 @@ impl Shell {
                             shell.set_data(data, &b.me);
                         }
                     }
-                    Err(e) => shell.status = Some(format!("Could not update chat: {e}").into()),
+                    Err(e) => shell.notify_error(format!("Could not update chat: {e}"), cx),
                 }
                 cx.notify();
             })
@@ -767,10 +968,10 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = this.update(cx, |shell, cx| {
-                shell.status = Some(match result {
-                    Ok(()) => "Channel notifications updated".into(),
-                    Err(e) => format!("Could not update notifications: {e}").into(),
-                });
+                match result {
+                    Ok(()) => shell.notify_info("Channel notifications updated", cx),
+                    Err(e) => shell.notify_error(format!("Could not update notifications: {e}"), cx),
+                }
                 cx.notify();
             });
         })
@@ -787,7 +988,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             if let Ok(Err(e)) = task.await {
                 let _ = this.update(cx, |shell, cx| {
-                    shell.status = Some(format!("Could not mark chat: {e}").into());
+                    shell.notify_error(format!("Could not mark chat: {e}"), cx);
                     cx.notify();
                 });
             }
@@ -863,7 +1064,13 @@ impl Shell {
                         row.unread |= open.is_none() && !mine;
                         let looking = open.is_some() && cx.active_window().is_some();
                         let dnd = self.my_presence.as_ref().is_some_and(|(a, _)| *a == Availability::DoNotDisturb);
-                        if real && is_new && !mine && !row.muted && !looking && !dnd {
+                        let mentioned = message
+                            .properties
+                            .get("mentions")
+                            .is_some_and(|m| m.to_string().contains(&backend.me));
+                        let wanted = self.settings.notifications
+                            && (!self.settings.notify_mentions_only || row.partner.is_some() || mentioned);
+                        if real && is_new && !mine && !row.muted && !looking && !dnd && wanted {
                             let sender = message.display_name.clone().unwrap_or_default();
                             let title = if row.partner.is_some() || sender.is_empty() { row.name.to_string() } else { format!("{sender} in {}", row.name) };
                             cx.show_system_notification(SystemNotification {
@@ -923,6 +1130,14 @@ impl Shell {
         cx.notify();
     }
 
+    fn update_settings(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
+        f(&mut self.settings);
+        if let Some(backend) = self.backend() {
+            backend.save_settings(&self.settings);
+        }
+        cx.notify();
+    }
+
     fn set_show_resource_bar(&mut self, show: bool, cx: &mut Context<Self>) {
         self.settings.show_resource_bar = show;
         if let Some(backend) = self.backend() {
@@ -975,6 +1190,25 @@ impl Shell {
                     .into_any_element(),
                 theme,
             ))
+            .child(section("Notifications"))
+            .child(setting(
+                "Desktop notifications",
+                "Show a banner for new messages when you're not looking at the chat.",
+                Switch::new("notify")
+                    .checked(self.settings.notifications)
+                    .on_change(cx.listener(|shell, v: &bool, _, cx| shell.update_settings(cx, |s| s.notifications = *v)))
+                    .into_any_element(),
+                theme,
+            ))
+            .child(setting(
+                "Only @mentions and 1:1 chats",
+                "Group chats and channels stay quiet unless you're mentioned.",
+                Switch::new("notify-mentions")
+                    .checked(self.settings.notify_mentions_only)
+                    .on_change(cx.listener(|shell, v: &bool, _, cx| shell.update_settings(cx, |s| s.notify_mentions_only = *v)))
+                    .into_any_element(),
+                theme,
+            ))
             .child(section("Appearance"))
             .child(setting(
                 "Show resource usage bar",
@@ -1011,6 +1245,55 @@ impl Shell {
             ))
     }
 
+    /// Error in the status bar: stays until closed, can be copied, and is logged.
+    fn notify_error(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let text = text.into();
+        log::error!("{text}");
+        self.status = Some(text);
+        self.status_is_error = true;
+        cx.notify();
+    }
+
+    /// Informational status: disappears after a few seconds.
+    fn notify_info(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let text = text.into();
+        self.status = Some(text.clone());
+        self.status_is_error = false;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.status.as_ref() == Some(&text) && !shell.status_is_error {
+                    shell.status = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn render_status(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(text) = self.status.clone() else { return div().into_any_element() };
+        let theme = cx.theme();
+        let copy_text = text.to_string();
+        let button = |id: &'static str, label: &'static str| {
+            div().id(id).px_1().rounded(px(3.)).cursor_pointer().hover(|d| d.bg(theme.list_hover)).child(label)
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .when(self.status_is_error, |d| d.text_color(theme.danger))
+            .child(div().min_w_0().truncate().child(text))
+            .child(button("status-copy", "Copy").on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()))))
+            .child(button("status-close", "✕").on_click(cx.listener(|shell, _, _, cx| {
+                shell.status = None;
+                cx.notify();
+            })))
+            .into_any_element()
+    }
+
     fn update_badge(&self) {
         platform::set_badge(self.chats.iter().filter(|r| r.unread && !r.muted).count());
     }
@@ -1038,7 +1321,7 @@ impl Shell {
             this.update(cx, |shell, cx| {
                 match result {
                     Ok(p) => shell.my_presence = Some(p),
-                    Err(e) => shell.status = Some(format!("Could not set status: {e}").into()),
+                    Err(e) => shell.notify_error(format!("Could not set status: {e}"), cx),
                 }
                 cx.notify();
             })
@@ -1072,7 +1355,7 @@ impl Shell {
                             backend.watch_presence(new);
                         }
                     }
-                    Err(e) => shell.status = Some(format!("Sync failed: {e}").into()),
+                    Err(e) => shell.notify_error(format!("Sync failed: {e}"), cx),
                 }
                 if std::mem::take(&mut shell.resync_pending) {
                     shell.sync(cx);
@@ -1217,10 +1500,9 @@ impl Shell {
         self.rebuild_list();
         cx.notify();
         // User sections sync their state with Teams (no resync needed).
-        if self.sections.iter().any(|s| s.id == key)
-            && let (Some(backend), Some(folders)) = (self.backend(), self.folders())
-        {
-            drop(backend.folder_op(FolderOp::Expand { folder: key, expanded }, folders));
+        if self.sections.iter().any(|s| s.id == key) {
+            // Keeps the server's new folder version (a dropped result left it stale and broke the next change).
+            self.folder_op(FolderOp::Expand { folder: key, expanded }, cx);
         }
     }
 
@@ -1244,7 +1526,7 @@ impl Shell {
                             shell.set_data(data, &b.me);
                         }
                     }
-                    Err(e) => shell.status = Some(format!("Could not update sections: {e}").into()),
+                    Err(e) => shell.notify_error(format!("Could not update sections: {e}"), cx),
                 }
                 cx.notify();
             })
@@ -1406,7 +1688,7 @@ impl Shell {
                 self.open(id, title, cx);
             }
             None => {
-                self.status = Some("No existing chat with this person yet; starting new chats is coming.".into());
+                self.notify_info("No existing chat with this person yet; starting new chats is coming.", cx);
                 cx.notify();
             }
         }
@@ -1570,6 +1852,39 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .children(self.syncing.then(|| div().text_xs().text_color(theme.muted_foreground).child("Syncing…")))
+                    .when(self.tab == Tab::Activity, |d| {
+                        let shell = cx.entity().downgrade();
+                        d.child(
+                            div()
+                                .id("activity-search")
+                                .p_1()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .text_color(theme.muted_foreground)
+                                .hover(|d| d.bg(theme.list_hover))
+                                .child(Icon::new(IconName::Search).size_4())
+                                .on_click(cx.listener(|shell, _, window, cx| shell.toggle_activity_search(window, cx))),
+                        )
+                        .child(Button::new("activity-more").ghost().small().icon(IconName::Ellipsis).dropdown_menu_with_anchor(
+                            gpui::Anchor::TopRight,
+                            move |menu, _, _| {
+                                let (s1, s2) = (shell.clone(), shell.clone());
+                                menu.item(PopupMenuItem::new("Mark all as read").on_click(move |_, _, cx| {
+                                    if let Some(s) = s1.upgrade() {
+                                        s.update(cx, |s, cx| s.mark_all_activity_read(cx));
+                                    }
+                                }))
+                                .item(PopupMenuItem::new("Notification settings").on_click(move |_, _, cx| {
+                                    if let Some(s) = s2.upgrade() {
+                                        s.update(cx, |s, cx| {
+                                            s.show_settings = true;
+                                            cx.notify();
+                                        });
+                                    }
+                                }))
+                            },
+                        ))
+                    })
                     .when(self.tab == Tab::Chat, |d| {
                         d.child(
                             div()
@@ -2042,6 +2357,13 @@ fn chat_row(c: &Chat, data: &SidebarData, me: &str, favorite: bool) -> ChatRow {
     }
 }
 
+/// Search text with the matched terms in bold (Substrate's hit ranges).
+fn highlighted(text: &str, ranges: &[std::ops::Range<usize>]) -> gpui::StyledText {
+    let style = gpui::HighlightStyle { font_weight: Some(FontWeight::BOLD), ..Default::default() };
+    let valid = ranges.iter().filter(|r| r.end <= text.len() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end));
+    gpui::StyledText::new(text.to_string()).with_highlights(valid.map(|r| (r.clone(), style)).collect::<Vec<_>>())
+}
+
 /// Teams' presence colours; out-of-office shows purple whatever the availability.
 fn presence_color(a: Availability, activity: &str) -> Hsla {
     let hex = if activity == "OutOfOffice" {
@@ -2152,6 +2474,7 @@ impl Render for Shell {
                 .when(self.status_menu_open, |d| d.child(self.render_status_menu(cx)))
                 .into_any_element(),
         };
+        let status_el = self.render_status(cx);
         let top_bar = top_search.map(|input| self.render_top_bar(input, cx).into_any_element());
         let theme = cx.theme();
         div()
@@ -2182,7 +2505,7 @@ impl Render for Shell {
                         .border_color(theme.border)
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(div().children(self.status.clone()))
+                        .child(status_el)
                         .children(self.stats.clone()),
                 )
             })

@@ -271,6 +271,8 @@ For each platform, the verify step is the full parity checklist passing on that 
   11. **Drag and drop:** drag a chat onto another chat in the same section to reorder; onto a different section's chat or header to move it; onto "Chats" to take it out of its section. Channels from "Teams and channels" can be dragged into sections.
   12. **Channel notifications:** right-click a channel and pick All new posts, Feed only, Mentions only (default) or Off; the status bar confirms.
   13. **List search box** (in the Chat pane): filters chats and channels by name as you type, and shows matching People after a short pause.
+  15. **Activity:** the Unread / @Mentions / Tag mentions chips filter the feed; the search icon filters by text; "…" offers Mark all as read and Notification settings (opens Settings → Notifications).
+  16. **Status messages** have Copy and ✕ buttons. Errors stay until closed; info messages fade.
   14. **Top search bar** (⌘E): typing shows message suggestions; Enter opens the results page with All, Messages, Files and People tabs. Clicking a message opens its chat, a file opens in the browser, a person opens your 1:1. Esc closes the page.
 - [x] **Chat list "hidden" question**: Boss says keep hidden group chats hidden by default, with a "Show hidden chats" setting.: CSA marks all 50 of your 1:1 chats and 38 old group chats `hidden`. New Teams clearly ignores this for 1:1 chats, so the app now lists them all. Do you see those old group chats (last active before 21/10) in official Teams? If not, I'll filter hidden group chats out again.
 

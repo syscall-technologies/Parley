@@ -32,6 +32,27 @@ impl SearchTab {
     }
 }
 
+/// Byte ranges of the query's words in `text` (case-insensitive), for bolding
+/// matches when the server sends no hit markers.
+pub fn term_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let lower = text.to_lowercase();
+    if lower.len() != text.len() {
+        return Vec::new(); // lowercasing changed byte offsets (rare scripts); skip highlighting
+    }
+    let mut ranges = Vec::new();
+    for word in query.split_whitespace().filter(|w| w.len() >= 2) {
+        let w = word.to_lowercase();
+        let mut from = 0;
+        while let Some(pos) = lower[from..].find(&w) {
+            let start = from + pos;
+            ranges.push(start..start + w.len());
+            from = start + w.len();
+        }
+    }
+    ranges.sort_by_key(|r| r.start);
+    ranges
+}
+
 /// "Folder" of a file from its URL: the last two path segments before the file.
 pub fn file_location(url: &str, fallback: &str) -> String {
     if !fallback.is_empty() && !fallback.starts_with("http") {
@@ -48,6 +69,13 @@ pub fn file_location(url: &str, fallback: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn query_terms_highlighted() {
+        let t = "NetBird up, netbird down";
+        let r = super::term_ranges(t, "netbird");
+        assert_eq!(r.iter().map(|r| &t[r.clone()]).collect::<Vec<_>>(), ["NetBird", "netbird"]);
+    }
+
     #[test]
     fn file_location_from_url() {
         assert_eq!(super::file_location("https://x.sharepoint.com/sites/Ops/Shared%20Documents/a.pdf", ""), "Ops › Shared Documents");

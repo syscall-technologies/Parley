@@ -35,8 +35,28 @@ fn number_or_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D:
     })
 }
 
+/// What kind of activity (filters and the avatar badge).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Kind {
+    /// Personal @mention.
+    Mention,
+    /// @team / @channel mention.
+    GroupMention,
+    /// Mention of a tag you're in.
+    TagMention,
+    /// Reaction with its key (e.g. `like`, `laugh`).
+    Reaction(String),
+    Reply,
+    /// New post in a followed channel.
+    Post,
+    Meeting,
+    Call,
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Activity {
+    pub kind: Kind,
     /// Feed message id (newest = largest).
     pub id: String,
     pub actor: String,
@@ -76,16 +96,28 @@ impl Activity {
             },
             "reply" | "replyToReply" => "replied".to_string(),
             "reaction" | "reactionInChat" => format!("reacted {} to your message", reaction_emoji(sub)),
-            "follow" if sub == "channelNewMessage" => "posted".to_string(),
+            "follow" if sub == "channelNewMessage" => "posted a new message".to_string(),
             "follow" => "new activity".to_string(),
             "msGraph" if sub.contains("MeetingCreated") => "invited you to a meeting".to_string(),
             "msGraph" if sub.contains("MeetingUpdated") => "updated a meeting".to_string(),
             "missedCall" | "callMissed" => "missed call".to_string(),
             other => other.to_string(),
         };
+        let kind = match (raw.activity_type.as_str(), sub) {
+            ("mention" | "mentionInChat", "tag") => Kind::TagMention,
+            ("mention" | "mentionInChat", "team" | "channel") => Kind::GroupMention,
+            ("mention" | "mentionInChat", _) => Kind::Mention,
+            ("reaction" | "reactionInChat", key) => Kind::Reaction(key.to_string()),
+            ("reply" | "replyToReply", _) => Kind::Reply,
+            ("follow", _) => Kind::Post,
+            ("msGraph", s) if s.contains("Meeting") => Kind::Meeting,
+            ("missedCall" | "callMissed", _) => Kind::Call,
+            _ => Kind::Other,
+        };
         let nonempty = |s: Option<String>| s.filter(|s| !s.is_empty());
         let message_id = nonempty(Some(raw.source_message_id));
         Some(Activity {
+            kind,
             id: m.id.clone(),
             actor: raw.source_user_im_display_name.or_else(|| m.display_name.clone()).unwrap_or_default(),
             actor_mri: raw.source_user_id,
@@ -98,13 +130,7 @@ impl Activity {
             is_read,
             at_ms: m.arrival_ms(),
         })
-        .map(|mut a| {
-            // Channel posts: say where.
-            if raw.source_thread_type.as_deref() == Some("space") && a.summary == "posted" {
-                a.summary = format!("posted in {}", a.location.clone().unwrap_or_default());
-            }
-            a
-        })
+
     }
 }
 
@@ -131,7 +157,7 @@ mod tests {
         );
         let a = Activity::from_message(&m).unwrap();
         assert_eq!(a.actor, "Martin");
-        assert_eq!(a.summary, "posted in CI/CD Infrastructure");
+        assert_eq!(a.summary, "posted a new message");
         assert_eq!(a.thread_id.as_deref(), Some("19:c@thread.tacv2"));
         assert_eq!(a.message_id.as_deref(), Some("1793374015550"));
         assert_eq!(a.reply_chain_id, None);
@@ -143,8 +169,10 @@ mod tests {
         let m = msg(Value::String(r#"{"activityType":"reactionInChat","activitySubtype":"laugh","sourceMessageId":"5"}"#.into()), Value::String("false".into()));
         let a = Activity::from_message(&m).unwrap();
         assert_eq!(a.summary, "reacted 😆 to your message");
+        assert_eq!(a.kind, Kind::Reaction("laugh".into()));
         assert!(!a.is_read);
         let m = msg(serde_json::json!({"activityType":"mention","activitySubtype":"team"}), Value::Null);
-        assert_eq!(Activity::from_message(&m).unwrap().summary, "mentioned your team");
+        let a = Activity::from_message(&m).unwrap();
+        assert_eq!((a.summary.as_str(), a.kind), ("mentioned your team", Kind::GroupMention));
     }
 }

@@ -73,7 +73,7 @@ fn main() {
                 println!("file    {} | {} | {}", f.name, f.file_type, f.location);
             }
             for m in teams_core::search::messages(&session, &q, 5).await? {
-                println!("message {} | {} | {:.70}", m.sent.get(..16).unwrap_or(""), m.location, m.preview);
+                println!("message {} | hl={} | {:.70}", m.sent.get(..16).unwrap_or(""), m.highlights.len(), m.preview);
             }
             Ok(())
         }),

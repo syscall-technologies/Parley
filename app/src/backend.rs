@@ -190,6 +190,20 @@ impl Backend {
         });
     }
 
+    /// Marks the whole Activity feed read (read receipt on its newest item).
+    pub fn mark_activity_read(&self) {
+        let (session, store) = (self.session.clone(), self.store.clone());
+        self.spawn(async move {
+            let newest = store.lock().unwrap().messages(teams_core::activity::FEED, 1).ok().and_then(|mut m| m.pop());
+            if let Some(mut m) = newest {
+                m.conversation_id = teams_core::activity::FEED.to_string();
+                if let Err(e) = chat::mark_read(&session, teams_core::activity::FEED, &m).await {
+                    log::warn!("mark activity read: {e}");
+                }
+            }
+        });
+    }
+
     /// Fire-and-forget read receipt up to `message`.
     pub fn mark_read(&self, message: Message) {
         let session = self.session.clone();
@@ -304,16 +318,23 @@ impl Backend {
         use teams_core::csa;
         let (session, store) = (self.session.clone(), self.store.clone());
         self.spawn(async move {
-            let s = &session;
-            let r = match &op {
-                FolderOp::Move { conv, from, to } => csa::move_item(s, &folders, conv, from.as_deref(), to.as_deref()).await,
-                FolderOp::Add(name) => csa::add_folder(s, &folders, name).await,
-                FolderOp::Rename { folder, name } => csa::rename_folder(s, &folders, folder, name).await,
-                FolderOp::Delete(folder) => csa::delete_folder(s, &folders, folder).await,
-                FolderOp::Reorder { folder, order } => csa::reorder_folder(s, &folders, folder, order).await,
-                FolderOp::Expand { folder, expanded } => csa::set_folder_expanded(s, &folders, folder, *expanded).await,
+            let apply = async |folders: &csa::ConversationFolders| {
+                let s = &*session;
+                match &op {
+                    FolderOp::Move { conv, from, to } => csa::move_item(s, folders, conv, from.as_deref(), to.as_deref()).await,
+                    FolderOp::Add(name) => csa::add_folder(s, folders, name).await,
+                    FolderOp::Rename { folder, name } => csa::rename_folder(s, folders, folder, name).await,
+                    FolderOp::Delete(folder) => csa::delete_folder(s, folders, folder).await,
+                    FolderOp::Reorder { folder, order } => csa::reorder_folder(s, folders, folder, order).await,
+                    FolderOp::Expand { folder, expanded } => csa::set_folder_expanded(s, folders, folder, *expanded).await,
+                }
             };
-            r.map_err(|e| e.to_string())?;
+            if let Err(first) = apply(&folders).await {
+                // Usually a stale folderHierarchyVersion (changed elsewhere): refetch and retry once.
+                log::warn!("folder op {op:?} failed ({first}); retrying with fresh folders");
+                let fresh = csa::sidebar(&session).await.map_err(|e| e.to_string())?.conversation_folders.unwrap_or_default();
+                apply(&fresh).await.map_err(|e| format!("{e} (first attempt: {first})"))?;
+            }
             let sidebar = sync::sync_sidebar(&session, &store).await.map_err(|e| e.to_string())?;
             Ok(with_names(&store.lock().unwrap(), sidebar))
         })

@@ -2,6 +2,22 @@
 
 Newest first. Every session ends with an entry here. Milestone checkboxes are in `plan.md`.
 
+## 2026-10-30 (night 10): search layout, Activity filters, closable errors, section version fix
+
+- **Search, less cramped:**
+  - Suggestions: two lines, sender avatar, location line, a "Press Enter to view all results" footer, and a wider dropdown.
+  - Results page: centred at a 900 px maximum width, more padding, an avatar column, and the location in a header strip.
+  - Message hits now request the web client's extension fields, which brings the sender MRI and therefore real avatars.
+  - Substrate returned no `<c0>` hit markers for these queries, so query terms are bolded client-side (`search::term_ranges`, tested).
+- **Activity, like Teams:**
+  - Unread / @Mentions / Tag mentions chips, a search-icon text filter, and a "…" menu with Mark all as read and Notification settings.
+  - Type badges on avatars (@, reaction emoji, ✎ post, ↩ reply, 📅, 📞), titles wrapping to two lines, "Team › Channel" / "Chat with …" locations, an unread accent bar, and a variable-height list.
+  - `activity::Kind` added.
+  - Mark all as read sends a read receipt on the newest `48:notifications` item. **Not yet confirmed that Teams treats this as "all read"**; to check.
+- **Settings → Notifications:** Desktop notifications on/off, and Only @mentions and 1:1 chats. Both are applied to the banner rules.
+- **Errors:** status messages now have Copy and ✕. Errors persist and are logged (`log::error!`); info messages fade after 5 s.
+- **Bug fix (likely the error Boss saw):** collapsing a section discarded the server's response, which left a stale `folderHierarchyVersion`, so the next section change was rejected. It's now applied. Folder operations also **refetch and retry once** after any failure, and the error text includes both attempts.
+
 ## 2026-10-30 (night 9): new-Teams chat list, sections, drag and drop, top search (Boss redesign)
 
 Boss asked for Teams' chat model instead of pin/unpin. `captures/teams4.har` supplied the APIs; written up in `docs/protocol.md`.
