@@ -10,7 +10,7 @@ use gpui::{
 };
 use gpui_component::ActiveTheme;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
-use teams_core::chat::Message;
+use teams_core::chat::{Message, Quote};
 use teams_core::richtext;
 
 use crate::backend::{Action, Backend, Draft, PastedImage};
@@ -34,6 +34,7 @@ pub struct Composer {
     images: Vec<(PastedImage, Arc<Image>)>,
     editing: Option<Message>,
     reply_to: Option<(String, SharedString)>,
+    quote: Option<Quote>,
     last_typing: Option<Instant>,
     sending: bool,
     error: Option<SharedString>,
@@ -69,6 +70,7 @@ impl Composer {
             images: Vec::new(),
             editing: None,
             reply_to: None,
+            quote: None,
             last_typing: None,
             sending: false,
             error: None,
@@ -92,6 +94,19 @@ impl Composer {
         cx.notify();
     }
 
+    /// Quotes a chat message in the next message ("Reply" in Teams chats).
+    pub fn start_quote(&mut self, message: &Message, window: &mut Window, cx: &mut Context<Self>) {
+        self.quote = Some(Quote {
+            message_id: message.id.clone(),
+            sender_mri: message.sender_mri().to_string(),
+            sender_name: message.display_name.clone().unwrap_or_default(),
+            text: richtext::html_to_plain(&message.content),
+        });
+        self.editing = None;
+        self.focus(window, cx);
+        cx.notify();
+    }
+
     /// Replies into a channel thread (`root` = the post id).
     pub fn start_reply(&mut self, root: String, author: SharedString, window: &mut Window, cx: &mut Context<Self>) {
         self.reply_to = Some((root, author));
@@ -103,6 +118,7 @@ impl Composer {
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let was_editing = self.editing.take().is_some();
         self.reply_to = None;
+        self.quote = None;
         if was_editing {
             self.input.update(cx, |input, cx| input.set_value("", window, cx));
         }
@@ -173,6 +189,7 @@ impl Composer {
                     mentions: std::mem::take(&mut self.mentions),
                     images: self.images.drain(..).map(|(p, _)| p).collect(),
                     reply_to: self.reply_to.take().map(|(root, _)| root),
+                    quote: self.quote.take(),
                 },
             ),
         };
@@ -207,9 +224,13 @@ impl Composer {
 impl Render for Composer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let banner = match (&self.editing, &self.reply_to) {
-            (Some(_), _) => Some(SharedString::from("Editing message · Esc to cancel")),
-            (None, Some((_, author))) => Some(format!("Replying to {author} · Esc to cancel").into()),
+        let banner = match (&self.editing, &self.reply_to, &self.quote) {
+            (Some(_), _, _) => Some(SharedString::from("Editing message · Esc to cancel")),
+            (None, Some((_, author)), _) => Some(format!("Replying to {author} · Esc to cancel").into()),
+            (None, None, Some(q)) => {
+                let text: String = q.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+                Some(format!("Replying to {}: {text} · Esc to cancel", q.sender_name).into())
+            }
             _ => None,
         };
         let suggestions = self.suggestions();
@@ -225,7 +246,7 @@ impl Render for Composer {
             .flex_col()
             .gap_1()
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "escape" && (this.editing.is_some() || this.reply_to.is_some()) {
+                if ev.keystroke.key == "escape" && (this.editing.is_some() || this.reply_to.is_some() || this.quote.is_some()) {
                     this.cancel(window, cx);
                 }
             }))
@@ -289,7 +310,7 @@ impl Render for Composer {
                     .border_color(theme.border)
                     .bg(theme.background)
                     .border_b_2()
-                    .when(self.editing.is_some() || self.reply_to.is_some(), |d| d.border_color(theme.primary))
+                    .when(self.editing.is_some() || self.reply_to.is_some() || self.quote.is_some(), |d| d.border_color(theme.primary))
                     .child(Textarea::new(&self.input).on_paste(move |item, _window, cx| {
                         paste_target.upgrade().is_some_and(|c| c.update(cx, |c, cx| c.paste(item, cx)))
                     })),

@@ -160,3 +160,7 @@ Other endpoints seen: `PUT me/endpoints/`, `POST presence/getpresence/`, `POST p
   - Favorites holds the pinned items in the user's order.
   - RecentChats has no items: it is dynamic and means every chat by recency.
 - CSA's `hidden` flag is set on every 1:1 chat, so it isn't the chat-list visibility the new client uses.
+
+## Quoted reply (chats, verified)
+- Content: `<blockquote itemscope itemtype="http://schema.skype.com/Reply" itemid="{msgId}"><strong itemprop="mri" itemid="8:orgid:{sender}">{Name}</strong><span itemprop="time" itemid="{msgId}"></span><p itemprop="preview">{text}</p></blockquote>`, then the reply HTML.
+- Properties: `qtdMsgs` set to the JSON string of `[{"messageId":<id>,"sender":"8:orgid:…","time":<id>,"message":null,"validationResult":"Valid","sharedRefId":null,"replyChainId":null}]`. The server then sets `hasValidMsgReferences`.

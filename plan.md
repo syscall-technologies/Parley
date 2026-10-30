@@ -148,7 +148,7 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
 - Send rich text, edit, delete, reactions, @mentions, typing indicators, mark as read, reply in channel threads, paste images (AMS upload).
 - Verify: each action shows up correctly in the official client.
 
-- [ ] **M6 Presence and notifications** (implemented 2026-10-30; presence verified live; notification/badge checks deferred, see below)
+- [x] **M6 Presence and notifications** (done 2026-10-30, checked by Boss)
 - Get and set presence, subscribe to presence changes.
 - Native macOS notifications, unread counts, dock badge.
 - Verify: your presence changes are visible to a colleague, and a new message raises a notification.
@@ -251,13 +251,13 @@ For each platform, the verify step is the full parity checklist passing on that 
   7. In a group chat, typing `@` and a few letters suggests names. Pick one but **don't send** unless you want to notify that person.
   8. In a channel, posts show replies indented with "↩ Reply". Replying would post publicly, so only check that the "Replying to …" banner appears, then press Esc.
 
-- [ ] **M6 notifications and badge**: run `scripts/bundle-macos.sh release && open target/release/msteams.app`.
+- [x] **M6 notifications and badge** (Boss, 2026-10-30): run `scripts/bundle-macos.sh release && open target/release/msteams.app`.
   1. Allow notifications when macOS asks. (Launching with `MSTEAMS_DEBUG_NOTIFY=1` posts a test notification.)
   2. With the app in the background, a message from someone else raises a banner. Clicking it opens that chat.
   3. No banner appears for muted chats, while you're on Do not disturb, or for the chat you're currently looking at.
   4. The dock badge shows the number of unread, non-muted chats (8 at the time of writing) and drops as you read them.
-- [ ] **M6 status**: click your avatar at the top of the rail and pick Busy. A colleague, or Teams on your phone, sees Busy. Then pick Reset status. Leave the Mac untouched for 5 minutes: you go Away, and come back Available on input. (Not tested so far because it changes what colleagues see.)
-- [ ] **Chat list "hidden" question**: CSA marks all 50 of your 1:1 chats and 38 old group chats `hidden`. New Teams clearly ignores this for 1:1 chats, so the app now lists them all. Do you see those old group chats (last active before 21/10) in official Teams? If not, I'll filter hidden group chats out again.
+- [x] **M6 status** (Boss, 2026-10-30): click your avatar at the top of the rail and pick Busy. A colleague, or Teams on your phone, sees Busy. Then pick Reset status. Leave the Mac untouched for 5 minutes: you go Away, and come back Available on input. (Not tested so far because it changes what colleagues see.)
+- [x] **Chat list "hidden" question**: Boss says keep hidden group chats hidden by default, with a "Show hidden chats" setting.: CSA marks all 50 of your 1:1 chats and 38 old group chats `hidden`. New Teams clearly ignores this for 1:1 chats, so the app now lists them all. Do you see those old group chats (last active before 21/10) in official Teams? If not, I'll filter hidden group chats out again.
 
 ## Verification approach
 - Every milestone has a concrete check, listed above. It is run, and the result is logged in `progress.md`.

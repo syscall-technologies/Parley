@@ -1,6 +1,7 @@
 mod backend;
 mod composer;
 mod platform;
+mod settings;
 mod conversation;
 mod shell;
 mod stats;

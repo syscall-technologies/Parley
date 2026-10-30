@@ -79,6 +79,16 @@ impl Store {
         Ok(Self { conn })
     }
 
+    /// Small app values (e.g. settings) as JSON text.
+    pub fn get_kv(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT json FROM kv WHERE key = ?1", params![key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_kv(&self, key: &str, json: &str) -> Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO kv (key, json) VALUES (?1, ?2)", params![key, json])?;
+        Ok(())
+    }
+
     pub fn save_sidebar(&self, sidebar: &Sidebar) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO kv (key, json) VALUES ('sidebar', ?1)",
@@ -208,6 +218,14 @@ mod tests {
         s.upsert_profiles(&[Profile { mri: "8:a".into(), ..Default::default() }], 0).unwrap();
         assert_eq!(s.missing_profiles(["8:a", "8:b", "8:b"]).unwrap(), ["8:b"]);
         assert!(s.profile("8:a").unwrap().is_some());
+    }
+
+    #[test]
+    fn kv_roundtrip() {
+        let s = Store::open_in_memory().unwrap();
+        assert_eq!(s.get_kv("settings").unwrap(), None);
+        s.set_kv("settings", r#"{"a":1}"#).unwrap();
+        assert_eq!(s.get_kv("settings").unwrap().as_deref(), Some(r#"{"a":1}"#));
     }
 
     #[test]

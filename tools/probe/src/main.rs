@@ -7,7 +7,7 @@
 //!     probe get <svc> <path>   raw authenticated GET (svc: chat | csa | mt | url | ams)
 //!     probe profile <mri>...   fetch short profiles
 //!     probe send <conv> <text>  send a plain-text message (use 48:notes to message yourself)
-//!     probe act <conv> <edit|delete|react|unreact|read|typing> <msgid> [text|key]
+//!     probe act <conv> <edit|delete|react|unreact|read|typing|quote> <msgid> [text|key]
 //!     probe sendimg <conv> <png>  upload an inline image and send it
 //!     probe presence [<status>|reset]  show own presence, or set it (Available, Busy, DoNotDisturb, BeRightBack, Away, Offline)
 //!     probe listen [secs]      print real-time Trouter events
@@ -364,6 +364,20 @@ async fn act(conv: &str, action: &str, msg_id: &str, arg: Option<&str>) -> Resul
         "unreact" => chat::set_reaction(&session, conv, msg_id, arg.unwrap_or("like"), false).await?,
         "read" => chat::mark_read(&session, conv, &msg).await?,
         "typing" => chat::send_typing(&session, conv).await?,
+        "quote" => {
+            let out = chat::Outgoing {
+                html: format!("<p>{}</p>", arg.unwrap_or("quoted reply")),
+                quote: Some(chat::Quote {
+                    message_id: msg.id.clone(),
+                    sender_mri: msg.sender_mri().to_string(),
+                    sender_name: msg.display_name.clone().unwrap_or_default(),
+                    text: teams_core::richtext::html_to_plain(&msg.content),
+                }),
+                ..Default::default()
+            };
+            let id = chat::send(&session, conv, &out).await?;
+            println!("quoted reply id {id}");
+        }
         other => return Err(Error::Other(format!("unknown action {other}"))),
     }
     println!("{action} ok");

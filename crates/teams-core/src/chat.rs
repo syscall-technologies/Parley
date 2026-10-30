@@ -193,6 +193,35 @@ pub struct Outgoing {
     pub ams_refs: Vec<String>,
     /// Channel thread to reply into (the post's id).
     pub reply_to: Option<String>,
+    /// Message being quoted ("Reply" in chats): shown above the text, like Teams.
+    pub quote: Option<Quote>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Quote {
+    pub message_id: String,
+    pub sender_mri: String,
+    pub sender_name: String,
+    /// Plain text of the quoted message (shortened for the preview).
+    pub text: String,
+}
+
+/// Teams' quote preview length.
+const QUOTE_PREVIEW_CHARS: usize = 200;
+
+fn quote_html(q: &Quote) -> String {
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let mut preview: String = q.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if preview.chars().count() > QUOTE_PREVIEW_CHARS {
+        preview = preview.chars().take(QUOTE_PREVIEW_CHARS).collect::<String>() + "…";
+    }
+    format!(
+        r#"<blockquote itemscope itemtype="http://schema.skype.com/Reply" itemid="{id}"><strong itemprop="mri" itemid="{mri}">{name}</strong><span itemprop="time" itemid="{id}"></span><p itemprop="preview">{preview}</p></blockquote>"#,
+        id = q.message_id,
+        mri = q.sender_mri,
+        name = esc(&q.sender_name),
+        preview = esc(&preview),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -231,7 +260,16 @@ fn message_body(conversation_id: &str, out: &Outgoing, me: &str, name: &str, cli
         .map(|(i, m)| serde_json::json!({"@type": "http://schema.skype.com/Mention", "itemid": i,
             "mri": m.mri, "mentionType": "person", "displayName": m.display_name}))
         .collect();
-    serde_json::json!({
+    let (content, quoted) = match &out.quote {
+        Some(q) => {
+            let id: i64 = q.message_id.parse().unwrap_or(0);
+            let refs = serde_json::json!([{"messageId": id, "sender": q.sender_mri, "time": id, "message": null,
+                "validationResult": "Valid", "sharedRefId": null, "replyChainId": null}]);
+            (format!("{}{}", quote_html(q), out.html), Some(refs.to_string()))
+        }
+        None => (out.html.clone(), None),
+    };
+    let mut body = serde_json::json!({
         "id": "-1",
         "type": "Message",
         "conversationid": conversation_id,
@@ -240,7 +278,7 @@ fn message_body(conversation_id: &str, out: &Outgoing, me: &str, name: &str, cli
         "fromUserId": me,
         "composetime": now,
         "originalarrivaltime": now,
-        "content": out.html,
+        "content": content,
         "messagetype": "RichText/Html",
         "contenttype": "Text",
         "imdisplayname": name,
@@ -253,7 +291,12 @@ fn message_body(conversation_id: &str, out: &Outgoing, me: &str, name: &str, cli
                        "mentions": serde_json::to_string(&mentions).unwrap(), "onbehalfof": null, "files": "[]",
                        "policyViolation": null, "formatVariant": "TEAMS"},
         "crossPostChannels": [],
-    })
+    });
+    if let Some(refs) = quoted {
+        // The server validates these itself (it then sets `hasValidMsgReferences`).
+        body["properties"]["qtdMsgs"] = refs.into();
+    }
+    body
 }
 
 /// Sends a message and returns the server message id. Body mirrors the web client's.
@@ -444,6 +487,27 @@ mod tests {
         let mentions: serde_json::Value = serde_json::from_str(body["properties"]["mentions"].as_str().unwrap()).unwrap();
         assert_eq!(mentions[0]["mri"], "8:orgid:j");
         assert_eq!(mentions[0]["itemid"], 0);
+    }
+
+    #[test]
+    fn quoted_reply_body() {
+        let out = Outgoing {
+            html: "<p>yes</p>".into(),
+            quote: Some(Quote {
+                message_id: "1793037771848".into(),
+                sender_mri: "8:orgid:x".into(),
+                sender_name: "Jane <J>".into(),
+                text: "is   this\nok?".into(),
+            }),
+            ..Default::default()
+        };
+        let body = message_body("19:c", &out, "8:orgid:me", "Me", "1");
+        let content = body["content"].as_str().unwrap();
+        assert!(content.starts_with(r#"<blockquote itemscope itemtype="http://schema.skype.com/Reply" itemid="1793037771848">"#));
+        assert!(content.contains("<strong itemprop=\"mri\" itemid=\"8:orgid:x\">Jane &lt;J&gt;</strong>"));
+        assert!(content.contains("<p itemprop=\"preview\">is this ok?</p></blockquote><p>yes</p>"));
+        let refs: serde_json::Value = serde_json::from_str(body["properties"]["qtdMsgs"].as_str().unwrap()).unwrap();
+        assert_eq!(refs[0]["messageId"], 1793037771848i64);
     }
 
     #[test]

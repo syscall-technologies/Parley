@@ -9,6 +9,7 @@ use gpui::{
     Window, div, list, prelude::*, px, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::switch::Switch;
 use gpui_component::{ActiveTheme, Disableable, Icon, Sizable, avatar::Avatar};
 use gpui_kit_assets::IconName;
 use teams_core::Session;
@@ -20,6 +21,7 @@ use tokio::sync::mpsc;
 use crate::backend::{Backend, SidebarData, UiEvent};
 use crate::conversation::{ConversationView, format_time};
 use crate::platform;
+use crate::settings::Settings;
 use crate::stats::StatsView;
 
 const CHAT_ROW_HEIGHT: f32 = 64.;
@@ -82,6 +84,8 @@ pub struct Shell {
     my_presence: Option<(Availability, String)>,
     status_menu_open: bool,
     idle: bool,
+    settings: Settings,
+    show_settings: bool,
 }
 
 impl Shell {
@@ -104,6 +108,8 @@ impl Shell {
             my_presence: None,
             status_menu_open: false,
             idle: false,
+            settings: Settings::default(),
+            show_settings: false,
         };
         // Clicking a notification opens its chat (the tag is the conversation id).
         let weak = cx.entity().downgrade();
@@ -149,6 +155,8 @@ impl Shell {
             }
         })
         .detach();
+        self.settings = backend.settings();
+        self.state = State::Ready(backend.clone());
         if let Some(data) = backend.cached_sidebar() {
             self.set_data(data, &backend.me);
         }
@@ -282,6 +290,53 @@ impl Shell {
         cx.notify();
     }
 
+    fn set_show_hidden(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.settings.show_hidden_chats = show;
+        if let Some(backend) = self.backend() {
+            backend.save_settings(&self.settings);
+            if let Some(data) = self.data.take() {
+                self.set_data(data, &backend.me);
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let section = |title: &'static str| div().pt_4().pb_2().text_sm().font_weight(FontWeight::SEMIBOLD).child(title);
+        let setting = |label: &'static str, help: &'static str, control: AnyElement, theme: &gpui_component::Theme| {
+            div()
+                .py_2()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(div().flex().flex_col().child(div().text_sm().child(label)).child(
+                    div().text_xs().text_color(theme.muted_foreground).child(help),
+                ))
+                .child(control)
+        };
+        div()
+            .size_full()
+            .p_8()
+            .flex()
+            .flex_col()
+            .max_w(px(720.))
+            .child(div().text_xl().font_weight(FontWeight::BOLD).child("Settings"))
+            .child(section("Chat list"))
+            .child(setting(
+                "Show hidden chats",
+                "List group chats you hid in Teams. 1:1 chats are always listed.",
+                Switch::new("show-hidden")
+                    .checked(self.settings.show_hidden_chats)
+                    .on_change(cx.listener(|shell, checked: &bool, _, cx| shell.set_show_hidden(*checked, cx)))
+                    .into_any_element(),
+                theme,
+            ))
+    }
+
     fn update_badge(&self) {
         platform::set_badge(self.chats.iter().filter(|r| r.unread && !r.muted).count());
     }
@@ -393,13 +448,15 @@ impl Shell {
                 rows.push(row);
             }
         }
-        // "Chats": everything else by recency. New Teams ignores CSA's `hidden` here
-        // (it is set on every 1:1 chat), so only never-used chats are left out.
+        // "Chats": everything else by recency. CSA sets `hidden` on every 1:1 chat, so it
+        // only hides group chats here (unless the "show hidden chats" setting is on).
+        let show_hidden = self.settings.show_hidden_chats;
         let mut recent: Vec<&Chat> = data
             .sidebar
             .chats
             .iter()
             .filter(|c| !pinned.contains(&c.id) && c.last_message.as_ref().is_some_and(|m| !m.id.is_empty()))
+            .filter(|c| show_hidden || !c.hidden || c.is_one_on_one)
             .collect();
         recent.sort_by(|a, b| last_activity(b).cmp(last_activity(a)));
         rows.extend(recent.into_iter().map(|c| chat_row(c, &data, me, false)));
@@ -455,6 +512,7 @@ impl Shell {
             row.unread = false; // The conversation view sends the read receipt.
         }
         cx.dismiss_system_notification(&conv);
+        self.show_settings = false;
         let members = self.members(&conv);
         self.conversation = Some(cx.new(|cx| ConversationView::new(backend, conv, title, members, cx)));
         self.update_conversation_subtitle(cx);
@@ -499,6 +557,8 @@ impl Shell {
     }
 
     fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (primary, muted) = (cx.theme().primary, cx.theme().muted_foreground);
+        let gear_color = if self.show_settings { primary } else { muted };
         let theme = cx.theme();
         let item = |tab: Tab, icon: IconName, label: &'static str, cx: &mut Context<Self>| {
             let active = self.tab == tab;
@@ -553,6 +613,22 @@ impl Shell {
             .child(item(Tab::Chat, IconName::MessagesSquare, "Chat", cx))
             .child(item(Tab::Teams, IconName::Users, "Teams", cx))
             .child(item(Tab::Calendar, IconName::Calendar, "Calendar", cx))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("settings")
+                    .mb_3()
+                    .p_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_color(gear_color)
+                    .hover(move |d| d.text_color(primary))
+                    .child(Icon::new(IconName::Settings).size_5())
+                    .on_click(cx.listener(|shell, _, _, cx| {
+                        shell.show_settings = !shell.show_settings;
+                        cx.notify();
+                    })),
+            )
     }
 
     fn render_list_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -897,7 +973,8 @@ impl Render for Shell {
                 .size_full()
                 .child(self.render_rail(cx))
                 .child(self.render_list_pane(cx))
-                .child(div().flex_1().min_w_0().h_full().children(self.conversation.clone()).when(
+                .when(self.show_settings, |d| d.child(div().flex_1().min_w_0().h_full().child(self.render_settings(cx))))
+                .when(!self.show_settings, |d| d.child(div().flex_1().min_w_0().h_full().children(self.conversation.clone()).when(
                     self.conversation.is_none(),
                     |d| {
                         d.flex()
@@ -906,7 +983,7 @@ impl Render for Shell {
                             .text_color(cx.theme().muted_foreground)
                             .child("Select a chat to start reading.")
                     },
-                ))
+                )))
                 .when(self.status_menu_open, |d| d.child(self.render_status_menu(cx)))
                 .into_any_element(),
         };

@@ -2,6 +2,17 @@
 
 Newest first. Every session ends with an entry here. Milestone checkboxes are in `plan.md`.
 
+## 2026-10-30 (night 4): quoted replies, settings, hidden chats
+
+- Boss checked the M6 notifications, badge and status. M6 is done.
+- **Quoted replies in chats** (Teams' "Reply"):
+  - The message starts with a `<blockquote itemtype=…/Reply itemid={id}>` containing the author (`strong itemprop=mri`), a time marker and a `<p itemprop=preview>` (at most 200 characters).
+  - `properties.qtdMsgs` is sent as a JSON string; the server normalises it and sets `hasValidMsgReferences` itself.
+  - Verified live in `48:notes`, then cleaned up.
+  - In the UI, the hover toolbar has ↩. In chats it quotes the message, with a "Replying to Name: …" banner and Esc to cancel. In channels it starts a thread reply.
+- **Settings panel:** the gear at the bottom of the rail opens it. Settings are stored as JSON in the cache database (`kv['settings']`).
+  - First setting: **Show hidden chats**, off by default. 1:1 chats are always listed, because CSA marks all of them hidden. Hidden group chats show only when the switch is on. This was Boss's decision.
+
 ## 2026-10-30 (night 3): M6 presence and notifications (checks deferred)
 
 ### Done

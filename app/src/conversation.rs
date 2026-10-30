@@ -255,6 +255,15 @@ impl ConversationView {
         composer.update(cx, |c, cx| c.start_edit(message, window, cx));
     }
 
+    /// Chats: quote the message. Channels: reply in its thread.
+    fn quote_or_reply(&mut self, msg: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_channel {
+            return self.reply(msg, window, cx);
+        }
+        let (Some(message), Some(composer)) = (self.messages.get(msg).cloned(), self.composer.clone()) else { return };
+        composer.update(cx, |c, cx| c.start_quote(&message, window, cx));
+    }
+
     fn reply(&mut self, msg: usize, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(message), Some(composer)) = (self.messages.get(msg), self.composer.clone()) else { return };
         let root = message.root_message_id.clone().unwrap_or_else(|| message.id.clone());
@@ -458,6 +467,10 @@ impl ConversationView {
                     .on_click(cx.listener(move |view, _, _, cx| view.toggle_reaction(msg, key, cx))),
             );
         }
+        bar = bar.child(
+            button("q-reply".into(), "↩")
+                .on_click(cx.listener(move |view, _, window, cx| view.quote_or_reply(msg, window, cx))),
+        );
         if mine {
             bar = bar
                 .child(button("q-edit".into(), "✎").on_click(cx.listener(move |view, _, window, cx| view.edit(msg, window, cx))))

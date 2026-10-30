@@ -46,6 +46,8 @@ pub struct Draft {
     pub images: Vec<PastedImage>,
     /// Channel post to reply to.
     pub reply_to: Option<String>,
+    /// Message quoted in a chat reply.
+    pub quote: Option<chat::Quote>,
 }
 
 #[derive(Clone)]
@@ -117,7 +119,7 @@ impl Backend {
     pub fn send(&self, conv: String, draft: Draft) -> JoinHandle<Result<()>> {
         let (session, store) = (self.session.clone(), self.store.clone());
         self.spawn(async move {
-            let mut out = chat::Outgoing { reply_to: draft.reply_to.clone(), ..Default::default() };
+            let mut out = chat::Outgoing { reply_to: draft.reply_to.clone(), quote: draft.quote.clone(), ..Default::default() };
             let mut html = teams_core::richtext::compose_html(&draft.text);
             // Picked people whose `@Name` is still in the text become mentions; item ids
             // are numbered by what's actually present so they stay contiguous.
@@ -255,6 +257,18 @@ impl Backend {
                 log::warn!("presence subscribe: {e}");
             }
         });
+    }
+
+    pub fn settings(&self) -> crate::settings::Settings {
+        let json = self.store.lock().unwrap().get_kv("settings").ok().flatten();
+        json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
+    }
+
+    pub fn save_settings(&self, settings: &crate::settings::Settings) {
+        let json = serde_json::to_string(settings).unwrap_or_default();
+        if let Err(e) = self.store.lock().unwrap().set_kv("settings", &json) {
+            log::warn!("save settings: {e}");
+        }
     }
 
     pub fn images(&self) -> Arc<ImageCache> {
