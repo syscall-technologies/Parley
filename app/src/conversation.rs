@@ -45,10 +45,9 @@ impl ConversationView {
         let list = ListState::new(0, ListAlignment::Bottom, px(800.));
         let weak = cx.entity().downgrade();
         list.set_scroll_handler(move |event, _window, cx| {
+            let Some(view) = weak.upgrade() else { return };
             if event.visible_range.start == 0 && event.is_scrolled {
-                if let Some(view) = weak.upgrade() {
-                    view.update(cx, |view, cx| view.load_older(cx));
-                }
+                view.update(cx, |view, cx| view.load_older(cx));
             }
         });
         let mut view = Self {
@@ -114,13 +113,16 @@ impl ConversationView {
         .detach();
     }
 
+    /// `reset` clears the scroll anchor; with bottom alignment the list then
+    /// follows the newest message, re-measuring rows as they grow.
     fn set_messages(&mut self, messages: &[Message]) {
         self.rows = rows(messages, &self.backend.me);
         self.list.reset(self.rows.len());
-        // Rows grow after first layout (rich text, images); pin the newest message in view.
-        if let Some(last) = self.rows.len().checked_sub(1) {
-            self.list.scroll_to_reveal_item(last);
-        }
+    }
+
+    /// Called when content changed height (e.g. an image finished loading).
+    pub fn content_resized(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
     }
 
     fn render_row(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

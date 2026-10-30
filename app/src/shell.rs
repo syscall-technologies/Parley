@@ -89,7 +89,7 @@ impl Shell {
                 while image_rx.try_recv().is_ok() {}
                 let alive = this.update(cx, |shell, cx| {
                     if let Some(c) = &shell.conversation {
-                        c.update(cx, |_, cx| cx.notify());
+                        c.update(cx, |view, cx| view.content_resized(cx));
                     }
                 });
                 if alive.is_err() {
@@ -102,11 +102,16 @@ impl Shell {
             self.set_data(data, &backend.me);
         }
         self.state = State::Ready(backend);
-        // Dev aid for screenshots/tests: open the n-th chat at startup.
-        if let Some(ix) = std::env::var("MSTEAMS_DEBUG_OPEN").ok().and_then(|v| v.parse::<usize>().ok()) {
-            if let Some(row) = self.chats.get(ix) {
-                let (id, name) = (row.id.clone(), row.name.clone());
-                self.open(id, name, cx);
+        // Dev aid for screenshots/tests: open the n-th chat (or a conversation id) at startup.
+        if let Ok(target) = std::env::var("MSTEAMS_DEBUG_OPEN") {
+            match target.parse::<usize>() {
+                Ok(ix) => {
+                    if let Some(row) = self.chats.get(ix) {
+                        let (id, name) = (row.id.clone(), row.name.clone());
+                        self.open(id, name, cx);
+                    }
+                }
+                Err(_) => self.open(target.clone(), target.into(), cx),
             }
         }
         self.sync(cx);

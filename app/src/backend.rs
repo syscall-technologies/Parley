@@ -118,7 +118,12 @@ fn with_names(store: &Store, sidebar: Sidebar) -> SidebarData {
     SidebarData { sidebar, names }
 }
 
-/// Authenticated image loading for message content (AMS needs our skypetoken).
+/// Largest image we download for message content.
+const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+/// Image loading for message content: AMS images with our skypetoken, other
+/// http(s) images (GIFs, CDN emoji, previews) as plain requests. gpui's own
+/// loader has no HTTP client, so every remote image goes through here.
 pub struct ImageCache {
     session: Arc<Session>,
     rt: tokio::runtime::Handle,
@@ -147,10 +152,10 @@ impl ImageCache {
         }
     }
 
-    /// Image source for a URL in message HTML. AMS images are downloaded with
-    /// auth in the background; the view is re-rendered once they arrive.
+    /// Image source for a URL in message HTML. Remote images download in the
+    /// background; the view is re-rendered once they arrive.
     pub fn resolve(self: &Arc<Self>, url: &str) -> ImageSource {
-        if !ams::is_ams_url(url) {
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
             return ImageSource::from(url.to_string());
         }
         let mut images = self.images.lock().unwrap();
@@ -161,7 +166,12 @@ impl ImageCache {
                 images.insert(url.to_string(), None);
                 let (this, url) = (self.clone(), url.to_string());
                 self.rt.spawn(async move {
-                    match ams::fetch(&this.session, &url).await {
+                    let bytes = if ams::is_ams_url(&url) {
+                        ams::fetch(&this.session, &url).await
+                    } else {
+                        ams::fetch_public(this.session.http(), &url, MAX_IMAGE_BYTES).await
+                    };
+                    match bytes {
                         Ok(bytes) => {
                             if let Some(format) = sniff_format(&bytes) {
                                 let img = Arc::new(Image::from_bytes(format, bytes));

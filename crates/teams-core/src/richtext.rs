@@ -22,6 +22,7 @@ re!(MENTION, r#"(?s)<span\b[^>]*schema\.skype\.com/Mention"[^>]*?itemid="([^"]*)
 re!(MENTION_ID_FIRST, r#"(?s)<span\b[^>]*?itemid="([^"]*)"[^>]*schema\.skype\.com/Mention"[^>]*>(.*?)</span>"#);
 re!(REPLY_AUTHOR, r#"(?s)<strong\b[^>]*itemprop="mri"[^>]*>(.*?)</strong>"#);
 re!(CODE_EDITOR_MARKER, r#"(?s)<p\b[^>]*schema\.skype\.com/CodeBlockEditor"[^>]*>.*?</p>"#);
+re!(EDGE_BLANK_PARAS, r#"^(?:\s*<p>(?:&nbsp;|\s|<br\s*/?>)*</p>)+|(?:<p>(?:&nbsp;|\s|<br\s*/?>)*</p>\s*)+$"#);
 
 /// What the conversation view should show for a message.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,11 +39,23 @@ pub fn display(m: &Message) -> Display {
         return Display::Deleted;
     }
     match m.message_type.as_str() {
-        "RichText/Html" | "RichText" => Display::Html(to_display_html(&m.content)),
+        "RichText/Html" | "RichText" => {
+            let mut html = String::new();
+            if let Some(subject) = m.properties.get("subject").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
+                html.push_str(&format!("<h3>{}</h3>", escape(subject)));
+            }
+            html.push_str(&to_display_html(&m.content));
+            for (name, url) in attachments(m) {
+                html.push_str(&format!(r#"<p>📎 <a href="{}">{}</a></p>"#, escape(&url), escape(&name)));
+            }
+            Display::Html(html)
+        }
         "Text" => Display::Html(format!("<p>{}</p>", escape(&m.content).replace('\n', "<br>"))),
         "Event/Call" => Display::Notice(call_notice(&m.content)),
         "RichText/Media_CallRecording" => Display::Notice("Meeting recording available".into()),
         "RichText/Media_CallTranscript" => Display::Notice("Meeting transcript available".into()),
+        // Adaptive Cards (bots, connectors, polls) render natively in M7.
+        "RichText/Media_Card" => Display::Notice("Card message (cards are not displayed yet)".into()),
         "ThreadActivity/AddMember" | "ThreadActivity/MemberJoined" => Display::Notice("Someone was added to the chat".into()),
         "ThreadActivity/DeleteMember" | "ThreadActivity/MemberLeft" => Display::Notice("Someone left the chat".into()),
         "ThreadActivity/TopicUpdate" => Display::Notice(format!("Chat renamed to \"{}\"", xml_value(&m.content, "value").unwrap_or_default())),
@@ -61,7 +74,21 @@ pub fn to_display_html(html: &str) -> String {
     let html = MENTION_ID_FIRST.replace_all(&html, mention);
     let html = REPLY_AUTHOR.replace_all(&html, "<p><b>$1</b></p>");
     let html = CODE_EDITOR_MARKER.replace_all(&html, "");
-    html.into_owned()
+    EDGE_BLANK_PARAS.replace_all(html.trim(), "").trim().to_string()
+}
+
+/// File attachments as (name, url). `properties.files` is a JSON string.
+fn attachments(m: &Message) -> Vec<(String, String)> {
+    let Some(files) = m.properties.get("files").and_then(|f| f.as_str()) else { return Vec::new() };
+    let Ok(serde_json::Value::Array(files)) = serde_json::from_str(files) else { return Vec::new() };
+    files
+        .iter()
+        .filter_map(|f| {
+            let name = f.get("fileName").or_else(|| f.get("title"))?.as_str()?.to_string();
+            let url = f.get("objectUrl").or_else(|| f.get("baseUrl"))?.as_str()?.to_string();
+            Some((name, url))
+        })
+        .collect()
 }
 
 fn call_notice(xml: &str) -> String {
@@ -142,7 +169,7 @@ mod tests {
     #[test]
     fn code_editor_marker_dropped() {
         let html = "<p itemtype=\"http://schema.skype.com/CodeBlockEditor\" id=\"x\">\n&nbsp;</p>\n<pre class=\"language-plaintext\"><code>ls -la</code></pre>";
-        assert_eq!(to_display_html(html), "\n<pre class=\"language-plaintext\"><code>ls -la</code></pre>");
+        assert_eq!(to_display_html(html), "<pre class=\"language-plaintext\"><code>ls -la</code></pre>");
     }
 
     #[test]
@@ -164,6 +191,26 @@ mod tests {
         let topic = "<topicupdate><eventtime>1</eventtime><initiator>8:orgid:a</initiator><value>New name</value></topicupdate>";
         assert_eq!(display(&msg("ThreadActivity/TopicUpdate", topic)), Display::Notice("Chat renamed to \"New name\"".into()));
         assert_eq!(display(&msg("Text", "a<b\nc")), Display::Html("<p>a&lt;b<br>c</p>".into()));
+    }
+
+    #[test]
+    fn edge_blank_paragraphs_trimmed() {
+        let html = "<p>&nbsp;</p>\n<img src=\"https://media.giphy.com/x.gif\" alt=\"gif\">\n<p>&nbsp;</p>";
+        assert_eq!(to_display_html(html), "<img src=\"https://media.giphy.com/x.gif\" alt=\"gif\">");
+        assert_eq!(to_display_html("<p>a</p><p>&nbsp;</p><p>b</p>"), "<p>a</p><p>&nbsp;</p><p>b</p>");
+    }
+
+    #[test]
+    fn subject_and_attachments() {
+        let mut m = msg("RichText/Html", "");
+        m.properties = serde_json::json!({
+            "subject": "Big <news>",
+            "files": r#"[{"fileName":"plan.pdf","objectUrl":"https://x.sharepoint.com/plan.pdf"}]"#
+        });
+        assert_eq!(
+            display(&m),
+            Display::Html(r#"<h3>Big &lt;news&gt;</h3><p>📎 <a href="https://x.sharepoint.com/plan.pdf">plan.pdf</a></p>"#.into())
+        );
     }
 
     #[test]
