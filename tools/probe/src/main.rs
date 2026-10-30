@@ -12,6 +12,9 @@
 //!     probe presence [<status>|reset]  show own presence, or set it (Available, Busy, DoNotDisturb, BeRightBack, Away, Offline)
 //!     probe search <query>     search messages and people
 //!     probe manage <conv> <pin|unpin|mute|unmute>   chat management (personal settings)
+//!     probe sections-delete <name>     delete a section by name
+//!     probe sections-selftest <conv> <conv>   create/rename/add/reorder/delete a throwaway section
+//!     probe nss-selftest <team> <channel>   set a channel to Feed, read back, restore
 //!     probe listen [secs]      print real-time Trouter events
 //!     probe sync               refresh sidebar (teams, channels, chats) + profiles into the cache
 //!     probe chats [n]          list cached chats, most recent first (* = unread)
@@ -66,6 +69,9 @@ fn main() {
             for p in teams_core::search::people(&session, &q, 5).await? {
                 println!("person  {} <{}>", p.name, p.email);
             }
+            for f in teams_core::search::files(&session, &q, 3).await? {
+                println!("file    {} | {} | {}", f.name, f.file_type, f.location);
+            }
             for m in teams_core::search::messages(&session, &q, 5).await? {
                 println!("message {} | {} | {:.70}", m.sent.get(..16).unwrap_or(""), m.location, m.preview);
             }
@@ -88,6 +94,63 @@ fn main() {
             let pinned = sb.favorites().iter().any(|i| &i.conversation_id == conv);
             let muted = sb.chats.iter().find(|c| &c.id == conv).map(|c| c.is_muted);
             println!("{} ok -> pinned={pinned} muted={muted:?}", args[2]);
+            Ok(())
+        }),
+        Some("sections-delete") if args.len() == 2 => rt.block_on(async {
+            use teams_core::csa;
+            let session = Session::restore(http_client())?;
+            let f = csa::sidebar(&session).await?.conversation_folders.ok_or(Error::Other("no folders".into()))?;
+            let folder = f.conversation_folders.iter().find(|x| x.name == args[1]).ok_or(Error::Other("no such section".into()))?;
+            csa::delete_folder(&session, &f, &folder.id).await?;
+            let after = csa::sidebar(&session).await?.conversation_folders.unwrap_or_default();
+            println!("deleted; sections now: {:?}", after.conversation_folders.iter().map(|x| x.name.as_str()).collect::<Vec<_>>());
+            Ok(())
+        }),
+        Some("sections-selftest") if args.len() == 3 => rt.block_on(async {
+            use teams_core::csa;
+            let session = Session::restore(http_client())?;
+            let names = |f: &csa::ConversationFolders| {
+                f.live().map(|x| format!("{}({})", x.name, x.conversation_folder_items.len())).collect::<Vec<_>>().join(", ")
+            };
+            let mut f = csa::sidebar(&session).await?.conversation_folders.ok_or(Error::Other("no folders".into()))?;
+            println!("before:    {}", names(&f));
+            let u = csa::add_folder(&session, &f, "msteams-test").await?;
+            f.merge(u);
+            let id = f.live().find(|x| x.name == "msteams-test").map(|x| x.id.clone()).ok_or(Error::Other("not created".into()))?;
+            let result: Result<()> = async {
+                let u = csa::rename_folder(&session, &f, &id, "msteams-test2").await?;
+                f.merge(u);
+                for conv in &args[1..3] {
+                    let u = csa::move_item(&session, &f, conv, None, Some(&id)).await?;
+                    f.merge(u);
+                }
+                println!("filled:    {}", names(&f));
+                let order: Vec<String> = f.live().find(|x| x.id == id).unwrap().conversation_folder_items.iter().rev().map(|i| i.conversation_id.clone()).collect();
+                let u = csa::reorder_folder(&session, &f, &id, &order).await?;
+                f.merge(u);
+                let now: Vec<String> = f.live().find(|x| x.id == id).unwrap().conversation_folder_items.iter().map(|i| i.conversation_id.clone()).collect();
+                println!("reordered: {}", if now == order { "ok" } else { "MISMATCH" });
+                let u = csa::set_folder_expanded(&session, &f, &id, false).await?;
+                f.merge(u);
+                println!("collapsed: {:?}", f.live().find(|x| x.id == id).and_then(|x| x.is_expanded));
+                Ok(())
+            }
+            .await;
+            // Always clean up the throwaway section.
+            let u = csa::delete_folder(&session, &f, &id).await?;
+            f.merge(u);
+            println!("after:     {}", names(&f));
+            result
+        }),
+        Some("nss-selftest") if args.len() == 3 => rt.block_on(async {
+            use teams_core::notifications::{self as n, ChannelNotifications, Delivery};
+            let session = Session::restore(http_client())?;
+            let before = n::get_channel(&session, &args[1], &args[2]).await?;
+            println!("before: {before:?}");
+            n::set_channel(&session, &args[1], &args[2], &ChannelNotifications { all_new_posts: Delivery::Feed, ..before.clone() }).await?;
+            println!("set:    {:?}", n::get_channel(&session, &args[1], &args[2]).await?);
+            n::set_channel(&session, &args[1], &args[2], &before).await?;
+            println!("restored: {:?}", n::get_channel(&session, &args[1], &args[2]).await?);
             Ok(())
         }),
         Some("listen") => rt.block_on(listen(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(60))),
@@ -199,6 +262,11 @@ async fn raw_get(svc: &str, path: &str) -> Result<()> {
             .header("x-ms-client-caller", "cal-grid-app-load")
             .header("accept", "application/json"),
         "url" => session.http().get(path).header("Authentication", format!("skypetoken={}", skype.token)),
+        "nss" => session
+            .http()
+            .get(format!("{}{path}", skype.gtms("middleTier").unwrap_or_default().replace("/api/mt/", "/api/nss/")))
+            .bearer_auth(session.access_token(auth::scope::SKYPE).await?)
+            .header("x-skypetoken", &skype.token),
         "graph" => session
             .http()
             .get(format!("https://graph.microsoft.com{path}"))

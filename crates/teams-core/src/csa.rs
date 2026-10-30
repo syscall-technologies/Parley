@@ -30,6 +30,11 @@ pub struct ConversationFolders {
 pub struct Folder {
     #[serde(deserialize_with = "crate::de::null_default")]
     pub id: String,
+    /// Expanded in the chat list (synced across clients).
+    pub is_expanded: Option<bool>,
+    /// Deleted sections stay in responses as tombstones.
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub is_deleted: bool,
     #[serde(deserialize_with = "crate::de::null_default")]
     pub name: String,
     /// `Favorites`, `RecentChats`, `TeamsAndChannels`, or a custom folder.
@@ -55,16 +60,36 @@ impl Team {
     }
 }
 
+impl ConversationFolders {
+    /// Live folders (deleted ones are kept by the server as tombstones).
+    pub fn live(&self) -> impl Iterator<Item = &Folder> {
+        self.conversation_folders.iter().filter(|f| !f.is_deleted)
+    }
+
+    /// Applies a folder-change response: it can hold only the changed folders.
+    pub fn merge(&mut self, update: ConversationFolders) {
+        if update.folder_hierarchy_version.is_some() {
+            self.folder_hierarchy_version = update.folder_hierarchy_version;
+        }
+        for folder in update.conversation_folders {
+            match self.conversation_folders.iter_mut().find(|f| f.id == folder.id) {
+                Some(existing) => *existing = folder,
+                None => self.conversation_folders.push(folder),
+            }
+        }
+    }
+}
+
 impl Sidebar {
     pub fn favorites_folder(&self) -> Option<&Folder> {
-        self.conversation_folders.as_ref()?.conversation_folders.iter().find(|f| f.folder_type == "Favorites")
+        self.conversation_folders.as_ref()?.live().find(|f| f.folder_type == "Favorites")
     }
 
     /// Pinned items, in the user's order.
     pub fn favorites(&self) -> &[FolderItem] {
         self.conversation_folders
             .as_ref()
-            .and_then(|f| f.conversation_folders.iter().find(|f| f.folder_type == "Favorites"))
+            .and_then(|f| f.live().find(|f| f.folder_type == "Favorites"))
             .map(|f| f.conversation_folder_items.as_slice())
             .unwrap_or_default()
     }
@@ -203,6 +228,22 @@ mod tests {
     }
 
     #[test]
+    fn folders_merge_and_tombstones() {
+        let mut f: ConversationFolders = serde_json::from_str(
+            r#"{"folderHierarchyVersion":1,"conversationFolders":[{"id":"fav","name":"Favorites","folderType":"Favorites"},
+                {"id":"old","name":"Gone","folderType":"UserCreated","isDeleted":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(f.live().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["fav"]);
+        let update: ConversationFolders =
+            serde_json::from_str(r#"{"folderHierarchyVersion":2,"conversationFolders":[{"id":"new","name":"Ops","folderType":"UserCreated"}]}"#)
+                .unwrap();
+        f.merge(update);
+        assert_eq!(f.folder_hierarchy_version, Some(2));
+        assert_eq!(f.live().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["Favorites", "Ops"]);
+    }
+
+    #[test]
     fn favorites_folder_and_channel_lookup() {
         let json = r#"{"teams":[{"id":"19:team@thread.tacv2","displayName":"T","channels":[
                 {"id":"19:team@thread.tacv2","displayName":"General","isGeneral":true},
@@ -224,30 +265,106 @@ mod tests {
 /// Pins (`pin = true`) or unpins a chat/channel in the Favorites folder.
 /// Returns the folders as updated by the server (with the new version).
 pub async fn set_pinned(session: &Session, folders: &ConversationFolders, conversation_id: &str, pin: bool) -> Result<ConversationFolders> {
-    let skype = session.skype_token().await?;
-    let base = skype.gtms("chatSvcAggAfd").ok_or(Error::Other("no chatSvcAggAfd in regionGtms".into()))?;
-    let folder = folders
+    let favorites = folders
         .conversation_folders
         .iter()
         .find(|f| f.folder_type == "Favorites")
-        .ok_or(Error::Other("no Favorites folder".into()))?;
-    let body = serde_json::json!({
+        .ok_or(Error::Other("no Favorites folder".into()))?
+        .id
+        .clone();
+    let (from, to) = if pin { (None, Some(favorites.as_str())) } else { (Some(favorites.as_str()), None) };
+    move_item(session, folders, conversation_id, from, to).await
+}
+
+/// Moves a chat/channel between sections (folder ids); `None` = not in a section ("Chats").
+pub async fn move_item(
+    session: &Session,
+    folders: &ConversationFolders,
+    conversation_id: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> Result<ConversationFolders> {
+    // Same order as the web client: add to the new folder, then remove from the old one.
+    let mut actions = Vec::new();
+    if let Some(t) = to {
+        actions.push(serde_json::json!({"action": "AddItem", "folderId": t, "itemId": conversation_id}));
+    }
+    if let Some(f) = from {
+        actions.push(serde_json::json!({"action": "RemoveItem", "folderId": f, "itemId": conversation_id}));
+    }
+    folders_request(session, reqwest::Method::POST, None, folders, serde_json::json!({ "actions": actions })).await
+}
+
+/// Creates a section (custom folder).
+pub async fn add_folder(session: &Session, folders: &ConversationFolders, name: &str) -> Result<ConversationFolders> {
+    folders_request(session, reqwest::Method::POST, None, folders, serde_json::json!({"folderName": name, "actions": [{"action": "AddFolder"}]})).await
+}
+
+pub async fn rename_folder(session: &Session, folders: &ConversationFolders, folder_id: &str, name: &str) -> Result<ConversationFolders> {
+    folders_request(session, reqwest::Method::PUT, Some(folder_id), folders, serde_json::json!({"folderName": name, "emojiMetadataId": ""})).await
+}
+
+pub async fn delete_folder(session: &Session, folders: &ConversationFolders, folder_id: &str) -> Result<ConversationFolders> {
+    folders_request(session, reqwest::Method::DELETE, Some(folder_id), folders, serde_json::json!({})).await
+}
+
+/// Collapsed/expanded state of a section, synced across Teams clients.
+pub async fn set_folder_expanded(session: &Session, folders: &ConversationFolders, folder_id: &str, expanded: bool) -> Result<ConversationFolders> {
+    folders_request(session, reqwest::Method::PUT, Some(folder_id), folders, serde_json::json!({"isExpanded": expanded})).await
+}
+
+/// New order of a section's items (drag and drop); must list all of them.
+pub async fn reorder_folder(session: &Session, folders: &ConversationFolders, folder_id: &str, order: &[String]) -> Result<ConversationFolders> {
+    folders_request(
+        session,
+        reqwest::Method::POST,
+        None,
+        folders,
+        serde_json::json!({"actions": [{"action": "ReorderItems", "folderId": folder_id, "newItemsOrder": order}]}),
+    )
+    .await
+}
+
+/// All folder changes: current `folderHierarchyVersion` + the change; returns the new folders.
+async fn folders_request(
+    session: &Session,
+    method: reqwest::Method,
+    folder_id: Option<&str>,
+    folders: &ConversationFolders,
+    change: serde_json::Value,
+) -> Result<ConversationFolders> {
+    let skype = session.skype_token().await?;
+    let base = skype.gtms("chatSvcAggAfd").ok_or(Error::Other("no chatSvcAggAfd in regionGtms".into()))?;
+    let mut body = serde_json::json!({
         "folderHierarchyVersion": folders.folder_hierarchy_version.unwrap_or(0),
         "supportsAdditionalSystemGeneratedFolders": true,
         "supportsSliceItems": true,
-        "actions": [{"action": if pin { "AddItem" } else { "RemoveItem" }, "folderId": folder.id, "itemId": conversation_id}],
     });
+    if let (Some(b), Some(c)) = (body.as_object_mut(), change.as_object()) {
+        b.extend(c.clone());
+    }
+    let path = match folder_id {
+        Some(id) => format!("/api/v1/teams/users/me/conversationFolders/{}", url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()),
+        None => "/api/v1/teams/users/me/conversationFolders".into(),
+    };
     let resp = session
         .http()
-        .post(format!("{base}/api/v1/teams/users/me/conversationFolders?supportsAdditionalSystemGeneratedFolders=true&supportsSliceItems=true"))
+        .request(method, format!("{base}{path}?supportsAdditionalSystemGeneratedFolders=true&supportsSliceItems=true"))
         .bearer_auth(session.access_token(auth::scope::CHATSVCAGG).await?)
         .header("x-skypetoken", &skype.token)
         .json(&body)
         .send()
         .await?;
     let status = resp.status();
+    let text = resp.text().await?;
     if !status.is_success() {
-        return Err(Error::Status("csa folders", status.as_u16(), resp.text().await?));
+        return Err(Error::Status("csa folders", status.as_u16(), text));
     }
-    Ok(resp.json().await?)
+    // Errors can also come back as 200 with an `error` object.
+    let value: serde_json::Value = if text.trim().is_empty() { serde_json::Value::Null } else { serde_json::from_str(&text)? };
+    if let Some(err) = value.get("error").filter(|e| !e.is_null()) {
+        return Err(Error::Status("csa folders", status.as_u16(), err.to_string()));
+    }
+    log::debug!("csa folders response: {text}");
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }

@@ -22,6 +22,19 @@ pub struct MessageHit {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct FileHit {
+    pub name: String,
+    /// Web URL (opens in the browser / Office).
+    pub url: String,
+    pub file_type: String,
+    pub modified_by: String,
+    pub modified: String,
+    /// Site or folder it lives in.
+    pub location: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct PersonHit {
     pub mri: String,
     pub name: String,
@@ -105,6 +118,51 @@ fn strip_highlight(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Files (OneDrive, SharePoint, attachments) matching `query`.
+pub async fn files(session: &Session, query: &str, size: u32) -> Result<Vec<FileHit>> {
+    let body = json!({
+        "EntityRequests": [{
+            "entityType": "File",
+            "contentSources": ["OneDriveBusiness", "SharePoint", "Exchange"],
+            "fields": ["FileName", "FileType", "HitHighlightedSummary", "LastModifiedTime", "ModifiedBy", "Path", "Title",
+                       "SiteName", "SpWebUrl", "DefaultEncodingUrl", "ParentLink", "FileExtension"],
+            "query": {"queryString": query, "displayQueryString": query},
+            "size": size,
+            "from": 0,
+        }],
+        "cvid": crate::trouter::uuid_v4(),
+        "logicalId": crate::trouter::uuid_v4(),
+        "scenario": {"Dimensions": [{"DimensionName": "QueryType", "DimensionValue": "Files"}], "Name": "powerbar"},
+    });
+    Ok(parse_files(&post(session, "/searchservice/api/v2/query", body).await?))
+}
+
+fn parse_files(v: &Value) -> Vec<FileHit> {
+    v["EntitySets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|set| set["ResultSets"].as_array().into_iter().flatten())
+        .flat_map(|rs| rs["Results"].as_array().into_iter().flatten())
+        .filter_map(|r| {
+            let s = &r["Source"];
+            let text = |k: &str| s[k].as_str().unwrap_or_default().to_string();
+            let name = s["FileName"].as_str().or(s["Title"].as_str()).filter(|n| !n.is_empty())?.to_string();
+            let url = s["DefaultEncodingUrl"].as_str().or(s["Path"].as_str()).filter(|u| !u.is_empty())?.to_string();
+            let location = s["SiteName"].as_str().map(str::to_string).unwrap_or_else(|| text("ParentLink"));
+            Some(FileHit {
+                name,
+                url,
+                file_type: text("FileType"),
+                modified_by: text("ModifiedBy"),
+                modified: text("LastModifiedTime"),
+                location,
+                summary: strip_highlight(r["HitHighlightedSummary"].as_str().unwrap_or_default()),
+            })
+        })
+        .collect()
+}
+
 /// People in the organisation matching `query` (name, email…).
 pub async fn people(session: &Session, query: &str, size: u32) -> Result<Vec<PersonHit>> {
     let body = json!({
@@ -167,6 +225,15 @@ mod tests {
         assert_eq!(hits[0].preview, "the build is red");
         assert_eq!(hits[0].location, "Infra › CI");
         assert_eq!(hits[0].conversation_id, "19:c@thread.tacv2");
+    }
+
+    #[test]
+    fn parses_file_hits() {
+        let v = json!({"EntitySets":[{"ResultSets":[{"Results":[{"HitHighlightedSummary":"… <c0>NetBird</c0> VPN",
+            "Source":{"FileName":"audit.pdf","FileType":"pdf","Path":"https://x.sharepoint.com/a/audit.pdf","ModifiedBy":"Mathias",
+                "LastModifiedTime":"2026-10-27T10:00:00Z","SiteName":"Ops"}}]}]}]});
+        let f = &parse_files(&v)[0];
+        assert_eq!((f.name.as_str(), f.location.as_str(), f.summary.as_str()), ("audit.pdf", "Ops", "… NetBird VPN"));
     }
 
     #[test]

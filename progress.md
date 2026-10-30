@@ -2,6 +2,33 @@
 
 Newest first. Every session ends with an entry here. Milestone checkboxes are in `plan.md`.
 
+## 2026-10-30 (night 9): new-Teams chat list, sections, drag and drop, top search (Boss redesign)
+
+Boss asked for Teams' chat model instead of pin/unpin. `captures/teams4.har` supplied the APIs; written up in `docs/protocol.md`.
+- **Unified Chat list** (`app/src/chat_list.rs`, a pure builder with 4 tests):
+  - User sections in server order (Favorites plus custom `UserCreated` folders, skipping `isDeleted` tombstones), then "Chats" (by recency), then "Teams and channels" (teams with expandable channels).
+  - Filter chips: Unread, Channels, Chats, Meeting chats. The Teams rail tab was removed.
+- **Sections** (`teams-core::csa`): `add_folder` (AddFolder), `rename_folder` (PUT `folderName`), `delete_folder` (DELETE), `move_item` (AddItem to the new folder + RemoveItem from the old, in one request), `reorder_folder` (`ReorderItems` with the full order), `set_folder_expanded` (PUT `isExpanded`).
+  - Responses can be **partial** (only the changed folders), so `ConversationFolders::merge` applies them.
+  - Errors can come back as **200 with an `error` object**; these are now treated as failures.
+  - Verified live: a full create → rename → add → reorder → collapse → delete cycle on a throwaway section, then cleaned up. Learned along the way that an item can only belong to **one** folder (`ConversationAlreadyLinkedWithFolder`) and that deleted folders stay in responses with `isDeleted: true`.
+- **Drag and drop** (gpui `on_drag`, `on_drop`, `drag_over`):
+  - Dropping within a section reorders, with instant local feedback and server confirmation.
+  - Dropping onto another section's row or header moves the item; dropping onto "Chats" removes it from its section.
+  - Channels can be dragged into sections.
+  - The section header right-click menu has Rename and Delete. The folder+ button creates a section with inline name entry.
+- **Right-click on rows:**
+  - Move to *section* / Move to Chats, Mute/Unmute, Mark unread/read.
+  - **Copy link** in Teams' deep-link format (`app/src/links.rs`, tested).
+  - **Channel notifications** (`teams-core::notifications`, NSS): `POST {middleTier with /mt/ → /nss/}/v1/me/notificationSettings/team/{team}/channel/{channel}?threadTenantId=` with `{allNewPosts, includeReplies, channelMentions}`. An empty `{}` means the defaults (Off / false / BannerAndFeed).
+  - Verified live: set to Feed, read back, restored.
+- **Search split, as requested:**
+  - The list search box filters chats and channels by name live, and shows People (directory search, 350 ms debounce).
+  - **Top search bar** (⌘E): debounced message suggestions in a dropdown; Enter opens a results page with All, Messages, Files and People tabs (`search::files` added, verified live).
+  - The Channels and Group chats tabs aren't shown yet: their Substrate entity types (`TeamsChannel`, `Chat`) returned no results in the capture, so their shapes are unknown.
+- Fixed while testing: results cards collapsed to one line because gpui flex children shrink by default in a fixed-height scroll column. They're now `flex_none`.
+- Screenshots now use a **separate app instance closed by PID** (`target/tmp/shot.sh`), so Boss's running instance is never killed.
+
 ## 2026-10-30 (night 8): teams3.har → chat management, search, group/team pictures
 
 - `captures/teams3.har` analysed (complete, 1,398 entries). Written up in `docs/protocol.md`.

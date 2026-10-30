@@ -1,10 +1,13 @@
 mod avatar;
 mod backend;
 mod calendar;
+mod chat_list;
 mod composer;
 mod platform;
+mod search;
 mod settings;
 mod conversation;
+mod links;
 mod shell;
 mod stats;
 mod theme;

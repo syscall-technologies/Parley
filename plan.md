@@ -266,8 +266,12 @@ For each platform, the verify step is the full parity checklist passing on that 
   6. **Right-click a message:** Reply (quote in chats, thread reply in channels) and Copy text. On your own messages, also Edit and Delete. Hovering now shows only the quick reactions.
   7. **Profile pictures:** in the chat list (1:1 chats), next to messages, in the Activity feed, on profile cards and in the rail. People without a photo keep their initials.
   8. **Group chats** show the merged member picture; teams and pinned channels show the team picture.
-  9. **Right-click a chat:** Pin/Unpin (moves to/from Favorites), Mute/Unmute, Mark as unread/read.
-  10. **Search box** at the top of the chat list: Enter shows People and Messages; clicking a message opens its chat; Esc clears.
+  9. **Unified Chat list:** sections (Favorites, your custom sections, Chats, Teams and channels). Click a header to collapse or expand it; collapse state syncs with Teams. Filter chips: Unread, Channels, Chats, Meeting chats. The Teams tab is gone.
+  10. **Sections:** the folder+ button creates a section. Right-click a section header to rename or delete it. Right-click a chat or channel for "Move to <section>", "Move to Chats", Mute/Unmute, Mark as unread/read, and Copy link (paste the link into official Teams to check it).
+  11. **Drag and drop:** drag a chat onto another chat in the same section to reorder; onto a different section's chat or header to move it; onto "Chats" to take it out of its section. Channels from "Teams and channels" can be dragged into sections.
+  12. **Channel notifications:** right-click a channel and pick All new posts, Feed only, Mentions only (default) or Off; the status bar confirms.
+  13. **List search box** (in the Chat pane): filters chats and channels by name as you type, and shows matching People after a short pause.
+  14. **Top search bar** (⌘E): typing shows message suggestions; Enter opens the results page with All, Messages, Files and People tabs. Clicking a message opens its chat, a file opens in the browser, a person opens your 1:1. Esc closes the page.
 - [x] **Chat list "hidden" question**: Boss says keep hidden group chats hidden by default, with a "Show hidden chats" setting.: CSA marks all 50 of your 1:1 chats and 38 old group chats `hidden`. New Teams clearly ignores this for 1:1 chats, so the app now lists them all. Do you see those old group chats (last active before 21/10) in official Teams? If not, I'll filter hidden group chats out again.
 
 ## Verification approach

@@ -10,6 +10,7 @@ pub mod csa;
 mod de;
 pub mod error;
 pub mod mt;
+pub mod notifications;
 pub mod presence;
 pub mod search;
 pub mod richtext;

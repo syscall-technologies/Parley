@@ -196,3 +196,38 @@ Other endpoints seen: `PUT me/endpoints/`, `POST presence/getpresence/`, `POST p
 ## Pictures (verified)
 - **Group chat:** `GET {middleTier}/beta/users/{me}/mergedProfilePicturev2?usersInfo=[{"userId":<mri>,"displayName":…}…]&size=HR64x64` (up to 3 users), returns JPEG.
 - **Team:** `GET {middleTier}/beta/users/{me}/profilepicturev2/teams/{groupId}?etag=&displayName=…` returns JPEG.
+
+## Sections (CSA conversation folders, verified in M7)
+- Every change is a request to `{chatSvcAggAfd}/api/v1/teams/users/me/conversationFolders[/{folderId}]?supportsAdditionalSystemGeneratedFolders=true&supportsSliceItems=true`. The body includes `"folderHierarchyVersion":<current>,"supportsAdditionalSystemGeneratedFolders":true,"supportsSliceItems":true` plus:
+
+| Change | Method and body |
+|---|---|
+| Create | `POST` `{"folderName":"…","actions":[{"action":"AddFolder"}]}` |
+| Rename | `PUT …/{id}` `{"folderName":"…","emojiMetadataId":""}` |
+| Delete | `DELETE …/{id}` with no other fields. The folder stays in later responses with `"isDeleted":true`. |
+| Move | `POST` `{"actions":[{"action":"AddItem","folderId":to,"itemId":conv},{"action":"RemoveItem","folderId":from,"itemId":conv}]}`. An item can be in only **one** folder; otherwise `ConversationAlreadyLinkedWithFolder`. |
+| Reorder | `POST` `{"actions":[{"action":"ReorderItems","folderId":id,"newItemsOrder":[…all item ids…]}]}` |
+| Collapse | `PUT …/{id}` `{"isExpanded":false}` (synced across clients) |
+
+- Responses may hold **only the changed folders**, so merge them by id and keep the new `folderHierarchyVersion`. Errors can arrive as HTTP 200 with an `error` object.
+- Folder types: `Favorites`, `RecentChats` (dynamic), `TeamsAndChannels` (dynamic), `UserCreated`.
+
+## Channel notifications (NSS, verified)
+- `GET` or `POST {base}/api/nss/{geo}/v1/me/notificationSettings/team/{teamId}/channel/{channelId}?threadTenantId={tid}`
+  - Headers: Bearer (spaces token) and `x-skypetoken`.
+  - Body: `{"allNewPosts":"BannerAndFeed"|"Feed"|"Off","includeReplies":bool,"channelMentions":"BannerAndFeed"|"Feed"|"Off"}`.
+  - `GET` returning `{}` means the defaults: Off / false / BannerAndFeed.
+- Chat "Manage notifications" produced no NSS call in the capture; chats use the `alerts` (mute) property.
+
+## Search tabs (Substrate)
+- The suggestions dropdown uses `POST /search/api/v1/suggestions` (scenario `powerbar`), with EntityRequests for People, File, Chat, Team, Channel, Text, Message, Event and App.
+- Each results tab is `POST /searchservice/api/v2/query`, scenario `powerbar`, with the `QueryType` dimension set to All / Messages / Files / People / TeamsAndChannels / GroupChats / Meetings / Images:
+
+| Tab | Entity requests |
+|---|---|
+| Messages | `Message` (Teams) |
+| Files | `File` with contentSources `OneDriveBusiness`, `SharePoint`, `Exchange`. Hits: `Source.FileName`, `Path`, `DefaultEncodingUrl`, `ModifiedBy`, `LastModifiedTime`, `SiteName`, `FileType`. |
+| People | `People` |
+| Channels | `TeamsChannel` |
+| Group chats | `Chat` |
+| Images | `Message` + `File` with image filters |

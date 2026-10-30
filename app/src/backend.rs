@@ -30,12 +30,26 @@ pub struct Backend {
     /// Our user's object id (without the `8:orgid:` prefix).
     pub me: String,
     pub my_name: String,
+    pub tenant: String,
     /// This client's endpoint id (Trouter registration and presence).
     epid: String,
     /// Our Trouter push address, once connected (presence subscriptions go there).
     surl: Arc<Mutex<Option<String>>>,
     images: Arc<ImageCache>,
     avatars: Arc<AvatarCache>,
+}
+
+/// A change to the chat list sections (CSA conversation folders).
+#[derive(Clone, Debug)]
+pub enum FolderOp {
+    /// Move a chat/channel between sections (`None` = out of any section, i.e. "Chats").
+    Move { conv: String, from: Option<String>, to: Option<String> },
+    Add(String),
+    Rename { folder: String, name: String },
+    Delete(String),
+    /// New complete order of a section's items.
+    Reorder { folder: String, order: Vec<String> },
+    Expand { folder: String, expanded: bool },
 }
 
 /// A message being composed.
@@ -92,7 +106,7 @@ impl Backend {
     pub fn new(session: Session, image_ready: mpsc::UnboundedSender<()>) -> Result<Arc<Self>> {
         let rt = Runtime::new().map_err(|e| e.to_string())?;
         let account = rt.block_on(session.account());
-        let (me, my_name) = (account.oid, account.name);
+        let (me, my_name, tenant) = (account.oid, account.name, account.tenant);
         let store = Store::open(&teams_store::default_path()).map_err(|e| e.to_string())?;
         let session = Arc::new(session);
         let avatars = Arc::new(AvatarCache::new(session.clone(), rt.handle().clone(), image_ready.clone(), me.clone()));
@@ -103,6 +117,7 @@ impl Backend {
             store: Arc::new(Mutex::new(store)),
             me,
             my_name,
+            tenant,
             epid: trouter::uuid_v4(),
             surl: Arc::default(),
             images,
@@ -262,18 +277,57 @@ impl Backend {
         });
     }
 
-    /// Pins/unpins (`Some(bool)`) and/or mutes/unmutes a chat, then refreshes the sidebar.
-    pub fn manage_chat(&self, conv: String, pin: Option<bool>, mute: Option<bool>, folders: Option<teams_core::csa::ConversationFolders>) -> JoinHandle<Result<SidebarData>> {
+    /// Moves a chat between sections (`Some((from, to))`, folder ids, `None` = "Chats")
+    /// and/or mutes/unmutes it, then refreshes the sidebar.
+    pub fn manage_chat(
+        &self,
+        conv: String,
+        section: Option<(Option<String>, Option<String>)>,
+        mute: Option<bool>,
+        folders: Option<teams_core::csa::ConversationFolders>,
+    ) -> JoinHandle<Result<SidebarData>> {
         let (session, store) = (self.session.clone(), self.store.clone());
         self.spawn(async move {
-            if let (Some(pin), Some(folders)) = (pin, folders.as_ref()) {
-                teams_core::csa::set_pinned(&session, folders, &conv, pin).await.map_err(|e| e.to_string())?;
+            if let (Some((from, to)), Some(folders)) = (section, folders.as_ref()) {
+                teams_core::csa::move_item(&session, folders, &conv, from.as_deref(), to.as_deref()).await.map_err(|e| e.to_string())?;
             }
             if let Some(mute) = mute {
                 chat::set_muted(&session, &conv, mute).await.map_err(|e| e.to_string())?;
             }
             let sidebar = sync::sync_sidebar(&session, &store).await.map_err(|e| e.to_string())?;
             Ok(with_names(&store.lock().unwrap(), sidebar))
+        })
+    }
+
+    /// Applies a section change, then refreshes the sidebar from the server.
+    pub fn folder_op(&self, op: FolderOp, folders: teams_core::csa::ConversationFolders) -> JoinHandle<Result<SidebarData>> {
+        use teams_core::csa;
+        let (session, store) = (self.session.clone(), self.store.clone());
+        self.spawn(async move {
+            let s = &session;
+            let r = match &op {
+                FolderOp::Move { conv, from, to } => csa::move_item(s, &folders, conv, from.as_deref(), to.as_deref()).await,
+                FolderOp::Add(name) => csa::add_folder(s, &folders, name).await,
+                FolderOp::Rename { folder, name } => csa::rename_folder(s, &folders, folder, name).await,
+                FolderOp::Delete(folder) => csa::delete_folder(s, &folders, folder).await,
+                FolderOp::Reorder { folder, order } => csa::reorder_folder(s, &folders, folder, order).await,
+                FolderOp::Expand { folder, expanded } => csa::set_folder_expanded(s, &folders, folder, *expanded).await,
+            };
+            r.map_err(|e| e.to_string())?;
+            let sidebar = sync::sync_sidebar(&session, &store).await.map_err(|e| e.to_string())?;
+            Ok(with_names(&store.lock().unwrap(), sidebar))
+        })
+    }
+
+    pub fn set_channel_notifications(
+        &self,
+        team: String,
+        channel: String,
+        settings: teams_core::notifications::ChannelNotifications,
+    ) -> JoinHandle<Result<()>> {
+        let session = self.session.clone();
+        self.spawn(async move {
+            teams_core::notifications::set_channel(&session, &team, &channel, &settings).await.map_err(|e| e.to_string())
         })
     }
 
@@ -293,15 +347,32 @@ impl Backend {
         })
     }
 
-    pub fn search(&self, query: String) -> JoinHandle<Result<(Vec<teams_core::search::PersonHit>, Vec<teams_core::search::MessageHit>)>> {
+    pub fn search_people(&self, query: String) -> JoinHandle<Result<Vec<teams_core::search::PersonHit>>> {
+        let session = self.session.clone();
+        self.spawn(async move { teams_core::search::people(&session, &query, 6).await.map_err(|e| e.to_string()) })
+    }
+
+    /// Full search: people, messages and files at once.
+    pub fn search(&self, query: String) -> JoinHandle<Result<crate::search::Results>> {
         let session = self.session.clone();
         self.spawn(async move {
-            let (people, messages) = tokio::join!(
-                teams_core::search::people(&session, &query, 8),
-                teams_core::search::messages(&session, &query, 25)
+            let (people, messages, files) = tokio::join!(
+                teams_core::search::people(&session, &query, 20),
+                teams_core::search::messages(&session, &query, 25),
+                teams_core::search::files(&session, &query, 25)
             );
-            Ok((people.unwrap_or_default(), messages.map_err(|e| e.to_string())?))
+            Ok(crate::search::Results {
+                people: people.unwrap_or_default(),
+                messages: messages.map_err(|e| e.to_string())?,
+                files: files.unwrap_or_default(),
+            })
         })
+    }
+
+    /// Quick message suggestions while typing in the top search bar.
+    pub fn suggest(&self, query: String) -> JoinHandle<Result<Vec<teams_core::search::MessageHit>>> {
+        let session = self.session.clone();
+        self.spawn(async move { teams_core::search::messages(&session, &query, 5).await.map_err(|e| e.to_string()) })
     }
 
     /// Calendar events overlapping `[from, to)` (RFC 3339 UTC).

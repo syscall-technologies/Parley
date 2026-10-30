@@ -19,11 +19,14 @@ use teams_core::activity::{self, Activity};
 use teams_core::csa::Chat;
 use teams_core::presence::{self, Availability};
 use teams_core::search::{MessageHit, PersonHit};
+
+use crate::search::{Results, SearchTab};
 use teams_core::session::http_client;
 use tokio::sync::mpsc;
 
-use crate::backend::{Backend, SidebarData, UiEvent};
+use crate::backend::{Backend, FolderOp, SidebarData, UiEvent};
 use crate::calendar::{CalendarView, OpenConversation};
+use crate::chat_list::{self, Filter, Item, RowKind, Section};
 use crate::conversation::{ConversationView, OpenChatWith, format_time};
 use crate::platform;
 use crate::settings::{Settings, ThemePref};
@@ -39,7 +42,6 @@ const IDLE_CHECK_EVERY: Duration = Duration::from_secs(30);
 enum Tab {
     Activity,
     Chat,
-    Teams,
     Calendar,
 }
 
@@ -57,11 +59,31 @@ struct ChatRow {
     muted: bool,
     /// The other person in a 1:1 chat (for the presence dot).
     partner: Option<String>,
-    /// Pinned in Teams' Favorites (keeps its place; doesn't jump to the top).
+    /// In a user section (Favorites or custom): keeps its place, doesn't jump to the top.
     favorite: bool,
+    /// The section (CSA folder id) it's in; `None` = "Chats".
+    section: Option<String>,
+    kind: RowKind,
     /// Title for the conversation pane (channels: "Team › Channel").
     title: SharedString,
     picture: RowPicture,
+}
+
+/// Dragged chat/channel row.
+#[derive(Clone)]
+struct DraggedRow {
+    conv: String,
+    section: Option<String>,
+    name: SharedString,
+}
+
+struct DragPreview(SharedString);
+
+impl Render for DragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div().px_3().py_1().rounded(px(6.)).bg(theme.background).border_1().border_color(theme.primary).shadow_md().text_sm().child(self.0.clone())
+    }
 }
 
 /// What the row's avatar shows.
@@ -74,21 +96,26 @@ enum RowPicture {
     Team(String),
 }
 
-/// Chat list entries: section headers and rows (index into `Shell::chats`).
-enum ListItem {
-    Header(&'static str),
-    Row(usize),
-}
-
 pub struct Shell {
     state: State,
     tab: Tab,
     data: Option<SidebarData>,
-    /// Favorites first (user order), then other chats by recency.
+    /// Section rows first (user order), then other chats by recency.
     chats: Vec<ChatRow>,
-    list_items: Vec<ListItem>,
+    sections: Vec<Section>,
+    /// Teams and their channels in display order: (team id, channel ids).
+    team_view: Vec<(String, Vec<String>)>,
+    list_items: Vec<Item>,
     chat_list: ListState,
     expanded_teams: HashSet<String>,
+    collapsed: HashSet<String>,
+    filter: Filter,
+    /// Name filter typed in the list's search box.
+    list_query: String,
+    /// People matching `list_query` (directory search, debounced).
+    list_people: Vec<PersonHit>,
+    /// Creating (`None`) or renaming (`Some(folder)`) a section.
+    section_edit: Option<(Option<String>, Entity<InputState>)>,
     conversation: Option<Entity<ConversationView>>,
     syncing: bool,
     /// A resync was requested while one was running.
@@ -108,15 +135,20 @@ pub struct Shell {
     activities: Vec<Activity>,
     calendar: Option<Entity<CalendarView>>,
     search_input: Option<Entity<InputState>>,
-    /// Search results (`None` = show the normal list).
+    /// Top search bar and its suggestions dropdown.
+    top_search: Option<Entity<InputState>>,
+    suggestions: Vec<MessageHit>,
+    suggestions_open: bool,
+    /// Results page in the main area (`None` = normal view).
     search: Option<SearchResults>,
 }
 
+/// Full search results page (top search bar, Enter).
 struct SearchResults {
     query: String,
+    tab: SearchTab,
     loading: bool,
-    people: Vec<PersonHit>,
-    messages: Vec<MessageHit>,
+    results: Results,
     error: Option<SharedString>,
 }
 
@@ -132,6 +164,13 @@ impl Shell {
             list_items: Vec::new(),
             chat_list: ListState::new(0, ListAlignment::Top, px(600.)),
             expanded_teams: HashSet::new(),
+            sections: Vec::new(),
+            team_view: Vec::new(),
+            collapsed: HashSet::new(),
+            filter: Filter::All,
+            list_query: String::new(),
+            list_people: Vec::new(),
+            section_edit: None,
             conversation: None,
             syncing: false,
             resync_pending: false,
@@ -147,6 +186,9 @@ impl Shell {
             activities: Vec::new(),
             calendar: None,
             search_input: None,
+            top_search: None,
+            suggestions: Vec::new(),
+            suggestions_open: false,
             search: None,
         };
         // Clicking a notification opens its chat (the tag is the conversation id).
@@ -244,7 +286,7 @@ impl Shell {
         if let Ok(target) = std::env::var("MSTEAMS_DEBUG_OPEN") {
             let tab = match target.as_str() {
                 "tab:activity" => Some(Tab::Activity),
-                "tab:teams" => Some(Tab::Teams),
+                "tab:teams" => Some(Tab::Chat),
                 "tab:calendar" => Some(Tab::Calendar),
                 "tab:settings" => {
                     self.show_settings = true;
@@ -255,7 +297,16 @@ impl Shell {
             if let Some(tab) = tab {
                 self.tab = tab;
             }
-            if let Some(q) = target.strip_prefix("search:") {
+            if let Some(f) = target.strip_prefix("filter:") {
+                self.filter = match f {
+                    "unread" => Filter::Unread,
+                    "channels" => Filter::Channels,
+                    "chats" => Filter::Chats,
+                    "meetings" => Filter::Meetings,
+                    _ => Filter::All,
+                };
+                self.rebuild_list();
+            } else if let Some(q) = target.strip_prefix("search:") {
                 self.run_search(q.to_string(), cx);
             } else if target.starts_with("tab:") {
             } else { match target.parse::<usize>() {
@@ -388,16 +439,72 @@ impl Shell {
         if let Some(i) = &self.search_input {
             return i.clone();
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search messages and people"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search people, chats and channels"));
         cx.subscribe_in(&input, window, |shell, input, event: &InputEvent, _window, cx| {
-            if let InputEvent::PressEnter { .. } = event {
+            if let InputEvent::Change = event {
                 let q = input.read(cx).value().trim().to_string();
-                shell.run_search(q, cx);
+                shell.set_list_query(q, cx);
             }
         })
         .detach();
         self.search_input = Some(input.clone());
         input
+    }
+
+    fn ensure_top_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some(i) = &self.top_search {
+            return i.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search (⌘E)"));
+        cx.subscribe_in(&input, window, |shell, input, event: &InputEvent, _, cx| match event {
+            InputEvent::PressEnter { .. } => {
+                let q = input.read(cx).value().trim().to_string();
+                shell.suggestions_open = false;
+                shell.run_search(q, cx);
+            }
+            InputEvent::Change => {
+                let q = input.read(cx).value().trim().to_string();
+                shell.suggest(q, cx);
+            }
+            InputEvent::Focus => {
+                shell.suggestions_open = !shell.suggestions.is_empty();
+                cx.notify();
+            }
+            _ => {}
+        })
+        .detach();
+        self.top_search = Some(input.clone());
+        input
+    }
+
+    /// Suggestions dropdown: top message hits after a short pause.
+    fn suggest(&mut self, query: String, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        if query.chars().count() < 2 {
+            self.suggestions.clear();
+            self.suggestions_open = false;
+            cx.notify();
+            return;
+        }
+        let current = self.top_search.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(350)).await;
+            let still = this
+                .update(cx, |_, cx| current.as_ref().is_some_and(|i| i.read(cx).value().trim() == query))
+                .unwrap_or(false);
+            if !still {
+                return;
+            }
+            let hits = backend.suggest(query.clone()).await.ok().and_then(|r| r.ok()).unwrap_or_default();
+            let _ = this.update(cx, |shell, cx| {
+                if shell.top_search.as_ref().is_some_and(|i| i.read(cx).value().trim() == query) {
+                    shell.suggestions_open = !hits.is_empty();
+                    shell.suggestions = hits;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn run_search(&mut self, query: String, cx: &mut Context<Self>) {
@@ -407,8 +514,9 @@ impl Shell {
             cx.notify();
             return;
         }
-        self.tab = Tab::Chat;
-        self.search = Some(SearchResults { query: query.clone(), loading: true, people: Vec::new(), messages: Vec::new(), error: None });
+        self.show_settings = false;
+        let tab = self.search.as_ref().map(|s| s.tab).unwrap_or(SearchTab::All);
+        self.search = Some(SearchResults { query: query.clone(), tab, loading: true, results: Results::default(), error: None });
         let task = backend.search(query.clone());
         cx.spawn(async move |this, cx| {
             let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
@@ -416,10 +524,7 @@ impl Shell {
                 if let Some(s) = shell.search.as_mut().filter(|s| s.query == query) {
                     s.loading = false;
                     match result {
-                        Ok((people, messages)) => {
-                            s.people = people;
-                            s.messages = messages;
-                        }
+                        Ok(results) => s.results = results,
                         Err(e) => s.error = Some(e.into()),
                     }
                 }
@@ -430,94 +535,209 @@ impl Shell {
         cx.notify();
     }
 
+    fn open_message_hit(&mut self, conv: String, fallback: String, cx: &mut Context<Self>) {
+        let title = self.chats.iter().find(|r| r.id == conv).map(|r| r.title.clone()).unwrap_or(fallback.into());
+        self.search = None;
+        self.suggestions_open = false;
+        self.tab = Tab::Chat;
+        self.open(conv, title, cx);
+    }
+
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search = None;
+        self.set_list_query(String::new(), cx);
         if let Some(i) = &self.search_input {
             i.update(cx, |i, cx| i.set_value("", window, cx));
         }
         cx.notify();
     }
 
-    fn render_search_results(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_search_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let Some(s) = &self.search else { return div().id("search-results") };
-        let header = |t: &'static str| div().px_4().pt_3().pb_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child(t);
-        let mut col = div().id("search-results").size_full().overflow_y_scroll().pb_4().flex().flex_col();
+        let Some(s) = &self.search else { return div().id("search-page") };
+        let (max_people, max_messages, max_files) = s.tab.limits();
+        let header = |t: &'static str| div().pt_4().pb_2().text_sm().font_weight(FontWeight::SEMIBOLD).child(t);
+        let card = |id: SharedString| {
+            div().id(id).flex_none().p_3().mb_2().rounded(px(8.)).bg(theme.secondary).cursor_pointer().hover(|d| d.bg(theme.list_hover)).overflow_hidden()
+        };
+        let tabs = div().flex().gap_2().pb_2().children(SearchTab::ALL.into_iter().map(|(tab, label)| {
+            let active = s.tab == tab;
+            div()
+                .id(label)
+                .px_3()
+                .py_1()
+                .rounded_full()
+                .border_1()
+                .border_color(if active { theme.primary } else { theme.border })
+                .when(active, |d| d.bg(theme.primary.opacity(0.15)).text_color(theme.primary))
+                .text_sm()
+                .cursor_pointer()
+                .child(label)
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    if let Some(s) = shell.search.as_mut() {
+                        s.tab = tab;
+                    }
+                    cx.notify();
+                }))
+        }));
+        let mut col = div()
+            .id("search-page")
+            .size_full()
+            .overflow_y_scroll()
+            .px_8()
+            .py_4()
+            .flex()
+            .flex_col()
+            .child(div().text_xl().font_weight(FontWeight::BOLD).pb_3().child(format!("Results for \"{}\"", s.query)))
+            .child(tabs);
         if s.loading {
-            col = col.child(div().px_4().py_2().text_sm().text_color(theme.muted_foreground).child("Searching…"));
+            col = col.child(div().py_2().text_sm().text_color(theme.muted_foreground).child("Searching…"));
         }
         if let Some(e) = &s.error {
-            col = col.child(div().px_4().py_2().text_xs().text_color(theme.danger).child(e.clone()));
+            col = col.child(div().py_2().text_xs().text_color(theme.danger).child(e.clone()));
         }
-        if !s.people.is_empty() {
+        let r = &s.results;
+        if max_people > 0 && !r.people.is_empty() {
             col = col.child(header("People"));
-            for (i, p) in s.people.iter().enumerate() {
+            for (i, p) in r.people.iter().take(max_people).enumerate() {
                 let mri = p.mri.clone();
                 col = col.child(
-                    div()
-                        .id(("search-person", i))
-                        .mx_2()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(6.))
+                    card(format!("sp-{i}").into())
                         .flex()
                         .items_center()
                         .gap_3()
-                        .cursor_pointer()
-                        .hover(|d| d.bg(theme.list_hover))
                         .child(self.avatar_for(Some(&p.mri), &p.name))
-                        .child(div().flex().flex_col().min_w_0().child(div().text_sm().truncate().child(p.name.clone())).child(
-                            div().text_xs().truncate().text_color(theme.muted_foreground).child(p.email.clone()),
+                        .child(div().flex().flex_col().child(div().text_sm().child(p.name.clone())).child(
+                            div().text_xs().text_color(theme.muted_foreground).child(p.email.clone()),
                         ))
-                        .on_click(cx.listener(move |shell, _, _, cx| shell.open_chat_with(&mri, cx))),
-                );
-            }
-        }
-        if !s.loading && s.messages.is_empty() && s.people.is_empty() && s.error.is_none() {
-            col = col.child(div().px_4().py_2().text_sm().text_color(theme.muted_foreground).child("No results."));
-        }
-        if !s.messages.is_empty() {
-            col = col.child(header("Messages"));
-            for (i, m) in s.messages.iter().enumerate() {
-                let (conv, fallback) = (m.conversation_id.clone(), m.location.clone());
-                let location = self.chats.iter().find(|r| r.id == m.conversation_id).map(|r| r.title.to_string()).unwrap_or(m.location.clone());
-                let when = chrono::DateTime::parse_from_rfc3339(&m.sent).map(|t| format_time(t.timestamp_millis())).unwrap_or_default();
-                col = col.child(
-                    div()
-                        .id(("search-msg", i))
-                        .overflow_hidden()
-                        .mx_2()
-                        .px_2()
-                        .py_2()
-                        .rounded(px(6.))
-                        .flex()
-                        .flex_col()
-                        .cursor_pointer()
-                        .hover(|d| d.bg(theme.list_hover))
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .text_xs()
-                                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(m.sender.clone()))
-                                .child(div().flex_none().text_color(theme.muted_foreground).child(when)),
-                        )
-                        .child(div().text_sm().line_clamp(2).child(m.preview.clone()))
-                        .child(div().text_xs().truncate().text_color(theme.muted_foreground).child(location))
                         .on_click(cx.listener(move |shell, _, _, cx| {
-                            let title = shell.chats.iter().find(|r| r.id == conv).map(|r| r.title.clone()).unwrap_or(fallback.clone().into());
-                            shell.open(conv.clone(), title, cx);
+                            shell.search = None;
+                            shell.open_chat_with(&mri, cx)
                         })),
                 );
             }
         }
+        if max_messages > 0 && !r.messages.is_empty() {
+            col = col.child(header("Messages"));
+            for (i, m) in r.messages.iter().take(max_messages).enumerate() {
+                let (conv, fallback) = (m.conversation_id.clone(), m.location.clone());
+                let location = self.chats.iter().find(|x| x.id == m.conversation_id).map(|x| x.title.to_string()).unwrap_or(m.location.clone());
+                let when = chrono::DateTime::parse_from_rfc3339(&m.sent).map(|t| format_time(t.timestamp_millis())).unwrap_or_default();
+                col = col.child(
+                    card(format!("sm-{i}").into())
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().w_full().text_xs().text_color(theme.muted_foreground).truncate().child(location))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .text_sm()
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(m.sender.clone()))
+                                .child(div().text_color(theme.muted_foreground).child(when)),
+                        )
+                        .child(div().w_full().text_sm().line_clamp(3).child(m.preview.clone()))
+                        .on_click(cx.listener(move |shell, _, _, cx| shell.open_message_hit(conv.clone(), fallback.clone(), cx))),
+                );
+            }
+        }
+        if max_files > 0 && !r.files.is_empty() {
+            col = col.child(header("Files"));
+            for (i, f) in r.files.iter().take(max_files).enumerate() {
+                let url = f.url.clone();
+                let when = chrono::DateTime::parse_from_rfc3339(&f.modified).map(|t| format_time(t.timestamp_millis())).unwrap_or_default();
+                col = col.child(
+                    card(format!("sf-{i}").into())
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("📄 {}", f.name)))
+                        .child(div().w_full().text_xs().text_color(theme.muted_foreground).truncate().child(crate::search::file_location(&f.url, &f.location)))
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(format!("Modified by {} · {when}", f.modified_by)))
+                        .children((!f.summary.is_empty()).then(|| div().w_full().text_sm().line_clamp(2).child(f.summary.clone())))
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                );
+            }
+        }
+        let empty = r.people.is_empty() && r.messages.is_empty() && r.files.is_empty();
+        if !s.loading && s.error.is_none() && empty {
+            col = col.child(div().py_4().text_sm().text_color(theme.muted_foreground).child("No results."));
+        }
         col
     }
 
-    fn manage_chat(&mut self, conv: String, pin: Option<bool>, mute: Option<bool>, cx: &mut Context<Self>) {
+    fn render_top_bar(&self, input: Entity<InputState>, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let dropdown = (self.suggestions_open && !self.suggestions.is_empty()).then(|| {
+            div()
+                .id("suggestions")
+                .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
+                    shell.suggestions_open = false;
+                    cx.notify();
+                }))
+                .absolute()
+                .top(px(40.))
+                .left_0()
+                .right_0()
+                .py_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .child(div().px_4().pb_1().text_xs().text_color(theme.muted_foreground).child("Recent messages"))
+                .children(self.suggestions.iter().enumerate().map(|(i, m)| {
+                    let (conv, fallback) = (m.conversation_id.clone(), m.location.clone());
+                    let when = chrono::DateTime::parse_from_rfc3339(&m.sent).map(|t| format_time(t.timestamp_millis())).unwrap_or_default();
+                    div()
+                        .id(("suggestion", i))
+                        .px_4()
+                        .py_1()
+                        .flex()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(theme.list_hover))
+                        .child(div().flex_1().min_w_0().text_sm().truncate().child(format!("{}: {}", m.sender, m.preview)))
+                        .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(when))
+                        .on_click(cx.listener(move |shell, _, _, cx| shell.open_message_hit(conv.clone(), fallback.clone(), cx)))
+                }))
+                .child(div().px_4().pt_1().text_xs().text_color(theme.primary).child("Press Enter to see all results"))
+        });
+        div()
+            .h(px(48.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .child(
+                div()
+                    .relative()
+                    .w(px(560.))
+                    .on_key_down(cx.listener(|shell, ev: &gpui::KeyDownEvent, window, cx| {
+                        if ev.keystroke.key == "escape" {
+                            shell.suggestions_open = false;
+                            shell.search = None;
+                            if let Some(i) = &shell.top_search {
+                                i.update(cx, |i, cx| i.set_value("", window, cx));
+                            }
+                            cx.notify();
+                        }
+                    }))
+                    .child(Input::new(&input))
+                    .children(dropdown),
+            )
+    }
+
+    fn manage_chat(&mut self, conv: String, section: Option<(Option<String>, Option<String>)>, mute: Option<bool>, cx: &mut Context<Self>) {
         let Some(backend) = self.backend() else { return };
         let folders = self.data.as_ref().and_then(|d| d.sidebar.conversation_folders.clone());
-        let task = backend.manage_chat(conv, pin, mute, folders);
+        let task = backend.manage_chat(conv, section, mute, folders);
         cx.spawn(async move |this, cx| {
             let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
             this.update(cx, |shell, cx| {
@@ -531,6 +751,28 @@ impl Shell {
                 }
                 cx.notify();
             })
+        })
+        .detach();
+    }
+
+    fn set_channel_notifications(
+        &mut self,
+        team: String,
+        channel: String,
+        settings: teams_core::notifications::ChannelNotifications,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend() else { return };
+        let task = backend.set_channel_notifications(team, channel, settings);
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = this.update(cx, |shell, cx| {
+                shell.status = Some(match result {
+                    Ok(()) => "Channel notifications updated".into(),
+                    Err(e) => format!("Could not update notifications: {e}").into(),
+                });
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -846,7 +1088,20 @@ impl Shell {
         let by_id: HashMap<&str, &Chat> = data.sidebar.chats.iter().map(|c| (c.id.as_str(), c)).collect();
         let mut rows = Vec::new();
         let mut pinned = HashSet::new();
-        for item in data.sidebar.favorites() {
+        let mut sections = Vec::new();
+        let folders = data.sidebar.conversation_folders.as_ref().map(|f| f.conversation_folders.clone()).unwrap_or_default();
+        // User sections: Favorites and custom folders (system folders are dynamic).
+        let user_folders =
+            folders.iter().filter(|f| !f.is_deleted && !matches!(f.folder_type.as_str(), "RecentChats" | "TeamsAndChannels"));
+        for folder in user_folders {
+        sections.push(Section { id: folder.id.clone(), name: folder.name.clone() });
+        // Collapsed state is synced with Teams.
+        if folder.is_expanded == Some(false) {
+            self.collapsed.insert(folder.id.clone());
+        } else {
+            self.collapsed.remove(&folder.id);
+        }
+        for item in &folder.conversation_folder_items {
             let row = if let Some(chat) = by_id.get(item.conversation_id.as_str()) {
                 Some(chat_row(chat, &data, me, true))
             } else if item.thread_type == "streamofnotes" {
@@ -861,6 +1116,8 @@ impl Shell {
                     muted: true,
                     partner: None,
                     favorite: true,
+                    section: None,
+                    kind: RowKind::Notes,
                     picture: RowPicture::Initials,
                 })
             } else {
@@ -874,13 +1131,17 @@ impl Shell {
                     muted: channel.is_muted,
                     partner: None,
                     favorite: true,
+                    section: None,
+                    kind: RowKind::Channel,
                     picture: team.group_id().map(|g| RowPicture::Team(g.to_string())).unwrap_or(RowPicture::Initials),
                 })
             };
-            if let Some(row) = row {
+            if let Some(mut row) = row {
+                row.section = Some(folder.id.clone());
                 pinned.insert(row.id.clone());
                 rows.push(row);
             }
+        }
         }
         // "Chats": everything else by recency. CSA sets `hidden` on every 1:1 chat, so it
         // only hides group chats here (unless the "show hidden chats" setting is on).
@@ -895,24 +1156,204 @@ impl Shell {
         recent.sort_by(|a, b| last_activity(b).cmp(last_activity(a)));
         rows.extend(recent.into_iter().map(|c| chat_row(c, &data, me, false)));
         self.chats = rows;
+        self.sections = sections;
+        self.team_view = data
+            .sidebar
+            .teams
+            .iter()
+            .filter(|t| !t.is_archived)
+            .map(|t| {
+                let mut channels: Vec<_> = t.channels.iter().filter(|c| !c.is_archived).collect();
+                channels.sort_by_key(|c| (!c.is_general, c.display_name.to_lowercase()));
+                (t.id.clone(), channels.into_iter().map(|c| c.id.clone()).collect())
+            })
+            .collect();
         self.data = Some(data);
         self.rebuild_list();
         self.update_badge();
     }
 
     fn rebuild_list(&mut self) {
-        let favorites = self.chats.iter().take_while(|r| r.favorite).count();
-        let mut items = Vec::with_capacity(self.chats.len() + 2);
-        if favorites > 0 {
-            items.push(ListItem::Header("Favorites"));
-            items.extend((0..favorites).map(ListItem::Row));
-        }
-        items.push(ListItem::Header("Chats"));
-        items.extend((favorites..self.chats.len()).map(ListItem::Row));
+        let Some(data) = &self.data else { return };
+        let rows: Vec<chat_list::RowInfo> = self
+            .chats
+            .iter()
+            .map(|r| chat_list::RowInfo { name: &r.name, kind: r.kind, unread: r.unread, section: r.section.as_deref() })
+            .collect();
+        let teams: Vec<chat_list::TeamInfo> = self
+            .team_view
+            .iter()
+            .filter_map(|(team_id, channel_ids)| {
+                let team = data.sidebar.teams.iter().find(|t| &t.id == team_id)?;
+                let channels = channel_ids
+                    .iter()
+                    .filter_map(|id| team.channels.iter().find(|c| &c.id == id).map(|c| c.display_name.as_str()))
+                    .collect();
+                Some(chat_list::TeamInfo { name: &team.display_name, channels })
+            })
+            .collect();
+        let expanded: HashSet<usize> =
+            self.team_view.iter().enumerate().filter(|(_, (id, _))| self.expanded_teams.contains(id)).map(|(i, _)| i).collect();
+        let items = chat_list::build(&chat_list::Input {
+            rows: &rows,
+            sections: &self.sections,
+            teams: &teams,
+            filter: self.filter,
+            query: Some(self.list_query.as_str()).filter(|q| !q.is_empty()),
+            collapsed: &self.collapsed,
+            expanded_teams: &expanded,
+        });
         let scroll = self.chat_list.logical_scroll_top();
         self.chat_list.reset(items.len());
         self.chat_list.scroll_to(scroll);
         self.list_items = items;
+    }
+
+    fn toggle_section(&mut self, key: String, cx: &mut Context<Self>) {
+        let expanded = self.collapsed.remove(&key);
+        if !expanded {
+            self.collapsed.insert(key.clone());
+        }
+        self.rebuild_list();
+        cx.notify();
+        // User sections sync their state with Teams (no resync needed).
+        if self.sections.iter().any(|s| s.id == key)
+            && let (Some(backend), Some(folders)) = (self.backend(), self.folders())
+        {
+            drop(backend.folder_op(FolderOp::Expand { folder: key, expanded }, folders));
+        }
+    }
+
+    fn tenant(&self) -> Option<String> {
+        self.backend().map(|b| b.tenant.clone())
+    }
+
+    fn folders(&self) -> Option<teams_core::csa::ConversationFolders> {
+        self.data.as_ref()?.sidebar.conversation_folders.clone()
+    }
+
+    fn folder_op(&mut self, op: FolderOp, cx: &mut Context<Self>) {
+        let (Some(backend), Some(folders)) = (self.backend(), self.folders()) else { return };
+        let task = backend.folder_op(op, folders);
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |shell, cx| {
+                match result {
+                    Ok(data) => {
+                        if let Some(b) = shell.backend() {
+                            shell.set_data(data, &b.me);
+                        }
+                    }
+                    Err(e) => shell.status = Some(format!("Could not update sections: {e}").into()),
+                }
+                cx.notify();
+            })
+        })
+        .detach();
+    }
+
+    /// Drop of a dragged row onto row `target` (or a section header when `target` is None).
+    fn drop_row(&mut self, dragged: &DraggedRow, target_section: Option<String>, target: Option<String>, cx: &mut Context<Self>) {
+        if dragged.section == target_section {
+            // Reorder inside a user section ("Chats" is ordered by recency).
+            let (Some(folder), Some(target)) = (target_section, target) else { return };
+            if target == dragged.conv {
+                return;
+            }
+            let mut order: Vec<String> =
+                self.chats.iter().filter(|r| r.section.as_deref() == Some(folder.as_str())).map(|r| r.id.clone()).collect();
+            order.retain(|c| *c != dragged.conv);
+            let at = order.iter().position(|c| *c == target).unwrap_or(order.len());
+            order.insert(at, dragged.conv.clone());
+            // Instant local feedback (a section's rows are contiguous); the server confirms with a resync.
+            let at = self.chats.iter().position(|r| r.section.as_deref() == Some(folder.as_str())).unwrap_or(0);
+            let (mut in_folder, mut rows): (Vec<ChatRow>, Vec<ChatRow>) =
+                std::mem::take(&mut self.chats).into_iter().partition(|r| r.section.as_deref() == Some(folder.as_str()));
+            in_folder.sort_by_key(|r| order.iter().position(|c| *c == r.id).unwrap_or(usize::MAX));
+            let at = at.min(rows.len());
+            rows.splice(at..at, in_folder);
+            self.chats = rows;
+            self.rebuild_list();
+            self.folder_op(FolderOp::Reorder { folder, order }, cx);
+        } else {
+            self.folder_op(FolderOp::Move { conv: dragged.conv.clone(), from: dragged.section.clone(), to: target_section }, cx);
+        }
+        cx.notify();
+    }
+
+    fn start_section_edit(&mut self, folder: Option<String>, current: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = if folder.is_some() { "Section name" } else { "New section name" };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        input.update(cx, |i, cx| {
+            i.set_value(current.to_string(), window, cx);
+            i.focus(window, cx);
+        });
+        cx.subscribe_in(&input, window, |shell, input, event: &InputEvent, _, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                let name = input.read(cx).value().trim().to_string();
+                if let Some((folder, _)) = shell.section_edit.take()
+                    && !name.is_empty()
+                {
+                    shell.folder_op(
+                        match folder {
+                            Some(folder) => FolderOp::Rename { folder, name },
+                            None => FolderOp::Add(name),
+                        },
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
+        })
+        .detach();
+        self.section_edit = Some((folder, input));
+        cx.notify();
+    }
+
+    fn toggle_team(&mut self, team: usize, cx: &mut Context<Self>) {
+        let Some((id, _)) = self.team_view.get(team) else { return };
+        if !self.expanded_teams.remove(id) {
+            self.expanded_teams.insert(id.clone());
+        }
+        self.rebuild_list();
+        cx.notify();
+    }
+
+    fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        self.filter = if self.filter == filter { Filter::All } else { filter };
+        self.rebuild_list();
+        cx.notify();
+    }
+
+    /// List search box: filters chats/channels by name; people after a short pause.
+    fn set_list_query(&mut self, query: String, cx: &mut Context<Self>) {
+        if query == self.list_query {
+            return;
+        }
+        self.list_query = query.clone();
+        self.list_people.clear();
+        self.rebuild_list();
+        cx.notify();
+        let Some(backend) = self.backend() else { return };
+        if query.trim().chars().count() < 2 {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(350)).await;
+            let still_current = this.update(cx, |shell, _| shell.list_query == query).unwrap_or(false);
+            if !still_current {
+                return;
+            }
+            let task = backend.search_people(query.clone());
+            let people = task.await.ok().and_then(|r| r.ok()).unwrap_or_default();
+            let _ = this.update(cx, |shell, cx| {
+                if shell.list_query == query {
+                    shell.list_people = people;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn sign_in(&mut self, cx: &mut Context<Self>) {
@@ -1079,7 +1520,6 @@ impl Shell {
             .child(me_button)
             .child(item(Tab::Activity, IconName::Bell, "Activity", cx))
             .child(item(Tab::Chat, IconName::MessagesSquare, "Chat", cx))
-            .child(item(Tab::Teams, IconName::Users, "Teams", cx))
             .child(item(Tab::Calendar, IconName::Calendar, "Calendar", cx))
             .child(div().flex_1())
             .child(
@@ -1101,9 +1541,7 @@ impl Shell {
 
     fn render_list_pane(&self, search: Option<Entity<InputState>>, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.tab {
-            Tab::Chat if self.search.is_some() => self.render_search_results(cx).into_any_element(),
             Tab::Chat => self.render_chats(cx).into_any_element(),
-            Tab::Teams => self.render_teams(cx).into_any_element(),
             Tab::Activity => self.render_activity(cx).into_any_element(),
             Tab::Calendar => div()
                 .p_4()
@@ -1116,7 +1554,6 @@ impl Shell {
         let title = match self.tab {
             Tab::Activity => "Activity",
             Tab::Chat => "Chat",
-            Tab::Teams => "Teams",
             Tab::Calendar => "Calendar",
         };
         let header = div()
@@ -1127,7 +1564,26 @@ impl Shell {
             .items_center()
             .justify_between()
             .child(div().text_lg().font_weight(FontWeight::BOLD).child(title))
-            .children(self.syncing.then(|| div().text_xs().text_color(theme.muted_foreground).child("Syncing…")));
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(self.syncing.then(|| div().text_xs().text_color(theme.muted_foreground).child("Syncing…")))
+                    .when(self.tab == Tab::Chat, |d| {
+                        d.child(
+                            div()
+                                .id("new-section")
+                                .p_1()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .text_color(theme.muted_foreground)
+                                .hover(|d| d.bg(theme.list_hover))
+                                .child(Icon::new(IconName::FolderPlus).size_4())
+                                .on_click(cx.listener(|shell, _, window, cx| shell.start_section_edit(None, "", window, cx))),
+                        )
+                    }),
+            );
         div()
             .w(px(320.))
             .flex_none()
@@ -1149,6 +1605,20 @@ impl Shell {
                     }))
                     .child(Input::new(&input))
             }))
+            .when(self.tab == Tab::Chat, |d| d.child(self.render_filter_chips(cx)))
+            .children(self.section_edit.as_ref().filter(|_| self.tab == Tab::Chat).map(|(_, input)| {
+                div()
+                    .px_3()
+                    .pb_2()
+                    .on_key_down(cx.listener(|shell, ev: &gpui::KeyDownEvent, _, cx| {
+                        if ev.keystroke.key == "escape" {
+                            shell.section_edit = None;
+                            cx.notify();
+                        }
+                    }))
+                    .child(Input::new(input))
+            }))
+            .when(self.tab == Tab::Chat && !self.list_people.is_empty(), |d| d.child(self.render_list_people(cx)))
             .child(div().flex_1().min_h_0().child(body))
     }
 
@@ -1157,22 +1627,254 @@ impl Shell {
             self.chat_list.clone(),
             cx.processor(|shell, ix: usize, _window, cx| {
                 let selected = shell.selected(cx);
-                match shell.list_items.get(ix) {
-                    Some(ListItem::Header(label)) => div()
-                        .px_4()
-                        .pt_3()
-                        .pb_1()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(cx.theme().muted_foreground)
-                        .child(*label)
-                        .into_any_element(),
-                    Some(ListItem::Row(row)) => shell.render_chat_row(*row, selected.as_deref(), cx),
+                match shell.list_items.get(ix).cloned() {
+                    Some(Item::Header { key, label, collapsed }) => shell.render_section_header(ix, key, label, collapsed, cx),
+                    Some(Item::Row(row)) => shell.render_chat_row(row, selected.as_deref(), cx),
+                    Some(Item::Team { team, expanded }) => shell.render_team_item(team, expanded, cx),
+                    Some(Item::Channel { team, channel }) => shell.render_channel_item(team, channel, selected.as_deref(), cx),
                     None => div().into_any_element(),
                 }
             }),
         )
         .size_full()
+    }
+
+    /// Right-click menu for a chat or channel row: sections, mute, unread, copy link.
+    fn row_menu(
+        &self,
+        conv: String,
+        section: Option<String>,
+        muted: bool,
+        unread: bool,
+        link: String,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(gpui_component::menu::PopupMenu, &mut Window, &mut Context<gpui_component::menu::PopupMenu>) -> gpui_component::menu::PopupMenu + 'static {
+        let shell = cx.entity().downgrade();
+        let sections = self.sections.clone();
+        let is_chat = !conv.ends_with("@thread.tacv2") && !conv.starts_with("48:");
+        let channel_team = self.data.as_ref().and_then(|d| d.sidebar.channel(&conv)).map(|(t, _)| t.id.clone());
+        move |mut menu, _, _| {
+            let action = |label: String, f: Box<dyn Fn(&mut Shell, &mut Context<Shell>)>| {
+                let shell = shell.clone();
+                PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                    if let Some(s) = shell.upgrade() {
+                        s.update(cx, |s, cx| f(s, cx));
+                    }
+                })
+            };
+            for target in &sections {
+                if section.as_deref() == Some(target.id.as_str()) {
+                    continue;
+                }
+                let (c, from, to) = (conv.clone(), section.clone(), target.id.clone());
+                menu = menu.item(action(
+                    format!("Move to {}", target.name),
+                    Box::new(move |s, cx| s.folder_op(FolderOp::Move { conv: c.clone(), from: from.clone(), to: Some(to.clone()) }, cx)),
+                ));
+            }
+            if section.is_some() {
+                let (c, from) = (conv.clone(), section.clone());
+                let label = if is_chat { "Move to Chats" } else { "Remove from section" };
+                menu = menu.item(action(label.into(), Box::new(move |s, cx| s.folder_op(FolderOp::Move { conv: c.clone(), from: from.clone(), to: None }, cx))));
+            }
+            menu = menu.separator();
+            if is_chat {
+                let (c1, c2) = (conv.clone(), conv.clone());
+                menu = menu
+                    .item(action(
+                        (if muted { "Unmute" } else { "Mute" }).into(),
+                        Box::new(move |s, cx| s.manage_chat(c1.clone(), None, Some(!muted), cx)),
+                    ))
+                    .item(action(
+                        (if unread { "Mark as read" } else { "Mark as unread" }).into(),
+                        Box::new(move |s, cx| s.set_unread(c2.clone(), !unread, cx)),
+                    ));
+            }
+            if let Some(team) = channel_team.clone() {
+                use teams_core::notifications::{ChannelNotifications, Delivery};
+                menu = menu.separator().label("Notifications");
+                let presets = [
+                    ("All new posts", ChannelNotifications { all_new_posts: Delivery::BannerAndFeed, include_replies: true, channel_mentions: Delivery::BannerAndFeed }),
+                    ("New posts in feed only", ChannelNotifications { all_new_posts: Delivery::Feed, include_replies: false, channel_mentions: Delivery::BannerAndFeed }),
+                    ("Mentions only (default)", ChannelNotifications::default()),
+                    ("Off", ChannelNotifications { all_new_posts: Delivery::Off, include_replies: false, channel_mentions: Delivery::Off }),
+                ];
+                for (label, preset) in presets {
+                    let (t, c) = (team.clone(), conv.clone());
+                    menu = menu.item(action(label.into(), Box::new(move |s, cx| s.set_channel_notifications(t.clone(), c.clone(), preset.clone(), cx))));
+                }
+            }
+            let link = link.clone();
+            menu.item(PopupMenuItem::new("Copy link").on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()))))
+        }
+    }
+
+    fn render_filter_chips(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div().px_3().pb_2().flex().flex_wrap().gap_1().children(Filter::CHIPS.into_iter().map(|(filter, label)| {
+            let active = self.filter == filter;
+            div()
+                .id(label)
+                .px_2()
+                .py(px(2.))
+                .rounded_full()
+                .border_1()
+                .border_color(if active { theme.primary } else { theme.border })
+                .when(active, |d| d.bg(theme.primary.opacity(0.15)).text_color(theme.primary))
+                .text_xs()
+                .cursor_pointer()
+                .child(label)
+                .on_click(cx.listener(move |shell, _, _, cx| shell.set_filter(filter, cx)))
+        }))
+    }
+
+    fn render_list_people(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .flex()
+            .flex_col()
+            .pb_1()
+            .child(div().px_4().pb_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child("People"))
+            .children(self.list_people.iter().enumerate().map(|(i, p)| {
+                let mri = p.mri.clone();
+                div()
+                    .id(("list-person", i))
+                    .mx_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(theme.list_hover))
+                    .child(self.avatar_for(Some(&p.mri), &p.name).with_size(gpui_component::Size::Small))
+                    .child(div().flex().flex_col().min_w_0().child(div().text_sm().truncate().child(p.name.clone())).child(
+                        div().text_xs().truncate().text_color(theme.muted_foreground).child(p.email.clone()),
+                    ))
+                    .on_click(cx.listener(move |shell, _, _, cx| shell.open_chat_with(&mri, cx)))
+            }))
+    }
+
+    fn render_section_header(&self, ix: usize, key: String, label: String, collapsed: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let is_user_section = self.sections.iter().any(|s| s.id == key);
+        // Dropping on a section header moves the row into it ("Chats" = out of any section).
+        let drop_section = if is_user_section { Some(key.clone()) } else { None };
+        let droppable = is_user_section || key == chat_list::CHATS_KEY;
+        let header = div()
+            .id(("section", ix))
+            .px_4()
+            .pt_3()
+            .pb_1()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.muted_foreground)
+            .cursor_pointer()
+            .child(Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown }).size_3())
+            .child(label.clone())
+            .on_click(cx.listener({
+                let key = key.clone();
+                move |shell, _, _, cx| shell.toggle_section(key.clone(), cx)
+            }))
+            .when(droppable, |d| {
+                d.drag_over::<DraggedRow>(|style, _, _, cx| style.bg(cx.theme().list_hover)).on_drop(cx.listener(
+                    move |shell, dragged: &DraggedRow, _, cx| shell.drop_row(dragged, drop_section.clone(), None, cx),
+                ))
+            });
+        if !is_user_section {
+            return header.into_any_element();
+        }
+        let shell = cx.entity().downgrade();
+        header
+            .context_menu(move |menu, _, _| {
+                let (s1, s2, k1, k2, l) = (shell.clone(), shell.clone(), key.clone(), key.clone(), label.clone());
+                menu.item(PopupMenuItem::new("Rename section").on_click(move |_, window, cx| {
+                    if let Some(s) = s1.upgrade() {
+                        s.update(cx, |s, cx| s.start_section_edit(Some(k1.clone()), &l, window, cx));
+                    }
+                }))
+                .item(PopupMenuItem::new("Delete section").on_click(move |_, _, cx| {
+                    if let Some(s) = s2.upgrade() {
+                        s.update(cx, |s, cx| s.folder_op(FolderOp::Delete(k2.clone()), cx));
+                    }
+                }))
+            })
+            .into_any_element()
+    }
+
+    fn render_team_item(&self, t: usize, expanded: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let Some(team) = self.team_view.get(t).and_then(|(id, _)| self.data.as_ref()?.sidebar.teams.iter().find(|x| &x.id == id)) else {
+            return div().into_any_element();
+        };
+        let avatar = {
+            let a = Avatar::new().name(avatar_name(&team.display_name)).with_size(gpui_component::Size::Small);
+            match (self.backend(), team.group_id()) {
+                (Some(b), Some(g)) => match b.team_avatar(g, &team.display_name) {
+                    Some(img) => a.src(gpui::ImageSource::Image(img)),
+                    None => a,
+                },
+                _ => a,
+            }
+        };
+        div()
+            .px_2()
+            .child(
+                div()
+                    .id(("team", t))
+                    .h(px(36.))
+                    .px_2()
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(theme.list_hover))
+                    .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size_4())
+                    .child(avatar)
+                    .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(team.display_name.clone()))
+                    .on_click(cx.listener(move |shell, _, _, cx| shell.toggle_team(t, cx))),
+            )
+            .into_any_element()
+    }
+
+    fn render_channel_item(&self, t: usize, c: usize, selected: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let found = self.team_view.get(t).and_then(|(team_id, channels)| {
+            let team = self.data.as_ref()?.sidebar.teams.iter().find(|x| &x.id == team_id)?;
+            let channel = team.channels.iter().find(|x| Some(&x.id) == channels.get(c))?;
+            Some((team, channel))
+        });
+        let Some((team, channel)) = found else { return div().into_any_element() };
+        let (id, title) = (channel.id.clone(), SharedString::from(format!("{} › {}", team.display_name, channel.display_name)));
+        let is_selected = selected == Some(channel.id.as_str());
+        let row = div()
+            .id(SharedString::from(format!("channel-{}", channel.id)))
+            .h(px(32.))
+            .pl(px(44.))
+            .pr_2()
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .text_sm()
+            .cursor_pointer()
+            .when(is_selected, |d| d.bg(theme.list_active))
+            .hover(|d| d.bg(theme.list_hover))
+            .child(div().truncate().child(channel.display_name.clone()))
+            .on_click(cx.listener({
+                let (id, title) = (id.clone(), title.clone());
+                move |shell, _, _, cx| shell.open(id.clone(), title.clone(), cx)
+            }));
+        let link = crate::links::channel(&channel.id, &channel.display_name, team.group_id(), self.tenant().as_deref());
+        let section = self.chats.iter().find(|r| r.id == channel.id).and_then(|r| r.section.clone());
+        let dragged = DraggedRow { conv: channel.id.clone(), section: section.clone(), name: channel.display_name.clone().into() };
+        let menu = self.row_menu(id, section, false, false, link, cx);
+        let row = row.on_drag(dragged, |d, _, _, cx| cx.new(|_| DragPreview(d.name.clone())));
+        div().px_2().child(row.context_menu(menu)).into_any_element()
     }
 
     fn render_chat_row(&self, ix: usize, selected: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
@@ -1228,33 +1930,25 @@ impl Shell {
                     ),
             )
             .on_click(cx.listener(move |shell, _, _, cx| shell.open(id.clone(), name.clone(), cx)));
-        let (shell, conv, favorite, muted, unread) = (cx.entity().downgrade(), row.id.clone(), row.favorite, row.muted, row.unread);
-        let is_chat = !conv.ends_with("@thread.tacv2") && !conv.starts_with("48:");
-        let item = item.context_menu(move |menu, _, _| {
-            let action = |label: &'static str, f: Box<dyn Fn(&mut Shell, &mut Context<Shell>)>| {
-                let shell = shell.clone();
-                PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                    if let Some(s) = shell.upgrade() {
-                        s.update(cx, |s, cx| f(s, cx));
-                    }
-                })
-            };
-            let c = conv.clone();
-            let mut menu = menu.item(action(
-                if favorite { "Unpin" } else { "Pin" },
-                Box::new(move |s, cx| s.manage_chat(c.clone(), Some(!favorite), None, cx)),
-            ));
-            if is_chat {
-                let (c1, c2) = (conv.clone(), conv.clone());
-                menu = menu
-                    .item(action(if muted { "Unmute" } else { "Mute" }, Box::new(move |s, cx| s.manage_chat(c1.clone(), None, Some(!muted), cx))))
-                    .item(action(
-                        if unread { "Mark as read" } else { "Mark as unread" },
-                        Box::new(move |s, cx| s.set_unread(c2.clone(), !unread, cx)),
-                    ));
+        let link = match row.kind {
+            RowKind::Channel => {
+                let team = self.data.as_ref().and_then(|d| d.sidebar.channel(&row.id));
+                let (name, group) = team.map(|(t, c)| (c.display_name.clone(), t.group_id().map(str::to_string))).unwrap_or_default();
+                crate::links::channel(&row.id, &name, group.as_deref(), self.tenant().as_deref())
             }
-            menu
-        });
+            _ => crate::links::chat(&row.id, self.tenant().as_deref()),
+        };
+        let is_chat = matches!(row.kind, RowKind::Chat | RowKind::Meeting);
+        let menu = self.row_menu(row.id.clone(), row.section.clone(), is_chat.then_some(row.muted).is_some_and(|m| m), is_chat && row.unread, link, cx);
+        let dragged = DraggedRow { conv: row.id.clone(), section: row.section.clone(), name: row.name.clone() };
+        let (target_section, target) = (row.section.clone(), row.id.clone());
+        let item = item
+            .on_drag(dragged, |d, _, _, cx| cx.new(|_| DragPreview(d.name.clone())))
+            .drag_over::<DraggedRow>(|style, _, _, cx| style.border_t_2().border_color(cx.theme().primary))
+            .on_drop(cx.listener(move |shell, dragged: &DraggedRow, _, cx| {
+                shell.drop_row(dragged, target_section.clone(), Some(target.clone()), cx)
+            }))
+            .context_menu(menu);
         div().w_full().h(px(CHAT_ROW_HEIGHT)).px_2().child(item).into_any_element()
     }
 
@@ -1314,72 +2008,6 @@ impl Shell {
         )
     }
 
-    fn render_teams(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let selected = self.selected(cx);
-        let mut col = div().id("teams").size_full().overflow_y_scroll().px_2().pb_4().flex().flex_col();
-        let Some(data) = &self.data else { return col };
-        for team in data.sidebar.teams.iter().filter(|t| !t.is_archived) {
-            let expanded = self.expanded_teams.contains(&team.id);
-            let team_id = team.id.clone();
-            col = col.child(
-                div()
-                    .id(SharedString::from(format!("team-{}", team.id)))
-                    .h(px(36.))
-                    .px_2()
-                    .rounded(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(theme.list_hover))
-                    .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size_4())
-                    .child({
-                        let a = Avatar::new().name(avatar_name(&team.display_name)).with_size(gpui_component::Size::Small);
-                        match (self.backend(), team.group_id()) {
-                            (Some(b), Some(g)) => match b.team_avatar(g, &team.display_name) {
-                                Some(img) => a.src(gpui::ImageSource::Image(img)),
-                                None => a,
-                            },
-                            _ => a,
-                        }
-                    })
-                    .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(team.display_name.clone()))
-                    .on_click(cx.listener(move |shell, _, _, cx| {
-                        if !shell.expanded_teams.remove(&team_id) {
-                            shell.expanded_teams.insert(team_id.clone());
-                        }
-                        cx.notify();
-                    })),
-            );
-            if !expanded {
-                continue;
-            }
-            let mut channels: Vec<_> = team.channels.iter().filter(|c| !c.is_archived).collect();
-            channels.sort_by_key(|c| (!c.is_general, c.display_name.to_lowercase()));
-            for channel in channels {
-                let (id, title) = (channel.id.clone(), SharedString::from(format!("{} › {}", team.display_name, channel.display_name)));
-                let is_selected = selected.as_deref() == Some(channel.id.as_str());
-                col = col.child(
-                    div()
-                        .id(SharedString::from(format!("channel-{}", channel.id)))
-                        .h(px(32.))
-                        .pl(px(44.))
-                        .pr_2()
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .text_sm()
-                        .cursor_pointer()
-                        .when(is_selected, |d| d.bg(theme.list_active))
-                        .hover(|d| d.bg(theme.list_hover))
-                        .child(div().truncate().child(channel.display_name.clone()))
-                        .on_click(cx.listener(move |shell, _, _, cx| shell.open(id.clone(), title.clone(), cx))),
-                );
-            }
-        }
-        col
-    }
 }
 
 fn chat_row(c: &Chat, data: &SidebarData, me: &str, favorite: bool) -> ChatRow {
@@ -1397,6 +2025,8 @@ fn chat_row(c: &Chat, data: &SidebarData, me: &str, favorite: bool) -> ChatRow {
         muted: c.is_muted,
         partner: c.is_one_on_one.then(|| c.members.iter().find(|m| !m.mri.ends_with(me)).map(|m| m.mri.clone())).flatten(),
         favorite,
+        section: None,
+        kind: if c.chat_type == "meeting" { RowKind::Meeting } else { RowKind::Chat },
         picture: if c.chat_type == "chat" && !c.is_one_on_one {
             RowPicture::Group(
                 c.members
@@ -1493,6 +2123,8 @@ fn preview(html: &str) -> String {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let search = matches!(self.state, State::Ready(_)).then(|| self.ensure_search_input(window, cx));
+        let top_search = matches!(self.state, State::Ready(_)).then(|| self.ensure_top_search(window, cx));
+        let search_page = self.search.is_some() && !self.show_settings;
         let calendar = (self.tab == Tab::Calendar && !self.show_settings && matches!(self.state, State::Ready(_)))
             .then(|| self.calendar_view(cx))
             .flatten();
@@ -1505,8 +2137,9 @@ impl Render for Shell {
                 .child(self.render_rail(cx))
                 .when(calendar.is_none(), |d| d.child(self.render_list_pane(search.clone(), cx)))
                 .when(self.show_settings, |d| d.child(div().flex_1().min_w_0().h_full().child(self.render_settings(cx))))
-                .when_some(calendar.clone(), |d, c| d.child(div().flex_1().min_w_0().h_full().child(c)))
-                .when(!self.show_settings && calendar.is_none(), |d| d.child(div().flex_1().min_w_0().h_full().children(self.conversation.clone()).when(
+                .when(search_page, |d| d.child(div().flex_1().min_w_0().h_full().child(self.render_search_page(cx))))
+                .when_some(calendar.clone().filter(|_| !search_page), |d, c| d.child(div().flex_1().min_w_0().h_full().child(c)))
+                .when(!self.show_settings && calendar.is_none() && !search_page, |d| d.child(div().flex_1().min_w_0().h_full().children(self.conversation.clone()).when(
                     self.conversation.is_none(),
                     |d| {
                         d.flex()
@@ -1519,6 +2152,7 @@ impl Render for Shell {
                 .when(self.status_menu_open, |d| d.child(self.render_status_menu(cx)))
                 .into_any_element(),
         };
+        let top_bar = top_search.map(|input| self.render_top_bar(input, cx).into_any_element());
         let theme = cx.theme();
         div()
             .flex()
@@ -1526,6 +2160,15 @@ impl Render for Shell {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .on_key_down(cx.listener(|shell, ev: &gpui::KeyDownEvent, window, cx| {
+                // ⌘E focuses the top search bar, like Teams.
+                if ev.keystroke.modifiers.platform && ev.keystroke.key == "e"
+                    && let Some(i) = &shell.top_search
+                {
+                    i.update(cx, |i, cx| i.focus(window, cx));
+                }
+            }))
+            .children(top_bar)
             .child(div().flex_1().min_h_0().child(main))
             // Status bar: shown for the resource monitor, or while there's a status message.
             .when(self.stats.is_some() || self.status.is_some(), |d| {
