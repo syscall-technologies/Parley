@@ -4,6 +4,7 @@ pub mod activity;
 pub mod ams;
 pub mod auth;
 pub mod authz;
+pub mod calendar;
 pub mod chat;
 pub mod csa;
 mod de;

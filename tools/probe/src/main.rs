@@ -4,7 +4,7 @@
 //!     probe whoami             show account, skypetoken and service hosts
 //!     probe logout             forget the stored session
 //!     probe gtms [filter]      print regionGtms service hosts
-//!     probe get <svc> <path>   raw authenticated GET (svc: chat | csa | mt | url | ams)
+//!     probe get <svc> <path>   raw authenticated GET (svc: chat | csa | mt | graph | url | ams)
 //!     probe profile <mri>...   fetch short profiles
 //!     probe send <conv> <text>  send a plain-text message (use 48:notes to message yourself)
 //!     probe act <conv> <edit|delete|react|unreact|read|typing|quote> <msgid> [text|key]
@@ -160,8 +160,17 @@ async fn raw_get(svc: &str, path: &str) -> Result<()> {
             .http()
             .get(format!("{}{path}", skype.gtms("middleTier").unwrap_or_default()))
             .bearer_auth(session.access_token(auth::scope::SKYPE).await?)
-            .header("x-skypetoken", &skype.token),
+            .header("x-skypetoken", &skype.token)
+            .header("x-ms-client-type", "cdlworker")
+            .header("x-ms-client-version", "1415/26100212018")
+            .header("x-ms-migration", "True")
+            .header("x-ms-client-caller", "cal-grid-app-load")
+            .header("accept", "application/json"),
         "url" => session.http().get(path).header("Authentication", format!("skypetoken={}", skype.token)),
+        "graph" => session
+            .http()
+            .get(format!("https://graph.microsoft.com{path}"))
+            .bearer_auth(session.access_token(auth::scope::GRAPH).await?),
         "ams" => session.http().get(path).header("Authorization", format!("skype_token {}", skype.token)),
         _ => return Err(Error::Other(format!("unknown service {svc}"))),
     };

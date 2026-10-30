@@ -259,6 +259,12 @@ impl Backend {
         });
     }
 
+    /// Calendar events overlapping `[from, to)` (RFC 3339 UTC).
+    pub fn calendar(&self, from: String, to: String) -> JoinHandle<Result<Vec<teams_core::calendar::Event>>> {
+        let session = self.session.clone();
+        self.spawn(async move { teams_core::calendar::view(&session, &from, &to).await.map_err(|e| e.to_string()) })
+    }
+
     /// Profile from the cache, fetched from the middle tier when missing.
     pub fn profile(&self, mri: String) -> JoinHandle<Result<Option<teams_core::mt::Profile>>> {
         let (session, store) = (self.session.clone(), self.store.clone());

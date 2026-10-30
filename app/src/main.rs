@@ -1,4 +1,5 @@
 mod backend;
+mod calendar;
 mod composer;
 mod platform;
 mod settings;

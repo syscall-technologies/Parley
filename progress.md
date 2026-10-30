@@ -2,6 +2,23 @@
 
 Newest first. Every session ends with an entry here. Milestone checkboxes are in `plan.md`.
 
+## 2026-10-30 (night 5): M7 part 1, the non-capture features
+
+- **Activity feed** (`teams-core::activity`): the `48:notifications` messages carry `properties.activity` with activityType/Subtype, preview, source thread/message, actor and topic. They're parsed into entries such as "Martin Oehler posted in CI/CD Infrastructure" or "Jan reacted 😆 to your message".
+  - Activity tab with an unread count on the rail, live updates from pushes, and click to open the source chat or channel.
+  - `48:*` conversations no longer trigger a sidebar resync.
+- **Profile cards:** click a sender's avatar or name. The card shows job title, department and email (mailto), from the cache or fetched from the middle tier.
+  - **Chat** opens the existing 1:1. Starting a new 1:1 needs the create-chat API: to capture.
+- **Channel threads** collapse to the last 2 replies, with a "Show N earlier replies" link.
+- **Theme:** System, Light or Dark in Settings, with a dark Teams palette. `theme::palette(cx)` provides the chat surfaces for both modes.
+- **Calendar** (`teams-core::calendar`):
+  - Data: middle tier `GET {middleTier}/v2.0/me/calendars/default/calendarView?StartDate=&EndDate=&shouldDecryptData=true`, with the Bearer spaces token, `x-skypetoken` and the web client's `x-ms-client-*` headers.
+  - Each event includes `skypeTeamsMeetingUrl` and `skypeTeamsDataObject.cid` (the meeting chat).
+  - UI: Day, Work week and Week grids, Today and ‹ › navigation, overlapping events placed side by side, a current-time line, a details panel, **Open chat** (meeting chat) and **Join** (browser link until M9+).
+- Debugging note: piping `probe get … 2>&1 >file | head -1` killed probe with SIGPIPE before it wrote the body, which looked like "200 with empty body". It wasn't a server problem.
+- `probe get graph <path>` added. Graph works with the Teams FOCI token (calendarView tested).
+- Waiting on `captures/teams3.har`: chat management (pin, mute, mark unread), search, files, people/org chart.
+
 ## 2026-10-30 (night 4): quoted replies, settings, hidden chats
 
 - Boss checked the M6 notifications, badge and status. M6 is done.

@@ -20,6 +20,7 @@ use teams_core::session::http_client;
 use tokio::sync::mpsc;
 
 use crate::backend::{Backend, SidebarData, UiEvent};
+use crate::calendar::{CalendarView, OpenConversation};
 use crate::conversation::{ConversationView, OpenChatWith, format_time};
 use crate::platform;
 use crate::settings::{Settings, ThemePref};
@@ -90,6 +91,7 @@ pub struct Shell {
     show_settings: bool,
     /// Activity feed, newest first.
     activities: Vec<Activity>,
+    calendar: Option<Entity<CalendarView>>,
 }
 
 const ACTIVITY_ROW_HEIGHT: f32 = 72.;
@@ -117,6 +119,7 @@ impl Shell {
             settings: Settings::default(),
             show_settings: false,
             activities: Vec::new(),
+            calendar: None,
         };
         // Clicking a notification opens its chat (the tag is the conversation id).
         let weak = cx.entity().downgrade();
@@ -345,6 +348,20 @@ impl Shell {
             }),
         )
         .size_full()
+    }
+
+    fn calendar_view(&mut self, cx: &mut Context<Self>) -> Option<Entity<CalendarView>> {
+        if self.calendar.is_none() {
+            let backend = self.backend()?;
+            let view = cx.new(|cx| CalendarView::new(backend, cx));
+            cx.subscribe(&view, |shell, _, e: &OpenConversation, cx| {
+                shell.tab = Tab::Chat;
+                shell.open(e.id.clone(), e.title.clone(), cx);
+            })
+            .detach();
+            self.calendar = Some(view);
+        }
+        self.calendar.clone()
     }
 
     fn backend(&self) -> Option<Arc<Backend>> {
@@ -1171,6 +1188,9 @@ fn preview(html: &str) -> String {
 
 impl Render for Shell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let calendar = (self.tab == Tab::Calendar && !self.show_settings && matches!(self.state, State::Ready(_)))
+            .then(|| self.calendar_view(cx))
+            .flatten();
         let main = match &self.state {
             State::SignedOut { busy, error } => self.render_signed_out(*busy, error.clone(), cx),
             State::Ready(_) => div()
@@ -1178,9 +1198,10 @@ impl Render for Shell {
                 .flex()
                 .size_full()
                 .child(self.render_rail(cx))
-                .child(self.render_list_pane(cx))
+                .when(calendar.is_none(), |d| d.child(self.render_list_pane(cx)))
                 .when(self.show_settings, |d| d.child(div().flex_1().min_w_0().h_full().child(self.render_settings(cx))))
-                .when(!self.show_settings, |d| d.child(div().flex_1().min_w_0().h_full().children(self.conversation.clone()).when(
+                .when_some(calendar.clone(), |d, c| d.child(div().flex_1().min_w_0().h_full().child(c)))
+                .when(!self.show_settings && calendar.is_none(), |d| d.child(div().flex_1().min_w_0().h_full().children(self.conversation.clone()).when(
                     self.conversation.is_none(),
                     |d| {
                         d.flex()

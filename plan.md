@@ -257,6 +257,12 @@ For each platform, the verify step is the full parity checklist passing on that 
   3. No banner appears for muted chats, while you're on Do not disturb, or for the chat you're currently looking at.
   4. The dock badge shows the number of unread, non-muted chats (8 at the time of writing) and drops as you read them.
 - [x] **M6 status** (Boss, 2026-10-30): click your avatar at the top of the rail and pick Busy. A colleague, or Teams on your phone, sees Busy. Then pick Reset status. Leave the Mac untouched for 5 minutes: you go Away, and come back Available on input. (Not tested so far because it changes what colleagues see.)
+- [ ] **M7 so far**: about 2 minutes.
+  1. **Activity:** click an item and its chat or channel opens; the rail badge counts unread items.
+  2. **Profile card:** click a sender's name or avatar. The card shows title, department and email; **Chat** opens your 1:1 with them.
+  3. **Channel threads:** long threads show "Show N earlier replies".
+  4. **Settings, Theme:** Light, Dark and System all switch correctly.
+  5. **Calendar:** Day, Work week and Week; ‹ › and Today navigate; click an event, then **Open chat** opens the meeting chat, and **Join (browser)** opens Teams in your browser until our own meetings exist (M9+).
 - [x] **Chat list "hidden" question**: Boss says keep hidden group chats hidden by default, with a "Show hidden chats" setting.: CSA marks all 50 of your 1:1 chats and 38 old group chats `hidden`. New Teams clearly ignores this for 1:1 chats, so the app now lists them all. Do you see those old group chats (last active before 21/10) in official Teams? If not, I'll filter hidden group chats out again.
 
 ## Verification approach
