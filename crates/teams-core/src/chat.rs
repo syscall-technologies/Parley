@@ -1,4 +1,4 @@
-//! chatsvc: message history and incremental sync.
+//! chatsvc: message history, sending and message actions.
 
 use serde::{Deserialize, Serialize};
 
@@ -30,8 +30,31 @@ pub struct Message {
     #[serde(rename = "clientmessageid")]
     pub client_message_id: Option<String>,
     pub version: Option<String>,
+    /// Channel threads: id of the post this message belongs to (equals `id` for the post itself).
+    #[serde(rename = "rootMessageId")]
+    pub root_message_id: Option<String>,
     #[serde(deserialize_with = "crate::de::null_default")]
     pub properties: serde_json::Value,
+    /// Every other field, kept so the cache round-trips the server JSON unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// One reaction kind on a message, e.g. `like` × 3.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reaction {
+    pub key: String,
+    pub count: usize,
+    pub mine: bool,
+}
+
+/// Reaction keys offered in the quick bar, in Teams' order.
+pub const QUICK_REACTIONS: [(&str, &str); 6] =
+    [("like", "👍"), ("heart", "❤️"), ("laugh", "😆"), ("surprised", "😮"), ("sad", "😢"), ("angry", "😡")];
+
+/// Emoji for a reaction key (unknown/custom keys fall back to the key itself).
+pub fn reaction_emoji(key: &str) -> &str {
+    QUICK_REACTIONS.iter().find(|(k, _)| *k == key).map(|(_, e)| *e).unwrap_or(key)
 }
 
 impl Message {
@@ -49,6 +72,30 @@ impl Message {
 
     pub fn is_edited(&self) -> bool {
         self.properties.get("edittime").is_some()
+    }
+
+    /// Reactions grouped by key. `properties.emotions` is an array, or a JSON string of one.
+    pub fn reactions(&self, my_mri: &str) -> Vec<Reaction> {
+        let parsed;
+        let list = match self.properties.get("emotions") {
+            Some(serde_json::Value::Array(a)) => a,
+            Some(serde_json::Value::String(s)) => match serde_json::from_str::<serde_json::Value>(s) {
+                Ok(serde_json::Value::Array(a)) => {
+                    parsed = a;
+                    &parsed
+                }
+                _ => return Vec::new(),
+            },
+            _ => return Vec::new(),
+        };
+        list.iter()
+            .filter_map(|e| {
+                let key = e.get("key")?.as_str()?.to_string();
+                let users = e.get("users")?.as_array()?;
+                let mine = users.iter().any(|u| u.get("mri").and_then(|m| m.as_str()).is_some_and(|m| m.ends_with(my_mri)));
+                (!users.is_empty()).then_some(Reaction { key, count: users.len(), mine })
+            })
+            .collect()
     }
 }
 
@@ -102,15 +149,56 @@ pub async fn page(session: &Session, url: &str) -> Result<MessagePage> {
     Ok(resp.json().await?)
 }
 
-/// Sends an HTML message (`<p>…</p>`) and returns the server message id.
-/// Body mirrors the web client's (see docs/protocol.md).
-pub async fn send_html(session: &Session, conversation_id: &str, html: &str) -> Result<String> {
+/// A message to send.
+#[derive(Debug, Default, Clone)]
+pub struct Outgoing {
+    /// Message HTML; mentions are `<span itemtype="http://schema.skype.com/Mention" itemscope itemid="{i}">Name</span>`
+    /// where `i` is the index into `mentions` (see [`mention_html`]).
+    pub html: String,
+    pub mentions: Vec<Mention>,
+    /// AMS object ids of inline images (see `ams::upload_image`).
+    pub ams_refs: Vec<String>,
+    /// Channel thread to reply into (the post's id).
+    pub reply_to: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Mention {
+    pub mri: String,
+    pub display_name: String,
+}
+
+pub fn mention_html(index: usize, display_name: &str) -> String {
+    format!(
+        r#"<span itemtype="http://schema.skype.com/Mention" itemscope itemid="{index}">{}</span>"#,
+        display_name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    )
+}
+
+/// `{conv}` or, for a channel reply, `{conv};messageid={root}`, URL-encoded.
+fn target(conversation_id: &str, reply_to: Option<&str>) -> String {
+    match reply_to {
+        Some(root) => encode(&format!("{conversation_id};messageid={root}")),
+        None => encode(conversation_id),
+    }
+}
+
+async fn chat_base(session: &Session) -> Result<(String, String)> {
     let skype = session.skype_token().await?;
-    let account = session.account().await;
-    let base = skype.gtms("chatService").ok_or(Error::Other("no chatService in regionGtms".into()))?;
-    let me = format!("8:orgid:{}", account.oid);
+    let base = skype.gtms("chatService").ok_or(Error::Other("no chatService in regionGtms".into()))?.to_string();
+    Ok((base, skype.token))
+}
+
+fn message_body(conversation_id: &str, out: &Outgoing, me: &str, name: &str, client_message_id: &str) -> serde_json::Value {
     let now = chrono_like_now();
-    let body = serde_json::json!({
+    let mentions: Vec<_> = out
+        .mentions
+        .iter()
+        .enumerate()
+        .map(|(i, m)| serde_json::json!({"@type": "http://schema.skype.com/Mention", "itemid": i,
+            "mri": m.mri, "mentionType": "person", "displayName": m.display_name}))
+        .collect();
+    serde_json::json!({
         "id": "-1",
         "type": "Message",
         "conversationid": conversation_id,
@@ -119,24 +207,32 @@ pub async fn send_html(session: &Session, conversation_id: &str, html: &str) -> 
         "fromUserId": me,
         "composetime": now,
         "originalarrivaltime": now,
-        "content": html,
+        "content": out.html,
         "messagetype": "RichText/Html",
         "contenttype": "Text",
-        "imdisplayname": account.name,
-        "clientmessageid": rand::random::<u64>().to_string(),
+        "imdisplayname": name,
+        "clientmessageid": client_message_id,
         "callId": "",
         "state": 0,
         "version": "0",
-        "amsreferences": [],
+        "amsreferences": out.ams_refs,
         "properties": {"importance": "", "subject": "", "title": "", "cards": "[]", "links": "[]",
-                       "mentions": "[]", "onbehalfof": null, "files": "[]", "policyViolation": null,
-                       "formatVariant": "TEAMS"},
+                       "mentions": serde_json::to_string(&mentions).unwrap(), "onbehalfof": null, "files": "[]",
+                       "policyViolation": null, "formatVariant": "TEAMS"},
         "crossPostChannels": [],
-    });
+    })
+}
+
+/// Sends a message and returns the server message id. Body mirrors the web client's.
+pub async fn send(session: &Session, conversation_id: &str, out: &Outgoing) -> Result<String> {
+    let (base, token) = chat_base(session).await?;
+    let account = session.account().await;
+    let me = format!("8:orgid:{}", account.oid);
+    let body = message_body(conversation_id, out, &me, &account.name, &rand::random::<u64>().to_string());
     let resp = session
         .http()
-        .post(format!("{base}/v1/users/ME/conversations/{}/messages", encode(conversation_id)))
-        .header("Authentication", format!("skypetoken={}", skype.token))
+        .post(format!("{base}/v1/users/ME/conversations/{}/messages", target(conversation_id, out.reply_to.as_deref())))
+        .header("Authentication", format!("skypetoken={token}"))
         .header("behavioroverride", "redirectAs404")
         .header("x-ms-migration", "True")
         .json(&body)
@@ -154,9 +250,105 @@ pub async fn send_html(session: &Session, conversation_id: &str, html: &str) -> 
     Ok(resp.json::<Sent>().await?.arrival.to_string())
 }
 
+/// Replaces the content of one of our messages.
+pub async fn edit(session: &Session, original: &Message, out: &Outgoing) -> Result<()> {
+    let (base, token) = chat_base(session).await?;
+    let account = session.account().await;
+    let me = format!("8:orgid:{}", account.oid);
+    let client_id = original.client_message_id.clone().unwrap_or_default();
+    let mut body = message_body(&original.conversation_id, out, &me, &account.name, &client_id);
+    body["id"] = original.id.clone().into();
+    body["version"] = chrono_like_now().into();
+    body["properties"]["edittime"] = now_ms().into();
+    let resp = session
+        .http()
+        .put(format!("{base}/v1/users/ME/conversations/{}/messages/{}", encode(&original.conversation_id), original.id))
+        .header("Authentication", format!("skypetoken={token}"))
+        .header("behavioroverride", "redirectAs404")
+        .json(&body)
+        .send()
+        .await?;
+    check(resp, "chatsvc edit").await
+}
+
+/// Soft-deletes one of our messages (Teams shows "This message has been deleted").
+pub async fn delete(session: &Session, conversation_id: &str, message_id: &str) -> Result<()> {
+    let (base, token) = chat_base(session).await?;
+    let resp = session
+        .http()
+        .delete(format!("{base}/v1/users/ME/conversations/{}/messages/{message_id}?behavior=softDelete", encode(conversation_id)))
+        .header("Authentication", format!("skypetoken={token}"))
+        .header("behavioroverride", "redirectAs404")
+        .send()
+        .await?;
+    check(resp, "chatsvc delete").await
+}
+
+/// "…is typing" notification; Teams re-sends it every few seconds while typing.
+pub async fn send_typing(session: &Session, conversation_id: &str) -> Result<()> {
+    let (base, token) = chat_base(session).await?;
+    let resp = session
+        .http()
+        .post(format!("{base}/v1/users/ME/conversations/{}/messages", encode(conversation_id)))
+        .header("Authentication", format!("skypetoken={token}"))
+        .header("x-ms-request-priority", "10")
+        .json(&serde_json::json!({"content": "", "contenttype": "Application/Message", "messagetype": "Control/Typing"}))
+        .send()
+        .await?;
+    check(resp, "chatsvc typing").await
+}
+
+/// Adds (`add = true`) or removes our reaction `key` (e.g. `like`) on a message.
+pub async fn set_reaction(session: &Session, conversation_id: &str, message_id: &str, key: &str, add: bool) -> Result<()> {
+    let (base, token) = chat_base(session).await?;
+    let url = format!(
+        "{base}/v1/users/ME/conversations/{}/messages/{message_id}/properties?name=emotions",
+        encode(conversation_id)
+    );
+    let req = if add {
+        session.http().put(url).json(&serde_json::json!({"emotions": {"key": key, "value": now_ms()}}))
+    } else {
+        session.http().delete(url).json(&serde_json::json!({"emotions": {"key": key}}))
+    };
+    let resp = req
+        .header("Authentication", format!("skypetoken={token}"))
+        .header("behavioroverride", "redirectAs404")
+        .send()
+        .await?;
+    check(resp, "chatsvc reaction").await
+}
+
+/// Marks the conversation read up to `message` (read receipts / unread state).
+pub async fn mark_read(session: &Session, conversation_id: &str, message: &Message) -> Result<()> {
+    let (base, token) = chat_base(session).await?;
+    let client_id = message.client_message_id.clone().unwrap_or_else(|| message.id.clone());
+    let horizon = format!("{};{};{client_id}", message.id, now_ms());
+    let resp = session
+        .http()
+        .put(format!("{base}/v1/users/ME/conversations/{}/properties?name=consumptionhorizon", encode(conversation_id)))
+        .header("Authentication", format!("skypetoken={token}"))
+        .header("behavioroverride", "redirectAs404")
+        .json(&serde_json::json!({"consumptionhorizon": horizon}))
+        .send()
+        .await?;
+    check(resp, "chatsvc mark read").await
+}
+
+async fn check(resp: reqwest::Response, what: &'static str) -> Result<()> {
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(Error::Status(what, status.as_u16(), resp.text().await?));
+    }
+    Ok(())
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
 /// ISO-8601 UTC timestamp with milliseconds, e.g. `2026-10-30T13:56:00.393Z`.
 fn chrono_like_now() -> String {
-    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    let ms = now_ms();
     let (secs, millis) = (ms.div_euclid(1000), ms.rem_euclid(1000));
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Civil-from-days (Howard Hinnant's algorithm).
@@ -174,6 +366,45 @@ fn chrono_like_now() -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn reactions_grouped_and_mine() {
+        let m = Message {
+            properties: serde_json::json!({"emotions": [
+                {"key": "like", "users": [{"mri": "8:orgid:me", "time": 1}, {"mri": "8:orgid:x", "time": 2}]},
+                {"key": "heart", "users": []}]}),
+            ..Default::default()
+        };
+        assert_eq!(m.reactions("me"), vec![Reaction { key: "like".into(), count: 2, mine: true }]);
+        let s = Message { properties: serde_json::json!({"emotions": r#"[{"key":"laugh","users":[{"mri":"8:orgid:y"}]}]"#}), ..Default::default() };
+        assert_eq!(s.reactions("me"), vec![Reaction { key: "laugh".into(), count: 1, mine: false }]);
+    }
+
+    #[test]
+    fn unknown_fields_round_trip() {
+        let json = r#"{"id":"1","messagetype":"Text","content":"a","from":"x","rootMessageId":"1","annotationsSummary":{"a":1}}"#;
+        let m: Message = serde_json::from_str(json).unwrap();
+        assert_eq!(m.root_message_id.as_deref(), Some("1"));
+        let back = serde_json::to_value(&m).unwrap();
+        assert_eq!(back["annotationsSummary"]["a"], 1);
+    }
+
+    #[test]
+    fn reply_target_and_mentions() {
+        assert_eq!(target("19:c@thread.tacv2", Some("17")), "19%3Ac%40thread.tacv2%3Bmessageid%3D17");
+        let out = Outgoing {
+            html: format!("<p>hi {}</p>", mention_html(0, "Jane <J>")),
+            mentions: vec![Mention { mri: "8:orgid:j".into(), display_name: "Jane <J>".into() }],
+            ..Default::default()
+        };
+        let body = message_body("19:x", &out, "8:orgid:me", "Me", "42");
+        assert!(body["content"].as_str().unwrap().contains(r#"itemid="0">Jane &lt;J&gt;</span>"#));
+        let mentions: serde_json::Value = serde_json::from_str(body["properties"]["mentions"].as_str().unwrap()).unwrap();
+        assert_eq!(mentions[0]["mri"], "8:orgid:j");
+        assert_eq!(mentions[0]["itemid"], 0);
+    }
+
     #[test]
     fn timestamp_format() {
         let t = super::chrono_like_now();

@@ -7,6 +7,8 @@
 //!     probe get <svc> <path>   raw authenticated GET (svc: chat | csa | mt | url | ams)
 //!     probe profile <mri>...   fetch short profiles
 //!     probe send <conv> <text>  send a plain-text message (use 48:notes to message yourself)
+//!     probe act <conv> <edit|delete|react|unreact|read|typing> <msgid> [text|key]
+//!     probe sendimg <conv> <png>  upload an inline image and send it
 //!     probe listen [secs]      print real-time Trouter events
 //!     probe sync               refresh sidebar (teams, channels, chats) + profiles into the cache
 //!     probe chats [n]          list cached chats, most recent first (* = unread)
@@ -35,8 +37,23 @@ fn main() {
         Some("send") if args.len() == 3 => rt.block_on(async {
             let session = Session::restore(http_client())?;
             let html = format!("<p>{}</p>", args[2].replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"));
-            let id = teams_core::chat::send_html(&session, &args[1], &html).await?;
+            let out = teams_core::chat::Outgoing { html, ..Default::default() };
+            let id = teams_core::chat::send(&session, &args[1], &out).await?;
             println!("sent, id {id}");
+            Ok(())
+        }),
+        Some("act") if args.len() >= 4 => rt.block_on(act(&args[1], &args[2], &args[3], args.get(4).map(String::as_str))),
+        Some("sendimg") if args.len() == 3 => rt.block_on(async {
+            let session = Session::restore(http_client())?;
+            let bytes = std::fs::read(&args[2]).map_err(|e| Error::Other(e.to_string()))?;
+            let img = teams_core::ams::upload_image(&session, &args[1], bytes, "image.png").await?;
+            let out = teams_core::chat::Outgoing {
+                html: teams_core::ams::image_html(&img, 200, 100),
+                ams_refs: vec![img.id.clone()],
+                ..Default::default()
+            };
+            let id = teams_core::chat::send(&session, &args[1], &out).await?;
+            println!("uploaded {} and sent, id {id}", img.id);
             Ok(())
         }),
         Some("listen") => rt.block_on(listen(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(60))),
@@ -305,4 +322,27 @@ async fn listen(secs: u64) -> Result<()> {
             }
         }
     }
+}
+
+/// Message actions on an existing message (fetched from the server first).
+async fn act(conv: &str, action: &str, msg_id: &str, arg: Option<&str>) -> Result<()> {
+    use teams_core::chat;
+    let session = Session::restore(http_client())?;
+    let page = chat::latest(&session, conv, 50, 1).await?;
+    let mut msg = page.messages.into_iter().find(|m| m.id == msg_id).ok_or(Error::Other(format!("message {msg_id} not in the latest 50")))?;
+    msg.conversation_id = conv.to_string();
+    match action {
+        "edit" => {
+            let out = chat::Outgoing { html: format!("<p>{}</p>", arg.unwrap_or("edited")), ..Default::default() };
+            chat::edit(&session, &msg, &out).await?
+        }
+        "delete" => chat::delete(&session, conv, msg_id).await?,
+        "react" => chat::set_reaction(&session, conv, msg_id, arg.unwrap_or("like"), true).await?,
+        "unreact" => chat::set_reaction(&session, conv, msg_id, arg.unwrap_or("like"), false).await?,
+        "read" => chat::mark_read(&session, conv, &msg).await?,
+        "typing" => chat::send_typing(&session, conv).await?,
+        other => return Err(Error::Other(format!("unknown action {other}"))),
+    }
+    println!("{action} ok");
+    Ok(())
 }

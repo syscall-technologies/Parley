@@ -138,7 +138,7 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
 - Avatars, timestamps and unread markers.
 - Verify: you can browse all your chats and channels in the app, and it's compared side by side with Teams screenshots.
 
-- [ ] **M4 Real-time**
+- [x] **M4 Real-time** (done 2026-10-30; phone→app live checked by Boss; sleep/Wi-Fi check deferred, see below)
 - Trouter connect, registrar registration, push handling and acknowledgements.
 - Reconnect with backoff, and re-register after skypetoken renewal.
 - On `message_loss`, catch up over REST.
@@ -237,6 +237,10 @@ For each platform, the verify step is the full parity checklist passing on that 
 2. **Device management:** is your Mac managed by Intune or Company Portal, and does your company require a compliant device to use Teams? This decides whether the M1 login can work.
 3. **Screenshots** of the official Teams views (chat list, a conversation, teams and channels, calendar) as the visual reference. These are needed for M3, not immediately.
 4. Burp or mitmproxy is **not needed yet**. It comes in at M8.
+
+## Deferred checks (Boss to run when convenient)
+- [ ] **M4 resilience**: sleep the Mac for ~1 min then wake, and switch Wi-Fi networks. Expect "Offline, reconnecting…" briefly, then recovery, with messages sent in the meantime appearing.
+- [ ] **M3 sign-in button**: `probe logout`, then the in-app "Sign in" flow (requires MFA).
 
 ## Verification approach
 - Every milestone has a concrete check, listed above. It is run, and the result is logged in `progress.md`.
