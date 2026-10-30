@@ -1,3 +1,4 @@
+mod avatar;
 mod backend;
 mod calendar;
 mod composer;

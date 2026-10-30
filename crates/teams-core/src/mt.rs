@@ -51,3 +51,32 @@ pub async fn fetch_short_profiles(session: &Session, mris: &[String]) -> Result<
     }
     Ok(out)
 }
+
+/// A user's profile picture (JPEG), or `None` if they have none.
+/// `size` like `HR64x64` or `HR96x96`; the path is scoped to our own `me_oid`.
+pub async fn profile_picture(session: &Session, me_oid: &str, mri: &str, name: &str, size: &str) -> Result<Option<Vec<u8>>> {
+    let skype = session.skype_token().await?;
+    let base = skype.gtms("middleTier").ok_or(Error::Other("no middleTier in regionGtms".into()))?;
+    let mut url = url::Url::parse(&format!("{base}/beta/users/{me_oid}/profilepicturev2/{mri}"))
+        .map_err(|e| Error::Other(e.to_string()))?;
+    url.query_pairs_mut().append_pair("displayname", name).append_pair("size", size);
+    let resp = session
+        .http()
+        .get(url)
+        .bearer_auth(session.access_token(auth::scope::SKYPE).await?)
+        .header("x-skypetoken", &skype.token)
+        .header("x-ms-client-type", "cdlworker")
+        .header("x-ms-client-version", "1415/26100212018")
+        .send()
+        .await?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::NO_CONTENT {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(Error::Status("profile picture", status.as_u16(), String::new()));
+    }
+    let is_image = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("image/"));
+    let bytes = resp.bytes().await?;
+    Ok((is_image && !bytes.is_empty()).then(|| bytes.to_vec()))
+}

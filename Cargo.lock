@@ -4403,6 +4403,7 @@ name = "msteams"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "dirs 7.0.0",
  "env_logger",
  "gpui-component",
  "gpui-kit-assets",

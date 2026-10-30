@@ -158,6 +158,7 @@ impl Shell {
                     if let Some(c) = &shell.conversation {
                         c.update(cx, |view, cx| view.content_resized(cx));
                     }
+                    cx.notify();
                 });
                 if alive.is_err() {
                     break;
@@ -306,7 +307,7 @@ impl Shell {
                                         .gap_3()
                                         .cursor_pointer()
                                         .hover(|d| d.bg(theme.list_hover))
-                                        .child(Avatar::new().name(avatar_name(&a.actor)))
+                                        .child(shell.avatar_for(a.actor_mri.as_deref(), &a.actor))
                                         .child(
                                             div()
                                                 .flex_1()
@@ -362,6 +363,13 @@ impl Shell {
             self.calendar = Some(view);
         }
         self.calendar.clone()
+    }
+
+    fn avatar_for(&self, mri: Option<&str>, name: &str) -> Avatar {
+        match &self.state {
+            State::Ready(backend) => crate::avatar::person(backend, mri, name),
+            State::SignedOut { .. } => Avatar::new().name(avatar_name(name)),
+        }
     }
 
     fn backend(&self) -> Option<Arc<Backend>> {
@@ -812,7 +820,7 @@ impl Shell {
             .relative()
             .mb_2()
             .cursor_pointer()
-            .child(Avatar::new().name(avatar_name(&me_name)))
+            .child(self.avatar_for(self.backend().map(|b| format!("8:orgid:{}", b.me)).as_deref(), &me_name))
             .child(presence_dot(my_a, &my_activity).absolute().bottom_0().right_0())
             .on_click(cx.listener(|shell, _, _, cx| {
                 shell.status_menu_open = !shell.status_menu_open;
@@ -934,7 +942,7 @@ impl Shell {
             .when(is_selected, |d| d.bg(theme.list_active))
             .hover(|d| d.bg(theme.list_hover))
             .child(
-                div().relative().flex_none().child(Avatar::new().name(avatar_name(&row.name))).children(
+                div().relative().flex_none().child(self.avatar_for(row.partner.as_deref(), &row.name)).children(
                     row.partner.as_ref().and_then(|p| self.presence.get(p)).map(|(a, activity)| {
                         presence_dot(*a, activity).absolute().bottom_0().right_0()
                     }),
@@ -992,6 +1000,11 @@ impl Shell {
                 .child(label)
         };
         let mut menu = div()
+            .id("status-menu")
+            .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
+                shell.status_menu_open = false;
+                cx.notify();
+            }))
             .absolute()
             .top(px(56.))
             .left(px(72.))
@@ -1137,14 +1150,7 @@ fn status_text(a: Availability, activity: &str) -> String {
     }
 }
 
-/// Initials source for avatars: drops words without letters or digits ("DevOps - Sync" → "DevOps Sync").
-fn avatar_name(name: &str) -> SharedString {
-    name.split_whitespace()
-        .filter(|w| w.chars().next().is_some_and(char::is_alphanumeric))
-        .collect::<Vec<_>>()
-        .join(" ")
-        .into()
-}
+use crate::avatar::initials_name as avatar_name;
 
 fn last_activity(c: &Chat) -> &str {
     c.last_message.as_ref().and_then(|m| m.original_arrival_time.as_deref()).unwrap_or("")

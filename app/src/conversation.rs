@@ -9,8 +9,9 @@ use gpui::{
     AnyElement, Context, ElementId, Entity, EventEmitter, FontWeight, ListAlignment, ListState, SharedString, Window,
     div, list, prelude::*, px,
 };
+use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::text::{TextView, TextViewStyle};
-use gpui_component::{ActiveTheme, Sizable, avatar::Avatar};
+use gpui_component::{ActiveTheme, Sizable};
 use teams_core::chat::{Message, QUICK_REACTIONS, Reaction, reaction_emoji};
 use teams_core::mt::Profile;
 use teams_core::richtext::{self, Display};
@@ -40,6 +41,7 @@ struct Row {
     /// Index into `ConversationView::messages`.
     msg: usize,
     sender: SharedString,
+    sender_mri: String,
     mine: bool,
     time: SharedString,
     show_header: bool,
@@ -327,7 +329,7 @@ impl ConversationView {
                         .flex()
                         .items_center()
                         .gap_3()
-                        .child(Avatar::new().name(card.name.clone()))
+                        .child(crate::avatar::person(&self.backend, Some(&card.mri), &card.name))
                         .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(card.name.clone())),
                 )
                 .children(line(p.and_then(|p| p.job_title.clone())))
@@ -456,7 +458,7 @@ impl ConversationView {
         }
         let deleted = matches!(row.display, Display::Deleted);
         let toolbar = (self.hovered == Some(ix) && !deleted && !matches!(row.display, Display::Notice(_)))
-            .then(|| self.render_toolbar(row.msg, row.mine, cx).into_any_element());
+            .then(|| self.render_toolbar(row.msg, cx).into_any_element());
         let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
         let Some(message) = self.messages.get(row.msg) else { return div().into_any_element() };
         let palette = theme::palette(cx);
@@ -499,6 +501,8 @@ impl ConversationView {
         };
 
         let edited = row.edited.then(|| div().text_xs().text_color(theme.muted_foreground).child("Edited"));
+        let (view, mine, can_act) = (cx.entity().downgrade(), row.mine, !deleted && !matches!(row.display, Display::Notice(_)));
+        let plain = richtext::html_to_plain(&message.content);
         let bubble = div()
             .relative()
             .max_w(px(720.))
@@ -509,6 +513,35 @@ impl ConversationView {
             .child(body)
             .children(edited)
             .children(toolbar);
+        let bubble = if !can_act {
+            bubble.into_any_element()
+        } else {
+            bubble
+                .context_menu(move |menu, _window, _cx| {
+                    let item = |label: &'static str, f: fn(&mut ConversationView, usize, &mut Window, &mut Context<ConversationView>)| {
+                        let view = view.clone();
+                        PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                            if let Some(view) = view.upgrade() {
+                                view.update(cx, |v, cx| f(v, msg, window, cx));
+                            }
+                        })
+                    };
+                    let copy_text = plain.clone();
+                    let mut menu = menu
+                        .item(item("Reply", |v, m, w, cx| v.quote_or_reply(m, w, cx)))
+                        .item(PopupMenuItem::new("Copy text").on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()))
+                        }));
+                    if mine {
+                        menu = menu
+                            .separator()
+                            .item(item("Edit", |v, m, w, cx| v.edit(m, w, cx)))
+                            .item(item("Delete", |v, m, _, cx| v.act(m, Action::Delete, cx)));
+                    }
+                    menu
+                })
+                .into_any_element()
+        };
 
         let reactions = (!row.reactions.is_empty()).then(|| {
             div().flex().gap_1().children(row.reactions.iter().map(|r| {
@@ -569,7 +602,9 @@ impl ConversationView {
             .w(px(32.))
             .flex_none()
             .cursor_pointer()
-            .when(row.show_header, |d| d.child(Avatar::new().name(row.sender.clone()).with_size(gpui_component::Size::Small)))
+            .when(row.show_header, |d| {
+                d.child(crate::avatar::person(&self.backend, Some(&row.sender_mri), &row.sender).with_size(gpui_component::Size::Small))
+            })
             .on_click(cx.listener(move |view, _, _, cx| view.show_profile(msg, cx)));
         let header = row.show_header.then(|| {
             div()
@@ -605,8 +640,8 @@ impl ConversationView {
             .into_any_element()
     }
 
-    /// Hover toolbar: quick reactions, plus edit/delete on our own messages.
-    fn render_toolbar(&self, msg: usize, mine: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Hover toolbar: quick reactions (other actions are in the right-click menu).
+    fn render_toolbar(&self, msg: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let button = |id: SharedString, label: &'static str| {
             div().id(id).px_1().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(theme.list_hover)).child(label)
@@ -631,15 +666,6 @@ impl ConversationView {
                     .on_click(cx.listener(move |view, _, _, cx| view.toggle_reaction(msg, key, cx))),
             );
         }
-        bar = bar.child(
-            button("q-reply".into(), "↩")
-                .on_click(cx.listener(move |view, _, window, cx| view.quote_or_reply(msg, window, cx))),
-        );
-        if mine {
-            bar = bar
-                .child(button("q-edit".into(), "✎").on_click(cx.listener(move |view, _, window, cx| view.edit(msg, window, cx))))
-                .child(button("q-delete".into(), "🗑").on_click(cx.listener(move |view, _, _, cx| view.act(msg, Action::Delete, cx))));
-        }
         bar
     }
 }
@@ -649,6 +675,7 @@ fn row_for(m: &Message, msg: usize, me: &str, show_header: bool) -> Row {
     Row {
         msg,
         sender: m.display_name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "Unknown".into()).into(),
+        sender_mri: m.sender_mri().to_string(),
         mine: m.sender_mri().ends_with(me),
         time: format_time(m.arrival_ms()).into(),
         show_header,

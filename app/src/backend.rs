@@ -35,6 +35,7 @@ pub struct Backend {
     /// Our Trouter push address, once connected (presence subscriptions go there).
     surl: Arc<Mutex<Option<String>>>,
     images: Arc<ImageCache>,
+    avatars: Arc<AvatarCache>,
 }
 
 /// A message being composed.
@@ -94,6 +95,7 @@ impl Backend {
         let (me, my_name) = (account.oid, account.name);
         let store = Store::open(&teams_store::default_path()).map_err(|e| e.to_string())?;
         let session = Arc::new(session);
+        let avatars = Arc::new(AvatarCache::new(session.clone(), rt.handle().clone(), image_ready.clone(), me.clone()));
         let images = Arc::new(ImageCache::new(session.clone(), rt.handle().clone(), image_ready));
         Ok(Arc::new(Self {
             rt,
@@ -104,6 +106,7 @@ impl Backend {
             epid: trouter::uuid_v4(),
             surl: Arc::default(),
             images,
+            avatars,
         }))
     }
 
@@ -288,6 +291,11 @@ impl Backend {
         if let Err(e) = self.store.lock().unwrap().set_kv("settings", &json) {
             log::warn!("save settings: {e}");
         }
+    }
+
+    /// Profile picture for `mri`, if downloaded; starts the download otherwise.
+    pub fn avatar(&self, mri: &str, name: &str) -> Option<Arc<Image>> {
+        self.avatars.get(mri, name)
     }
 
     pub fn images(&self) -> Arc<ImageCache> {
@@ -505,5 +513,75 @@ fn sniff_format(bytes: &[u8]) -> Option<ImageFormat> {
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some(ImageFormat::Webp),
         [b'B', b'M', ..] => Some(ImageFormat::Bmp),
         _ => None,
+    }
+}
+
+/// Profile pictures: memory + disk cache (refreshed daily), downloaded on demand.
+pub struct AvatarCache {
+    session: Arc<Session>,
+    rt: tokio::runtime::Handle,
+    ready: mpsc::UnboundedSender<()>,
+    me: String,
+    /// `None` = loading, or the person has no picture.
+    images: Mutex<HashMap<String, Option<Arc<Image>>>>,
+    dir: Option<std::path::PathBuf>,
+}
+
+const AVATAR_SIZE: &str = "HR96x96";
+const AVATAR_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+impl AvatarCache {
+    fn new(session: Arc<Session>, rt: tokio::runtime::Handle, ready: mpsc::UnboundedSender<()>, me: String) -> Self {
+        let dir = dirs::cache_dir().map(|d| d.join("msteams-rework").join("avatars"));
+        if let Some(d) = &dir {
+            let _ = std::fs::create_dir_all(d);
+        }
+        Self { session, rt, ready, me, images: Mutex::default(), dir }
+    }
+
+    fn path(&self, mri: &str) -> Option<std::path::PathBuf> {
+        let safe: String = mri.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+        Some(self.dir.as_ref()?.join(format!("{safe}.jpg")))
+    }
+
+    fn get(self: &Arc<Self>, mri: &str, name: &str) -> Option<Arc<Image>> {
+        if !mri.starts_with("8:") {
+            return None; // bots, connectors, phone numbers
+        }
+        let mut images = self.images.lock().unwrap();
+        if let Some(entry) = images.get(mri) {
+            return entry.clone();
+        }
+        images.insert(mri.to_string(), None);
+        // Disk first; an empty file records "no picture".
+        let path = self.path(mri);
+        let cached = path.as_ref().and_then(|p| Some((std::fs::metadata(p).ok()?, std::fs::read(p).ok()?)));
+        let fresh = cached.as_ref().is_some_and(|(meta, _)| meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age < AVATAR_MAX_AGE));
+        if let Some((_, bytes)) = &cached
+            && !bytes.is_empty()
+            && let Some(format) = sniff_format(bytes)
+        {
+            let img = Arc::new(Image::from_bytes(format, bytes.clone()));
+            images.insert(mri.to_string(), Some(img));
+        }
+        if !fresh {
+            let (this, mri, name) = (self.clone(), mri.to_string(), name.to_string());
+            self.rt.spawn(async move {
+                match teams_core::mt::profile_picture(&this.session, &this.me, &mri, &name, AVATAR_SIZE).await {
+                    Ok(bytes) => {
+                        let bytes = bytes.unwrap_or_default();
+                        if let Some(p) = this.path(&mri) {
+                            let _ = std::fs::write(p, &bytes);
+                        }
+                        if let Some(format) = sniff_format(&bytes) {
+                            this.images.lock().unwrap().insert(mri, Some(Arc::new(Image::from_bytes(format, bytes))));
+                            let _ = this.ready.send(());
+                        }
+                    }
+                    Err(e) => log::debug!("avatar {mri}: {e}"),
+                }
+            });
+        }
+        images.get(mri).cloned().flatten()
     }
 }

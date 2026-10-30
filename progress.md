@@ -2,6 +2,19 @@
 
 Newest first. Every session ends with an entry here. Milestone checkboxes are in `plan.md`.
 
+## 2026-10-30 (night 6): right-click actions, profile pictures (Boss requests)
+
+- **Message actions moved to a right-click menu** (gpui-component `ContextMenuExt` with `PopupMenuItem`):
+  - Reply (quotes in chats, thread reply in channels) and Copy text.
+  - Edit and Delete on your own messages.
+  - The hover toolbar now only has the 6 quick reactions.
+- **Profile pictures:**
+  - API: `teams-core::mt::profile_picture` calls `GET {middleTier}/beta/users/{me_oid}/profilepicturev2/{mri}?displayname=…&size=HR96x96`, which returns `image/jpeg`. 404 or 204 means no picture.
+  - `AvatarCache` in the app keeps pictures in memory and on disk (`~/Library/Caches/msteams-rework/avatars`), refreshed after 24 h. An empty file records "no picture", which avoids repeated requests.
+  - Pictures download on first use and the UI redraws when they arrive.
+  - Shown in 1:1 chat rows, message senders, the Activity feed, profile cards and the rail (you). Group chats still show initials; Teams' merged group pictures are a follow-up.
+- The status menu now closes when you click outside it (`on_mouse_down_out`).
+
 ## 2026-10-30 (night 5): M7 part 1, the non-capture features
 
 - **Activity feed** (`teams-core::activity`): the `48:notifications` messages carry `properties.activity` with activityType/Subtype, preview, source thread/message, actor and topic. They're parsed into entries such as "Martin Oehler posted in CI/CD Infrastructure" or "Jan reacted 😆 to your message".
