@@ -2,6 +2,100 @@
 
 Newest first. Every session ends with an entry here. Milestone checkboxes are in `plan.md`.
 
+## Current status (snapshot, 2026-10-30 night)
+
+### Where we are
+- **Phase 1, chat (macOS):**
+  - M0–M4 and M6 are done.
+  - **M5** (compose) is implemented, with its API verified live; the UI click-through is deferred.
+  - **M7** (non-call features) is about two-thirds done.
+- **Phases 2 and 3** (meetings and screenshare, then Linux and Windows) haven't started.
+- 52 tests pass (`cargo test`). The working tree is committed. The full history is in `git log` and the dated entries below.
+
+### What works today, against Boss's real tenant
+- **Sign-in and session:**
+  - Login looks like Teams: a webview with MFA, using the Teams desktop client ID.
+  - The session is stored in the Keychain (debug builds go through `/usr/bin/security`, so rebuilds don't prompt).
+  - Tokens for every audience come from one refresh token (FOCI).
+- **Chat list (new-Teams model):**
+  - Sections (Favorites, custom sections, Chats, Teams and channels), each collapsible, with the collapse state synced to Teams.
+  - Filter chips: Unread, Channels, Chats, Meeting chats.
+  - Drag and drop to reorder within a section or move between sections. Create, rename and delete sections.
+  - Right-click: Move to section, Mute, Mark unread, Copy link, channel notifications.
+  - Hidden group chats can be shown via a setting.
+  - Presence dots, profile, group-chat and team pictures, unread state, and a dock badge.
+- **Conversations:**
+  - Rich text (mentions, emoji, code, quotes, lists, tables), inline images and GIFs (authenticated AMS), file attachments as links, post subjects.
+  - Reactions; edit, delete, reply and quote; channel threads (collapsed, "Show N earlier replies").
+  - Typing indicator, read receipts, history paging, and live updates over Trouter.
+- **Compose:** Enter to send, Shift+Enter for a new line, markdown subset, @mentions, image paste and upload, edit/reply/quote modes. The right-click message menu has Reply, Copy text, Edit and Delete.
+- **Search:**
+  - The list search box filters people, chats and channels.
+  - The top search bar (⌘E) shows suggestions and opens a results page with All, Messages, Files and People tabs.
+- **Activity:** feed with filters (Unread, @Mentions, Tag mentions), a text filter, Mark all as read, type badges, and opening the source chat or channel.
+- **Calendar:** Day, Work week and Week grids; event details; Open meeting chat; Join (browser for now).
+- **Presence and notifications:** status menu, auto-Away after 5 minutes idle, native macOS notifications (needs the `.app` bundle), notification settings.
+- **Settings:** Show hidden chats, Desktop notifications, Mentions/1:1 only, Resource bar, Theme (System, Light, Dark).
+- **Resources:** about 90–130 MB RAM and about 2–3 % idle CPU (release), against about 1.6 GB and 50 %+ for official Teams on the same Mac. A proper benchmark is still to do (M7).
+
+### How to run
+- App: `cargo run -p msteams --release`, or `scripts/bundle-macos.sh release && open target/release/msteams.app` (the bundle is needed for notifications).
+- CLI probe: `cargo run -p probe -- <cmd>`. Commands: whoami, sync, chats, history, send, act, sendimg, search, listen, presence, manage, sections-selftest, nss-selftest, get <svc> <path>…
+- Dev aids:
+  - `MSTEAMS_DEBUG_OPEN=<n | conv id | tab:activity|teams|calendar|settings | search:<q> | filter:<name>>`
+  - `MSTEAMS_DEBUG_NOTIFY=1`
+  - `RUST_LOG=…`
+  - Screenshots: `target/tmp/shot.sh` runs a private instance and closes only its own PID.
+- Requirements:
+  - Rust 1.99.1 (pinned in `rust-toolchain.toml`) and Xcode's Metal toolchain.
+  - Santa: `AllowedPathRegex` for this repo's `target/` (edited profile `~/Downloads/santa_standalone.msteams-rework.mobileconfig`).
+
+### Open questions for Boss
+- In `teams3.har`, a chat had `unpinnedTime` + `historyHiddenTime` set together. Was that **Hide** or **Delete chat**? Not implemented until confirmed.
+- Does **Mark all as read** in the Activity tab also clear the badge in official Teams? Not yet confirmed.
+- Images 18–22 sent in the last messages were Grafana screenshots. If anything still looks cramped, or the error came back, please resend (the error now has a Copy button).
+
+### Pending click-through checks
+These are listed in `plan.md` under "Deferred checks":
+- M4 sleep/Wi-Fi resilience
+- M3 in-app sign-in
+- M5 compose UI (8 steps)
+- "M7 so far" (16 items: Activity, profile cards, threads, theme, calendar, right-click menus, pictures, sections, drag and drop, notifications, both search boxes, status messages)
+
+### Known gaps and next steps
+1. **Rest of M7:**
+   - Files: OneDrive and channel Files browsing/upload via Graph.
+   - Org chart on profile cards (Graph manager / directReports).
+   - Adaptive Cards rendering (bot and connector messages currently show a "Card message" notice).
+   - Starting a new chat (needs a capture).
+   - Search tabs for Channels and Group chats (result shapes unknown).
+   - Multiple accounts and guest tenants.
+   - Signed `.app`, and an idle benchmark against official Teams.
+2. **Polish:**
+   - Jump to the exact message from search or Activity results.
+   - "Seen by" read receipts.
+   - Emoji, GIF and sticker pickers; formatting toolbar.
+   - Pausing gpui's display link while idle.
+3. **Phase 2** (M8–M13): meeting recon captures, NGC signaling, media transport (ICE/SRTP), audio/video in, **screenshare out with ScreenCaptureKit + VideoToolbox (the original goal)**, then full meeting/calling parity.
+4. **Phase 3:** Linux (M14), then Windows (M15).
+
+### Code map
+- `crates/teams-core`: protocol client, no UI.
+  - Auth: `auth`, `authz`, `session`, `secret`.
+  - Chat data: `chat`, `csa`, `mt`, `ams`, `richtext`, `activity`.
+  - Other services: `calendar`, `presence`, `notifications` (NSS), `search` (Substrate), `trouter`.
+- `crates/teams-store`: SQLite cache (sidebar, messages, profiles, cursors, kv) and sync.
+- `crates/teams-login`: webview sign-in.
+- `app/`: the gpui desktop app.
+  - Window: `shell` (main window), `chat_list` (list builder), `conversation`, `composer`, `calendar`.
+  - Search, settings and look: `search`, `settings`, `theme`, `avatar`, `links`.
+  - Infrastructure: `backend` (tokio bridge, caches), `platform` (dock badge, idle time), `stats`.
+- `tools/probe`: CLI for protocol work.
+- `docs/protocol.md`: every endpoint we use, as observed and verified.
+- `captures/`: HAR files (gitignored, never committed).
+
+---
+
 ## 2026-10-30 (night 10): search layout, Activity filters, closable errors, section version fix
 
 - **Search, less cramped:**
