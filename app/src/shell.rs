@@ -30,7 +30,7 @@ use crate::calendar::{CalendarView, OpenConversation};
 use crate::chat_list::{self, Filter, Item, RowKind, Section};
 use crate::conversation::{ConversationView, JumpMissed, OpenChatWith, format_time};
 use crate::platform;
-use crate::settings::{Settings, ThemePref};
+use crate::settings::{MessageLayout, Settings, ThemePref};
 use crate::theme;
 use crate::stats::StatsView;
 
@@ -362,6 +362,7 @@ impl Shell {
         .detach();
         self.settings = backend.settings();
         theme::apply(self.settings.theme, None, cx);
+        self.settings.message_layout.apply(cx);
         if !self.settings.show_resource_bar {
             self.stats = None;
         }
@@ -1433,6 +1434,33 @@ impl Shell {
                             .when(active, |d| d.text_color(theme.primary))
                             .child(format!("{pref:?}"))
                             .on_click(cx.listener(move |shell, _, window, cx| shell.set_theme(pref, window, cx)))
+                    }))
+                    .into_any_element(),
+                theme,
+            ))
+            .child(setting(
+                "Message layout",
+                "Teams lines up every message on the left; Bubbles puts yours on the right.",
+                div()
+                    .flex()
+                    .gap_1()
+                    .children([(MessageLayout::Teams, "Teams"), (MessageLayout::Bubbles, "Bubbles")].into_iter().map(|(layout, label)| {
+                        let active = self.settings.message_layout == layout;
+                        div()
+                            .id(SharedString::from(format!("layout-{label}")))
+                            .px_3()
+                            .py_1()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(if active { theme.primary } else { theme.border })
+                            .text_sm()
+                            .cursor_pointer()
+                            .when(active, |d| d.text_color(theme.primary))
+                            .child(label)
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                shell.update_settings(cx, |s| s.message_layout = layout);
+                                layout.apply(cx);
+                            }))
                     }))
                     .into_any_element(),
                 theme,

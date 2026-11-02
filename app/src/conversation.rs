@@ -19,6 +19,7 @@ use teams_core::richtext::{self, Display, ImagePreview};
 
 use crate::backend::{Action, Backend, VISIBLE_MESSAGES};
 use crate::composer::{Composer, Sent};
+use crate::settings::MessageLayout;
 use crate::theme;
 
 /// Consecutive messages from the same sender within this window share one header (like Teams).
@@ -29,6 +30,11 @@ const TYPING_TIMEOUT: Duration = Duration::from_secs(6);
 const REPLY_INDENT: f32 = 40.;
 /// Inner side padding of a channel thread card.
 const CARD_PADDING: f32 = 16.;
+/// Chat message text size in the Teams layout (bubbles use the default).
+const TEAMS_TEXT_SIZE: f32 = 15.;
+/// Width of the accent bar marking our messages in the Teams layout.
+const ACCENT_BAR: f32 = 3.;
+
 /// Teams only shows read receipts in chats up to this many members.
 const READ_RECEIPT_MAX_MEMBERS: usize = 20;
 /// There is no push for other people's reads: while a chat is open and the window is in
@@ -155,6 +161,10 @@ pub struct ConversationView {
     marked: Option<(String, String)>,
     /// Full-size image shown over the conversation (an image attachment's URL).
     viewer: Option<String>,
+    /// Message whose "add reaction" choices are open.
+    reacting: Option<String>,
+    /// Layout the rows were last drawn with; a change re-measures them.
+    layout: MessageLayout,
 }
 
 impl EventEmitter<OpenChatWith> for ConversationView {}
@@ -209,6 +219,8 @@ impl ConversationView {
             highlight: None,
             marked: None,
             viewer: None,
+            reacting: None,
+            layout: MessageLayout::default(),
         };
         view.set_messages(backend.cached_messages(&conv));
         view.refresh(cx);
@@ -723,10 +735,16 @@ impl ConversationView {
         let Some(message) = self.messages.get(row.msg) else { return div().into_any_element() };
         let palette = theme::palette(cx);
         let theme = cx.theme();
-        let top = if row.show_header { px(14.) } else { px(2.) };
+        let card = row.card;
+        // Teams layout (chats): everyone on the left without bubbles, ours marked by an accent bar.
+        let teams = card.is_none() && MessageLayout::current(cx) == MessageLayout::Teams;
+        let top = match (row.show_header, teams) {
+            (true, true) => px(16.),
+            (true, false) => px(14.),
+            (false, _) => px(2.),
+        };
         let indent = if row.thread_reply { px(REPLY_INDENT) } else { px(0.) };
         let id: SharedString = message.id.clone().into();
-        let card = row.card;
         let side = if card.is_some() { px(CARD_PADDING) } else { px(24.) };
 
         let body = match &row.display {
@@ -757,6 +775,7 @@ impl ConversationView {
                     _ => (message.id.clone(), html.clone()),
                 };
                 TextView::html(ElementId::Name(id.into()), html)
+                    .when(teams, |t| t.text_size(px(TEAMS_TEXT_SIZE)))
                     .style(TextViewStyle { paragraph_gap: gpui::rems(0.25), ..Default::default() })
                     .selectable(true)
                     .image_source(move |uri| images.resolve(uri))
@@ -789,11 +808,14 @@ impl ConversationView {
         };
         let bubble = div()
             .relative()
-            .max_w(px(720.))
-            .when(card.is_none(), |d| d.px_3().py_2())
-            .when(card.is_some(), |d| d.py(px(2.)))
-            .rounded(px(6.))
-            .bg(tint.map_or(bubble_bg, |a| bubble_bg.blend(theme.primary.opacity(a))))
+            .when(!teams, |d| {
+                d.max_w(px(720.))
+                    .when(card.is_none(), |d| d.px_3().py_2())
+                    .when(card.is_some(), |d| d.py(px(2.)))
+                    .rounded(px(6.))
+                    .bg(tint.map_or(bubble_bg, |a| bubble_bg.blend(theme.primary.opacity(a))))
+            })
+            .when(teams, |d| d.w_full().py(px(1.)))
             .child(body)
             .children(thumbnails)
             .children(edited)
@@ -830,34 +852,92 @@ impl ConversationView {
         };
 
         let reactions = (!row.reactions.is_empty()).then(|| {
-            div().flex().gap_1().children(row.reactions.iter().map(|r| {
-                let key = r.key.clone();
-                div()
-                    .id(SharedString::from(format!("rx-{}-{}", message.id, r.key)))
-                    .px_2()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(if r.mine { theme.primary } else { theme.border })
-                    .bg(theme.background)
-                    .text_xs()
-                    .cursor_pointer()
-                    .child(format!("{} {}", reaction_emoji(&r.key), r.count))
-                    .on_click(cx.listener({
-                        let id = id.clone();
-                        move |view, _, _, cx| view.toggle_reaction(&id, &key, cx)
-                    }))
-            }))
+            let picking = teams && self.reacting.as_deref() == Some(message.id.as_str());
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .when(teams, |d| d.pt_1())
+                .children(row.reactions.iter().map(|r| {
+                    let key = r.key.clone();
+                    let emoji = reaction_emoji(&r.key);
+                    div()
+                        .id(SharedString::from(format!("rx-{}-{}", message.id, r.key)))
+                        .px_2()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(if r.mine { theme.primary } else { theme.border })
+                        .bg(theme.background)
+                        .cursor_pointer()
+                        .when(!teams, |d| d.text_xs().child(format!("{emoji} {}", r.count)))
+                        // Like Teams: bigger pills, the count only when someone else joined in.
+                        .when(teams, |d| {
+                            d.h(px(28.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(14.))
+                                .text_size(px(16.))
+                                .when(r.mine, |d| d.bg(theme.primary.opacity(0.12)))
+                                .child(if r.count > 1 { format!("{emoji} {}", r.count) } else { emoji })
+                        })
+                        .on_click(cx.listener({
+                            let id = id.clone();
+                            move |view, _, _, cx| view.toggle_reaction(&id, &key, cx)
+                        }))
+                }))
+                .when(teams, |d| {
+                    let toggle = id.clone();
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("rx-add-{}", message.id)))
+                            .size(px(28.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .text_color(theme.muted_foreground)
+                            .cursor_pointer()
+                            .hover(|d| d.bg(theme.list_hover))
+                            .tooltip(|window, cx| Tooltip::new("Add reaction").build(window, cx))
+                            .child(Icon::new(IconName::Plus).size_4())
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.reacting = (view.reacting.as_deref() != Some(&*toggle)).then(|| toggle.to_string());
+                                cx.notify();
+                            })),
+                    )
+                    .when(picking, |d| {
+                        d.children(QUICK_REACTIONS.iter().map(|&(key, emoji)| {
+                            let id = id.clone();
+                            div()
+                                .id(SharedString::from(format!("rx-pick-{key}")))
+                                .px_1()
+                                .rounded(px(4.))
+                                .text_size(px(16.))
+                                .cursor_pointer()
+                                .hover(|d| d.bg(theme.list_hover))
+                                .child(emoji)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.reacting = None;
+                                    view.toggle_reaction(&id, key, cx);
+                                }))
+                        }))
+                    })
+                })
         });
         // The thread's "Reply" sits at the bottom of its card (any message there replies to its post).
         let reply_to = card.filter(|c| c.bottom).map(|_| id.clone());
 
+        let accent = teams && row.mine;
         let row_el = div()
             .id(SharedString::from(format!("row-{}", message.id)))
             .w_full()
+            .when(teams && self.hovered == Some(ix), |d| d.bg(theme.list_hover))
             .when_some(tint, |d, a| d.bg(theme.primary.opacity(a)))
             .pt(top)
             .pr(side)
-            .pl(side + indent)
+            .pl(side + indent - if accent { px(ACCENT_BAR) } else { px(0.) })
+            .when(accent, |d| d.border_l(px(ACCENT_BAR)).border_color(theme.primary))
             .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                 if *hovered {
                     view.hovered = Some(ix);
@@ -867,7 +947,7 @@ impl ConversationView {
                 cx.notify();
             }));
 
-        if row.mine && card.is_none() {
+        if row.mine && card.is_none() && !teams {
             return row_el
                 .flex()
                 .flex_col()
@@ -881,9 +961,9 @@ impl ConversationView {
         }
 
         // Thread cards: a full-size avatar on the post, smaller ones on replies (as in Teams).
-        let avatar = if row.thread_root { px(32.) } else { px(24.) };
+        let avatar = if row.thread_root || teams { px(32.) } else { px(24.) };
         let (avatar_w, avatar_size) =
-            if card.is_some() { (avatar, gpui_component::Size::Size(avatar)) } else { (px(32.), gpui_component::Size::Small) };
+            if card.is_some() || teams { (avatar, gpui_component::Size::Size(avatar)) } else { (px(32.), gpui_component::Size::Small) };
         let avatar_col = div()
             .id(SharedString::from(format!("avatar-{}", message.id)))
             .w(avatar_w)
@@ -900,7 +980,8 @@ impl ConversationView {
             div()
                 .flex()
                 .gap_2()
-                .text_xs()
+                .when(teams, |d| d.items_baseline().text_sm())
+                .when(!teams, |d| d.text_xs())
                 .child(
                     div()
                         .id(SharedString::from(format!("sender-{}", message.id)))
@@ -910,14 +991,26 @@ impl ConversationView {
                         .child(row.sender.clone())
                         .on_click(cx.listener(move |view, _, _, cx| view.show_profile(&id, cx))),
                 )
-                .child(div().text_color(theme.muted_foreground).child(row.time.clone()))
+                .child(div().when(teams, |d| d.text_xs()).text_color(theme.muted_foreground).child(row.time.clone()))
         });
         let row_el = row_el
             .flex()
             .gap_2()
             .when(card.is_some_and(|c| c.bottom), |d| d.pb_2())
             .child(avatar_col)
-            .child(div().flex().flex_col().gap_1().min_w_0().children(header).child(bubble).children(reactions))
+            .when(teams, |d| d.gap_3())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .when(!teams, |d| d.gap_1())
+                    .when(teams, |d| d.flex_1())
+                    .min_w_0()
+                    .children(header)
+                    .child(bubble)
+                    .children(reactions)
+                    .children(receipt.map(|r| div().flex().justify_end().child(r))),
+            )
             .into_any_element();
         self.card_frame(row_el, card, reply_to, cx)
     }
@@ -1224,6 +1317,11 @@ pub fn format_time(ms: i64) -> String {
 impl Render for ConversationView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let composer = self.ensure_composer(window, cx);
+        let layout = MessageLayout::current(cx);
+        if layout != self.layout {
+            self.layout = layout;
+            self.list.reset(self.rows.len());
+        }
         let profile_card = self.render_profile_card(cx);
         let theme = cx.theme();
         let header = div()

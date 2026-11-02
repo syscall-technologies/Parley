@@ -10,7 +10,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - **M5** (compose) is implemented, with its API verified live; the UI click-through is deferred.
   - **M7** (non-call features) is about two-thirds done.
 - **Phases 2 and 3** (meetings and screenshare, then Linux and Windows) haven't started.
-- 84 tests pass (`cargo test --workspace`). The ponytail quality review's must/should findings are all fixed (`ponytail-review-2026-11-02.md` and `review-fixes-report-2026-11-02.md` sit next to the repo, in `/Users/seb/orca/workspaces/msteams-rework/`). The working tree is committed. The full history is in `git log` and the dated entries below.
+- 87 tests pass (`cargo test --workspace`). The ponytail quality review's must/should findings are all fixed (`ponytail-review-2026-11-02.md` and `review-fixes-report-2026-11-02.md` sit next to the repo, in `/Users/seb/orca/workspaces/msteams-rework/`). The working tree is committed. The full history is in `git log` and the dated entries below.
 
 ### What works today, against Boss's real tenant
 - **Sign-in and session:**
@@ -106,6 +106,19 @@ These are listed in `plan.md` under "Deferred checks":
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-02: Chats look like Teams (inline screenshots, emoji keys, left-aligned layout)
+
+Boss compared the Dorian Scholz chat with official Teams (`target/tmp/specs/shots/teams-official-dorian.png` vs `ours-dorian.png` in the dev workspace). Three fixes, one commit each:
+
+1. **Image attachments inline.** Pasted screenshots are OneDrive files in `properties.files`, shown by us as 📎 links. They carry `filePreview.previewUrl`, an AMS `views/imgo` URL (a ~42 KB downscaled JPEG); the web client draws thumbnails from it (`teams3.har`), and our skype-token AMS fetch gets it (checked live, read-only). `richtext::attachments` now classifies files (image type + AMS preview → `ImagePreview`, else a link). The conversation shows a wrapping row of thumbnails (fit 360×240, never upscaled); a click opens `views/imgpsh_fullsize` (the original) over the conversation, and another click closes it. Documented in `docs/protocol.md` ("Image file attachments").
+2. **Emoji keys.** `launch` showed as text. `chat::reaction_emoji` now has a table of Teams' named keys (about 95, from inline emoji `alt`s and reaction keys in the HARs and Boss's cached chats; all of them map), handles `-toneN` skin tones, and turns custom org emoji (`name;{ams id}`) and unknown keys into `:name:`, never a bare key. Inline emoji without `alt` fall back to their `itemid`. Used by reactions, Activity and the chat list.
+3. **Teams layout (default).** Chats: every message on the left with a 32 px avatar, bold name + time per group, 15 px text without a bubble, a 3 px accent bar on our messages, a hover background, bigger reaction pills (count only above 1) followed by a "+" add-reaction button that opens the quick reactions inline. "Seen" sits at the right under our newest message. Settings → Appearance → **Message layout: Teams / Bubbles** keeps the old style (stored in settings, applied as a gpui global; `MSTEAMS_DEBUG_LAYOUT=teams|bubbles` overrides it for screenshots). Channel cards are unchanged.
+
+- Tests: `image_attachments_are_previews`, `emoji_without_alt_uses_its_key`, `thumbnails_fit_without_upscaling`, and more cases in `reaction_keys_to_emoji`. 87 tests pass; `cargo build -p msteams` adds no warnings.
+- Verified (private-instance screenshots in the dev workspace, `target/tmp/specs/shots/convparity-*.png`): the Dorian chat in Teams layout light and dark (inline screenshots, 🚀 and 👍 pills, accent bar, Seen), in Bubbles (light), the Settings page with the new option, and CI/CD Infrastructure › AWS Alarms (cards and the jump marks unchanged).
+- Not verified by click: opening and closing the full-size viewer, the add-reaction button and its picker, switching the layout in Settings, the hover toolbar and right-click menu in the new layout (code paths unchanged).
+- Some emoji names are best guesses where no `alt` was seen (e.g. `follow` 👉, `stone` 🗿, `holidayspirit` 🎄); custom org emoji show as `:name:` rather than their AMS image.
 
 ## 2026-11-02: Search-term marks readable in dark theme
 
