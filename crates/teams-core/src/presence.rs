@@ -155,8 +155,9 @@ pub async fn get(session: &Session, epid: &str, mris: &[String]) -> Result<Vec<U
 
 /// Subscribes to live presence of `mris`; updates arrive as Trouter pushes.
 /// `purge` drops earlier subscriptions of this endpoint first.
+/// A failed batch (e.g. 429) doesn't stop the others; the last error is returned.
 pub async fn subscribe(session: &Session, epid: &str, surl: &str, mris: &[String], purge: bool) -> Result<()> {
-    for (i, chunk) in mris.chunks(BATCH).enumerate() {
+    every_batch(mris, |i, chunk| async move {
         let body = json!({
             "trouterUri": format!("{surl}unifiedPresenceService"),
             "shouldPurgePreviousSubscriptions": purge && i == 0,
@@ -164,9 +165,26 @@ pub async fn subscribe(session: &Session, epid: &str, surl: &str, mris: &[String
             "subscriptionsToRemove": [],
         });
         request(session, reqwest::Method::POST, &format!("/v1/pubsub/subscriptions/{epid}"), epid, "presence-sync-strategy:TrouterStateChanged", Some(body))
-            .await?;
+            .await
+            .map(drop)
+    })
+    .await
+}
+
+/// Runs `f` on each batch of `mris`, carrying on past failures (they're logged).
+async fn every_batch<'a, F, Fut>(mris: &'a [String], mut f: F) -> Result<()>
+where
+    F: FnMut(usize, &'a [String]) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let mut last = Ok(());
+    for (i, chunk) in mris.chunks(BATCH).enumerate() {
+        if let Err(e) = f(i, chunk).await {
+            log::warn!("presence batch {i}: {e}");
+            last = Err(e);
+        }
     }
-    Ok(())
+    last
 }
 
 #[cfg(test)]
@@ -183,6 +201,19 @@ mod tests {
         assert_eq!(batch.presence[0].presence.availability, Availability::Busy);
         assert_eq!(batch.presence[0].presence.activity, "InACall");
         assert_eq!(batch.presence[1].presence.availability, Availability::PresenceUnknown);
+    }
+
+    #[tokio::test]
+    async fn failed_batch_does_not_stop_the_rest() {
+        let mris: Vec<String> = (0..BATCH * 3).map(|i| format!("8:orgid:{i}")).collect();
+        let mut done = Vec::new();
+        let result = every_batch(&mris, |i, _| {
+            done.push(i);
+            async move { if i == 1 { Err(Error::Status("ups", 429, String::new())) } else { Ok(()) } }
+        })
+        .await;
+        assert_eq!(done, [0, 1, 2]);
+        assert!(result.is_err());
     }
 
     #[test]
