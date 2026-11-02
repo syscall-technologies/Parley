@@ -38,6 +38,8 @@ pub enum Event {
     /// A pushed resource, e.g. `NewMessage`, `MessageUpdate`, `ConversationUpdate`.
     Push(Push),
     Disconnected(String),
+    /// The sign-in was revoked or expired for good; [`run`] has stopped.
+    SignedOut(String),
 }
 
 /// A pushed request. `path` tells the service apart: `…/messaging` carries
@@ -76,7 +78,7 @@ impl EventMessage {
     }
 }
 
-/// Runs forever: connects, forwards events, reconnects with backoff.
+/// Runs until the sign-in is revoked: connects, forwards events, reconnects with backoff.
 /// `epid` identifies this client endpoint (also used by presence).
 pub async fn run(session: Arc<Session>, epid: String, events: mpsc::UnboundedSender<Event>) {
     let mut backoff = Duration::from_secs(1);
@@ -85,6 +87,11 @@ pub async fn run(session: Arc<Session>, epid: String, events: mpsc::UnboundedSen
         let started = Instant::now();
         let reason = match connection(&session, &epid, con_num, &events).await {
             Ok(()) => "connection rotated".to_string(),
+            Err(e) if e.needs_sign_in() => {
+                log::warn!("trouter: sign-in no longer valid ({e}); stopping");
+                let _ = events.send(Event::SignedOut(e.to_string()));
+                return;
+            }
             Err(e) => e.to_string(),
         };
         con_num += 1;

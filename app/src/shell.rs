@@ -1212,6 +1212,11 @@ impl Shell {
                 self.online = online;
                 self.status = (!online).then(|| "Offline, reconnecting…".into());
             }
+            UiEvent::SignedOut(reason) => {
+                self.conversation = None;
+                self.status = None;
+                self.state = State::SignedOut { busy: false, error: Some(format!("Your sign-in has expired ({reason}). Please sign in again.").into()) };
+            }
             UiEvent::Presence(list) => {
                 for (mri, a, activity) in list {
                     self.presence.insert(mri, (a, activity));

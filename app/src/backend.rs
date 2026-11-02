@@ -88,6 +88,8 @@ pub enum UiEvent {
     /// Pushes may have been missed or a chat appeared/changed: resync over REST.
     Resync,
     Online(bool),
+    /// The sign-in was revoked or expired for good: show the sign-in screen.
+    SignedOut(String),
     /// Other people's presence changed: (mri, availability, activity).
     Presence(Vec<(String, Availability, String)>),
     /// Our own presence (after connecting or changing status).
@@ -269,6 +271,7 @@ impl Backend {
                     }
                     Event::MessageLoss => UiEvent::Resync,
                     Event::Disconnected(_) => UiEvent::Online(false),
+                    Event::SignedOut(reason) => UiEvent::SignedOut(reason),
                     Event::Push(push) if push.is_presence() => {
                         let batch: PresenceBatch = serde_json::from_value(push.body).unwrap_or_default();
                         let mut others = Vec::new();
