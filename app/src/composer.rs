@@ -1,19 +1,22 @@
 //! Message composer: Enter sends, Shift+Enter breaks the line, markdown subset,
-//! `@` mentions, pasted images, edit mode, typing notifications.
+//! `@` mentions, pasted images, emoji picker, edit mode, typing notifications.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, FontWeight, Image, SharedString, Subscription,
-    Window, div, img, prelude::*, px,
+    Anchor, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, FontWeight, Image, SharedString,
+    Subscription, Window, div, img, prelude::*, px,
 };
-use gpui_component::ActiveTheme;
+use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use gpui_component::popover::Popover;
+use gpui_component::{ActiveTheme, Icon, Sizable};
 use teams_core::chat::{Message, Quote};
 use teams_core::richtext;
 
 use crate::backend::{Action, Backend, Draft, PastedImage};
+use crate::emoji_picker::{EmojiPicker, Picked};
 
 /// Teams sends "is typing" at most this often while you type.
 const TYPING_EVERY: Duration = Duration::from_secs(4);
@@ -38,6 +41,8 @@ pub struct Composer {
     last_typing: Option<Instant>,
     sending: bool,
     error: Option<SharedString>,
+    /// Open emoji picker; a pick goes in at the cursor.
+    emoji_picker: Option<Entity<EmojiPicker>>,
     _subscription: Subscription,
 }
 
@@ -84,6 +89,7 @@ impl Composer {
             last_typing: None,
             sending: false,
             error: None,
+            emoji_picker: None,
             _subscription: subscription,
         }
     }
@@ -245,6 +251,23 @@ impl Composer {
         self.quote = self.quote.take().or(kept.quote);
     }
 
+    pub fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<EmojiPicker> {
+        let picker = cx.new(|cx| EmojiPicker::new(self.backend.clone(), window, cx));
+        cx.subscribe_in(&picker, window, |this, _, Picked(e), window, cx| {
+            this.emoji_picker = None;
+            this.input.update(cx, |input, cx| {
+                input.insert(e.emoji, window, cx);
+                input.focus(window, cx);
+            });
+            cx.notify();
+        })
+        .detach();
+        picker.read(cx).focus_handle(cx).focus(window, cx);
+        self.emoji_picker = Some(picker.clone());
+        cx.notify();
+        picker
+    }
+
     fn suggestions(&self) -> Vec<(String, String)> {
         let Some(q) = &self.mention_query else { return Vec::new() };
         self.members
@@ -271,6 +294,31 @@ impl Render for Composer {
         let suggestions = self.suggestions();
         let weak = cx.entity().downgrade();
         let paste_target = weak.clone();
+        let picker = self.emoji_picker.clone();
+        let emoji = Popover::new("compose-emoji")
+            .anchor(Anchor::BottomLeft)
+            .open(picker.is_some())
+            .trigger(
+                Button::new("compose-emoji-btn")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::empty().path("icons/face-slightly-smiling.svg"))
+                    .tooltip("Emoji"),
+            )
+            .on_open_change({
+                let weak = weak.clone();
+                move |open, window, cx| {
+                    _ = weak.update(cx, |this, cx| {
+                        if *open {
+                            this.open_picker(window, cx);
+                        } else {
+                            this.emoji_picker = None;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .when_some(picker, |p, picker| p.content(move |_, _, _| picker.clone()));
 
         div()
             .flex_none()
@@ -353,10 +401,15 @@ impl Render for Composer {
             .child(
                 div()
                     .flex()
+                    .items_center()
                     .justify_between()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(if self.sending { "Sending…" } else { "Enter to send · Shift+Enter for a new line · **bold** _italic_ `code`" })
+                    .child(div().flex().items_center().gap_1().child(emoji).child(if self.sending {
+                        "Sending…"
+                    } else {
+                        "Enter to send · Shift+Enter for a new line · **bold** _italic_ `code`"
+                    }))
                     .children(self.error.clone().map(|e| div().text_color(theme.danger).font_weight(FontWeight::MEDIUM).child(e))),
             )
             .on_mouse_down(gpui::MouseButton::Left, {
