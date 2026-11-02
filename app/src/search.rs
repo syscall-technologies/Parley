@@ -53,6 +53,38 @@ pub fn term_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
     ranges
 }
 
+/// Wraps the query's words in `<mark>` inside the text of a message's HTML
+/// (never inside tags or entities), for the message opened from a search hit.
+pub fn mark_terms(html: &str, query: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while !rest.is_empty() {
+        let text_end = rest.find('<').unwrap_or(rest.len());
+        let text = &rest[..text_end];
+        // Merge overlapping matches ("net" and "netbird") and skip any touching an entity (`&amp;`).
+        let entities: Vec<_> = text.match_indices('&').filter_map(|(i, _)| text[i..].find(';').map(|e| i..i + e + 1)).collect();
+        let mut ranges = term_ranges(text, query);
+        ranges.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
+        let mut at = 0;
+        for r in ranges {
+            if r.start < at || entities.iter().any(|e| r.start < e.end && e.start < r.end) {
+                continue;
+            }
+            out.push_str(&text[at..r.start]);
+            out.push_str("<mark>");
+            out.push_str(&text[r.clone()]);
+            out.push_str("</mark>");
+            at = r.end;
+        }
+        out.push_str(&text[at..]);
+        rest = &rest[text_end..];
+        let tag_end = rest.find('>').map_or(rest.len(), |i| i + 1);
+        out.push_str(&rest[..tag_end]);
+        rest = &rest[tag_end..];
+    }
+    out
+}
+
 /// "Folder" of a file from its URL: the last two path segments before the file.
 pub fn file_location(url: &str, fallback: &str) -> String {
     if !fallback.is_empty() && !fallback.starts_with("http") {
@@ -74,6 +106,16 @@ mod tests {
         let t = "NetBird up, netbird down";
         let r = super::term_ranges(t, "netbird");
         assert_eq!(r.iter().map(|r| &t[r.clone()]).collect::<Vec<_>>(), ["NetBird", "netbird"]);
+    }
+
+    #[test]
+    fn terms_marked_in_html_text_only() {
+        assert_eq!(
+            super::mark_terms(r#"<p>The <a href="https://build.x">build</a> is red &amp; Build again</p>"#, "build amp"),
+            r#"<p>The <a href="https://build.x"><mark>build</mark></a> is red &amp; <mark>Build</mark> again</p>"#
+        );
+        assert_eq!(super::mark_terms("netbird", "net netbird"), "<mark>netbird</mark>");
+        assert_eq!(super::mark_terms("<p>x</p>", ""), "<p>x</p>");
     }
 
     #[test]

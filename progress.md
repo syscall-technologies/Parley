@@ -42,7 +42,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
 - App: `cargo run -p msteams --release`, or `scripts/bundle-macos.sh release && open target/release/msteams.app` (the bundle is needed for notifications).
 - CLI probe: `cargo run -p probe -- <cmd>`. Commands: whoami, sync, chats, history, send, act, sendimg, search, listen, presence, manage, sections-selftest, nss-selftest, get <svc> <path>…
 - Dev aids:
-  - `MSTEAMS_DEBUG_OPEN=<n | conv id | tab:activity|teams|calendar|settings | search:<q> | filter:<name>>`
+  - `MSTEAMS_DEBUG_OPEN=<n | conv id | tab:activity|teams|calendar|settings | search:<q> | jump:<q> | activity:<n> | filter:<name>>`
   - `MSTEAMS_DEBUG_NOTIFY=1`
   - `RUST_LOG=…`
   - Screenshots: `target/tmp/shot.sh` runs a private instance and closes only its own PID.
@@ -72,7 +72,6 @@ These are listed in `plan.md` under "Deferred checks":
    - Multiple accounts and guest tenants.
    - Signed `.app`, and an idle benchmark against official Teams.
 2. **Polish:**
-   - Jump to the exact message from search or Activity results.
    - Emoji, GIF and sticker pickers; formatting toolbar.
    - Pausing gpui's display link while idle.
 3. **Phase 2** (M8–M13): meeting recon captures, NGC signaling, media transport (ICE/SRTP), audio/video in, **screenshare out with ScreenCaptureKit + VideoToolbox (the original goal)**, then full meeting/calling parity.
@@ -111,6 +110,23 @@ These are listed in `plan.md` under "Deferred checks":
 - Not verified:
   - Whether Trouter pushes another member's read. A 25-minute listen saw no horizon change, and our own PUT on `48:notes` produced no push.
   - Until that's known, "Seen" updates only when the chat reopens, a resync happens or a new message arrives (no 10 s polling like the web client).
+
+## 2026-11-02: Jump to the message from search and Activity
+
+- Clicking a message hit (top-search suggestions, results page) or an Activity item now opens the conversation **at that message** instead of the bottom:
+  - The search hit's `InternetMessageId` is the chatsvc message id (`teams4.har`, written up in `docs/protocol.md`); Activity items already carry `message_id`.
+  - If the message is cached but older than the shown window, the window widens to reach it (`Store::count_since`).
+  - Otherwise older history pages back (`load_older`, ~50 messages a page) until it's found, with a "Finding the message in older history…" line. The cap is 60 pages; past it, or at the beginning, the view stays at the newest messages and the status bar says it couldn't be found.
+  - Channel replies inside a collapsed thread expand that thread.
+  - The message is put at the top of the list and stays there across the refresh that follows, until the user scrolls.
+- The message's bubble and row are tinted (theme primary), held 1.5 s then faded over 1 s, starting from its first paint.
+- From search, the query's words are marked (`<mark>`) inside that message's text (`search::mark_terms`, tested: only text, never tags or entities).
+- Dev aids: `MSTEAMS_DEBUG_OPEN=jump:<q>` opens the first message hit; `activity:<n>` opens the n-th cached Activity item's source without marking it read.
+- Verified live (private instance, screenshots):
+  - `jump:kubernetes`: a group chat opened at 23/10 (cached), tinted, "kubernetes" marked.
+  - `jump:postgres migration`: a message from 27/08 in a busy chat, found by paging older history (about 33 pages over two runs), "migration" marked.
+  - `activity:4`: a channel reply opened at that reply, tinted.
+- Not verified live: the not-found fallback message, and expanding a collapsed thread to reach an old reply (only in code). A cold cache can need more than 60 pages for very old messages in very busy chats (≈0.4 s a page).
 
 ## 2026-11-02: Activity read state persists
 

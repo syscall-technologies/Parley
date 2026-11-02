@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 use gpui::{
-    AnyElement, Context, ElementId, Entity, EventEmitter, FontWeight, ListAlignment, ListState, SharedString, Window,
-    div, list, prelude::*, px,
+    AnyElement, Context, ElementId, Entity, EventEmitter, FontWeight, ListAlignment, ListOffset, ListState, SharedString,
+    Window, div, list, prelude::*, px,
 };
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::text::{TextView, TextViewStyle};
@@ -29,9 +29,23 @@ const TYPING_TIMEOUT: Duration = Duration::from_secs(6);
 const REPLY_INDENT: f32 = 40.;
 /// Teams only shows read receipts in chats up to this many members.
 const READ_RECEIPT_MAX_MEMBERS: usize = 20;
+/// Jumping to an old message pages back at most this many times (~50 messages each) before giving up.
+const MAX_JUMP_PAGES: u32 = 60;
+/// The jumped-to message stays tinted this long, then fades out over `HIGHLIGHT_FADE`.
+const HIGHLIGHT_HOLD: Duration = Duration::from_millis(1500);
+const HIGHLIGHT_FADE: Duration = Duration::from_millis(1000);
 
 /// Asks the shell to open the 1:1 chat with someone (from a profile card).
 pub struct OpenChatWith(pub String);
+
+/// The message to jump to wasn't found in the history (the view stays at the newest messages).
+pub struct JumpMissed;
+
+/// A message to scroll to (from search or Activity), until it's found or we give up.
+struct Jump {
+    id: String,
+    pages: u32,
+}
 
 /// Profile card state: who, and their profile once loaded.
 struct ProfileCard {
@@ -87,9 +101,17 @@ pub struct ConversationView {
     /// Members' read positions, for "Seen" under our latest message (chats only).
     horizons: Vec<Horizon>,
     error: Option<SharedString>,
+    jump: Option<Jump>,
+    /// Message kept in view across list resets (e.g. the refresh after a jump), until the user scrolls.
+    anchor: Option<String>,
+    /// Tinted message and when the tint started (on its first paint).
+    highlight: Option<(String, Option<Instant>)>,
+    /// Search terms marked in a message opened from search: (message id, query).
+    marked: Option<(String, String)>,
 }
 
 impl EventEmitter<OpenChatWith> for ConversationView {}
+impl EventEmitter<JumpMissed> for ConversationView {}
 
 impl ConversationView {
     pub fn new(
@@ -103,9 +125,12 @@ impl ConversationView {
         let weak = cx.entity().downgrade();
         list.set_scroll_handler(move |event, _window, cx| {
             let Some(view) = weak.upgrade() else { return };
-            if event.visible_range.start == 0 && event.is_scrolled {
-                view.update(cx, |view, cx| view.load_older(cx));
-            }
+            view.update(cx, |view, cx| {
+                view.anchor = None;
+                if event.visible_range.start == 0 && event.is_scrolled {
+                    view.load_older(cx);
+                }
+            });
         });
         let mut view = Self {
             backend: backend.clone(),
@@ -128,6 +153,10 @@ impl ConversationView {
             expanded: Default::default(),
             horizons: Vec::new(),
             error: None,
+            jump: None,
+            anchor: None,
+            highlight: None,
+            marked: None,
         };
         view.set_messages(backend.cached_messages(&conv));
         view.refresh(cx);
@@ -275,6 +304,9 @@ impl ConversationView {
                     Ok(None) => view.at_beginning = true,
                     Err(e) => view.error = Some(e.into()),
                 }
+                if view.jump.is_some() {
+                    view.seek(cx);
+                }
                 cx.notify();
             })
         })
@@ -287,7 +319,71 @@ impl ConversationView {
         self.messages = messages;
         self.rebuild_rows();
         self.list.reset(self.rows.len());
+        if let Some(id) = self.anchor.clone() {
+            self.reveal(&id);
+        }
         self.send_read_receipt();
+    }
+
+    /// Scrolls to message `id` and tints it; `query` (from search) is marked in its text.
+    /// Messages outside the cached window are looked up in the cache, then in older history.
+    pub fn jump_to(&mut self, id: String, query: Option<String>, cx: &mut Context<Self>) {
+        self.marked = query.filter(|q| !q.trim().is_empty()).map(|q| (id.clone(), q));
+        self.highlight = None;
+        self.jump = Some(Jump { id, pages: 0 });
+        self.seek(cx);
+        cx.notify();
+    }
+
+    fn seek(&mut self, cx: &mut Context<Self>) {
+        let Some((id, pages)) = self.jump.as_ref().map(|j| (j.id.clone(), j.pages)) else { return };
+        if self.loading_older {
+            return; // `load_older` seeks again when its page lands
+        }
+        let ms = id.parse::<i64>().unwrap_or(0);
+        // Cached, but older than the window: widen the window to reach it.
+        let limit = self.backend.window_reaching(&self.conv, ms, self.limit);
+        if limit > self.limit {
+            self.limit = limit;
+            self.messages = self.backend.cached_window(&self.conv, limit);
+            self.rebuild_rows();
+            self.list.reset(self.rows.len());
+        }
+        if self.reveal(&id) {
+            self.jump = None;
+            self.anchor = Some(id.clone());
+            self.highlight = Some((id, None));
+            return;
+        }
+        // Not cached: page back through older history, unless we're already past it.
+        let past = self.messages.iter().filter_map(|m| m.id.parse::<i64>().ok()).min().is_some_and(|oldest| oldest < ms);
+        if past || self.at_beginning || pages >= MAX_JUMP_PAGES {
+            self.jump = None;
+            self.marked = None;
+            self.list.scroll_to_end();
+            cx.emit(JumpMissed);
+            return;
+        }
+        if let Some(j) = self.jump.as_mut() {
+            j.pages += 1;
+        }
+        self.load_older(cx);
+    }
+
+    /// Scrolls so message `id` is at the top (expanding its collapsed thread); false if it isn't loaded.
+    fn reveal(&mut self, id: &str) -> bool {
+        let Some(m) = self.messages.iter().find(|m| m.id == id) else { return false };
+        if let Some(root) = m.root_message_id.clone().filter(|r| r != id)
+            && self.is_channel
+            && self.expanded.insert(root)
+        {
+            self.rebuild_rows();
+            self.list.reset(self.rows.len());
+        }
+        let Some(ix) = self.rows.iter().position(|r| r.expand.is_none() && self.messages[r.msg].id == id) else { return false };
+        // At the top: rows above can be tall (posts, images), so context could push it out of view.
+        self.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) });
+        true
     }
 
     fn rebuild_rows(&mut self) {
@@ -495,7 +591,7 @@ impl ConversationView {
         people
     }
 
-    fn render_row(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
         if let Some((root, hidden)) = row.expand.clone() {
             let theme = cx.theme();
@@ -550,7 +646,11 @@ impl ConversationView {
                 .into_any_element(),
             Display::Html(html) => {
                 let images = self.backend.images();
-                TextView::html(ElementId::Name(message.id.clone().into()), html.clone())
+                let (id, html) = match &self.marked {
+                    Some((id, query)) if *id == message.id => (format!("{id}-marked"), crate::search::mark_terms(html, query)),
+                    _ => (message.id.clone(), html.clone()),
+                };
+                TextView::html(ElementId::Name(id.into()), html)
                     .style(TextViewStyle { paragraph_gap: gpui::rems(0.25), ..Default::default() })
                     .selectable(true)
                     .image_source(move |uri| images.resolve(uri))
@@ -566,13 +666,21 @@ impl ConversationView {
         let edited = row.edited.then(|| div().text_xs().text_color(theme.muted_foreground).child("Edited"));
         let (view, mine, can_act) = (cx.entity().downgrade(), row.mine, !deleted && !matches!(row.display, Display::Notice(_)));
         let plain = richtext::html_to_plain(&message.content);
+        let tint = match &mut self.highlight {
+            Some((id, at)) if *id == message.id => highlight_alpha(at.get_or_insert_with(Instant::now).elapsed()),
+            _ => None,
+        };
+        if tint.is_some() {
+            window.request_animation_frame();
+        }
+        let bubble_bg = if row.mine { palette.own_bubble } else { palette.other_bubble };
         let bubble = div()
             .relative()
             .max_w(px(720.))
             .px_3()
             .py_2()
             .rounded(px(6.))
-            .bg(if row.mine { palette.own_bubble } else { palette.other_bubble })
+            .bg(tint.map_or(bubble_bg, |a| bubble_bg.blend(theme.primary.opacity(a))))
             .child(body)
             .children(edited)
             .children(toolbar);
@@ -635,6 +743,7 @@ impl ConversationView {
         let row_el = div()
             .id(SharedString::from(format!("row-{}", message.id)))
             .w_full()
+            .when_some(tint, |d, a| d.bg(theme.primary.opacity(a)))
             .pt(top)
             .pr_6()
             .pl(px(24.) + indent)
@@ -826,6 +935,13 @@ fn receipt_label(seen: usize, others: usize) -> Option<String> {
     }
 }
 
+/// Tint of a jumped-to message `elapsed` after the jump: held, then fading out; `None` once gone.
+fn highlight_alpha(elapsed: Duration) -> Option<f32> {
+    const MAX: f32 = 0.3;
+    let fading = elapsed.checked_sub(HIGHLIGHT_HOLD).unwrap_or_default();
+    (fading < HIGHLIGHT_FADE).then(|| MAX * (1. - fading.as_secs_f32() / HIGHLIGHT_FADE.as_secs_f32()))
+}
+
 /// "14:05" today, "Mon 14:05" this week, "29/10/2026 14:05" otherwise (local time).
 pub fn format_time(ms: i64) -> String {
     let Some(t) = DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(&Local)) else {
@@ -861,6 +977,9 @@ impl Render for ConversationView {
                 div().text_xs().italic().text_color(theme.muted_foreground).child(t.clone())
             }));
         let error = self.error.clone().map(|e| div().px_6().py_1().text_xs().text_color(theme.danger).child(e));
+        let seeking = self.jump.as_ref().filter(|j| j.pages > 0).map(|_| {
+            div().px_6().py_1().text_xs().text_color(theme.muted_foreground).child("Finding the message in older history…")
+        });
         div()
             .relative()
             .flex()
@@ -869,6 +988,7 @@ impl Render for ConversationView {
             .bg(theme::palette(cx).chat_bg)
             .child(header)
             .children(error)
+            .children(seeking)
             .child(list(self.list.clone(), cx.processor(Self::render_row)).flex_1().pb_4())
             .child(composer)
             .children(profile_card)
@@ -885,5 +1005,12 @@ mod tests {
         assert_eq!(receipt_label(1, 1).as_deref(), Some("Seen"));
         assert_eq!(receipt_label(2, 5).as_deref(), Some("Seen by 2"));
         assert_eq!(receipt_label(5, 5).as_deref(), Some("Seen by everyone"));
+    }
+
+    #[test]
+    fn highlight_holds_then_fades() {
+        assert_eq!(highlight_alpha(Duration::ZERO), Some(0.3));
+        assert!(highlight_alpha(HIGHLIGHT_HOLD + HIGHLIGHT_FADE / 2).is_some_and(|a| (a - 0.15).abs() < 1e-3));
+        assert_eq!(highlight_alpha(HIGHLIGHT_HOLD + HIGHLIGHT_FADE), None);
     }
 }

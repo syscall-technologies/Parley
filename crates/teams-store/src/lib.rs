@@ -125,6 +125,11 @@ impl Store {
         rows.map(|j| Ok(serde_json::from_str(&j?)?)).collect()
     }
 
+    /// How many cached messages arrived at or after `ms` (= the window size reaching that message).
+    pub fn count_since(&self, conv: &str, ms: i64) -> Result<u32> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM messages WHERE conv = ?1 AND id >= ?2", params![conv, ms], |r| r.get(0))?)
+    }
+
     /// Arrival time (= id) of the newest cached message.
     pub fn newest_message_ms(&self, conv: &str) -> Result<Option<i64>> {
         Ok(self.conn.query_row("SELECT MAX(id) FROM messages WHERE conv = ?1", params![conv], |r| r.get(0))?)
@@ -201,6 +206,8 @@ mod tests {
         assert!(s.messages("other", 10).unwrap().is_empty());
         assert_eq!(s.newest_message_ms("c").unwrap(), Some(3));
         assert_eq!(s.newest_message_ms("other").unwrap(), None);
+        assert_eq!(s.count_since("c", 2).unwrap(), 2);
+        assert_eq!(s.count_since("c", 4).unwrap(), 0);
     }
 
     #[test]

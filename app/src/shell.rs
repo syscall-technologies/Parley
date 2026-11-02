@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 use crate::backend::{Backend, FolderOp, SidebarData, UiEvent};
 use crate::calendar::{CalendarView, OpenConversation};
 use crate::chat_list::{self, Filter, Item, RowKind, Section};
-use crate::conversation::{ConversationView, OpenChatWith, format_time};
+use crate::conversation::{ConversationView, JumpMissed, OpenChatWith, format_time};
 use crate::platform;
 use crate::settings::{Settings, ThemePref};
 use crate::theme;
@@ -198,6 +198,8 @@ pub struct Shell {
     suggestions_open: bool,
     /// Results page in the main area (`None` = normal view).
     search: Option<SearchResults>,
+    /// Dev aid (`MSTEAMS_DEBUG_OPEN=jump:<q>`): open the first message hit once results arrive.
+    debug_jump: bool,
 }
 
 /// Full search results page (top search bar, Enter).
@@ -260,6 +262,7 @@ impl Shell {
             top_search: None,
             suggestions: Vec::new(),
             suggestions_open: false,
+            debug_jump: false,
             search: None,
         };
         // Clicking a notification opens its chat (the tag is the conversation id).
@@ -353,7 +356,8 @@ impl Shell {
             });
         }
         self.state = State::Ready(backend);
-        // Dev aid for screenshots/tests: open the n-th chat, a conversation id, or `tab:<name>`.
+        // Dev aid for screenshots/tests: open the n-th chat, a conversation id, `tab:<name>`,
+        // `jump:<query>` (first message hit) or `activity:<n>`.
         if let Ok(target) = std::env::var("MSTEAMS_DEBUG_OPEN") {
             let tab = match target.as_str() {
                 "tab:activity" => Some(Tab::Activity),
@@ -379,6 +383,18 @@ impl Shell {
                 self.rebuild_list();
             } else if let Some(q) = target.strip_prefix("search:") {
                 self.run_search(q.to_string(), cx);
+            } else if let Some(q) = target.strip_prefix("jump:") {
+                self.debug_jump = true;
+                self.run_search(q.to_string(), cx);
+            } else if let Some(n) = target.strip_prefix("activity:") {
+                // Opens the n-th cached Activity item's source without marking it read.
+                self.tab = Tab::Activity;
+                if let Some(b) = self.backend() {
+                    self.set_activities(&b.cached_window(activity::FEED, 100));
+                }
+                if let Some(a) = n.parse::<usize>().ok().and_then(|n| self.activities.get(n)).cloned() {
+                    self.open_activity_source(&a, cx);
+                }
             } else if target.starts_with("tab:") {
             } else { match target.parse::<usize>() {
                 Ok(ix) => {
@@ -508,7 +524,11 @@ impl Shell {
         if self.activity_filter == ActivityFilter::Unread {
             self.rebuild_activity();
         }
-        let a = &a;
+        self.open_activity_source(&a, cx);
+    }
+
+    /// Opens an Activity item's chat or channel at its message.
+    fn open_activity_source(&mut self, a: &Activity, cx: &mut Context<Self>) {
         let Some(thread) = a.thread_id.clone() else { return };
         let title = self
             .chats
@@ -520,7 +540,10 @@ impl Shell {
                 data.sidebar.channel(&thread).map(|(t, c)| SharedString::from(format!("{} › {}", t.display_name, c.display_name)))
             })
             .unwrap_or_else(|| a.location.clone().unwrap_or_else(|| a.actor.clone()).into());
-        self.open(thread, title, cx);
+        self.open(thread.clone(), title, cx);
+        if let Some(id) = a.message_id.clone() {
+            self.jump_to(&thread, id, None, cx);
+        }
     }
 
     fn render_activity(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -737,6 +760,11 @@ impl Shell {
                         Err(e) => s.error = Some(e.into()),
                     }
                 }
+                if std::mem::take(&mut shell.debug_jump)
+                    && let Some(m) = shell.search.as_ref().and_then(|s| s.results.messages.first()).cloned()
+                {
+                    shell.open_message_hit(m.conversation_id, m.location, m.message_id, query.clone(), cx);
+                }
                 cx.notify();
             })
         })
@@ -744,12 +772,20 @@ impl Shell {
         cx.notify();
     }
 
-    fn open_message_hit(&mut self, conv: String, fallback: String, cx: &mut Context<Self>) {
+    fn open_message_hit(&mut self, conv: String, fallback: String, message: String, query: String, cx: &mut Context<Self>) {
         let title = self.chats.iter().find(|r| r.id == conv).map(|r| r.title.clone()).unwrap_or(fallback.into());
         self.search = None;
         self.suggestions_open = false;
         self.tab = Tab::Chat;
-        self.open(conv, title, cx);
+        self.open(conv.clone(), title, cx);
+        self.jump_to(&conv, message, Some(query), cx);
+    }
+
+    /// Scrolls the open conversation `conv` to message `id` (search hits mark `query` in it).
+    fn jump_to(&mut self, conv: &str, id: String, query: Option<String>, cx: &mut Context<Self>) {
+        if let Some(view) = self.conversation.as_ref().filter(|c| c.read(cx).conv() == conv) {
+            view.update(cx, |v, cx| v.jump_to(id, query, cx));
+        }
     }
 
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -842,7 +878,7 @@ impl Shell {
         if max_messages > 0 && !r.messages.is_empty() {
             col = col.child(header("Messages"));
             for (i, m) in r.messages.iter().take(max_messages).enumerate() {
-                let (conv, fallback) = (m.conversation_id.clone(), m.location.clone());
+                let (conv, fallback, id, query) = (m.conversation_id.clone(), m.location.clone(), m.message_id.clone(), s.query.clone());
                 let location = self.chats.iter().find(|x| x.id == m.conversation_id).map(|x| x.title.to_string()).unwrap_or(m.location.clone());
                 let when = chrono::DateTime::parse_from_rfc3339(&m.sent).map(|t| format_time(t.timestamp_millis())).unwrap_or_default();
                 col = col.child(
@@ -877,7 +913,9 @@ impl Shell {
                                         ))),
                                 ),
                         )
-                        .on_click(cx.listener(move |shell, _, _, cx| shell.open_message_hit(conv.clone(), fallback.clone(), cx))),
+                        .on_click(cx.listener(move |shell, _, _, cx| {
+                            shell.open_message_hit(conv.clone(), fallback.clone(), id.clone(), query.clone(), cx)
+                        })),
                 );
             }
         }
@@ -929,7 +967,7 @@ impl Shell {
                 .flex_col()
                 .child(div().px_4().pt_1().pb_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child("Recent messages"))
                 .children(self.suggestions.iter().enumerate().map(|(i, m)| {
-                    let (conv, fallback) = (m.conversation_id.clone(), m.location.clone());
+                    let (conv, fallback, id) = (m.conversation_id.clone(), m.location.clone(), m.message_id.clone());
                     let when = chrono::DateTime::parse_from_rfc3339(&m.sent).map(|t| format_time(t.timestamp_millis())).unwrap_or_default();
                     let location = self.chats.iter().find(|x| x.id == m.conversation_id).map(|x| x.title.to_string()).unwrap_or(m.location.clone());
                     let text = format!("{}: {}", m.sender.split_whitespace().next().unwrap_or(""), m.preview);
@@ -957,7 +995,9 @@ impl Shell {
                                 .child(div().w_full().text_xs().truncate().text_color(theme.muted_foreground).child(location)),
                         )
                         .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(when))
-                        .on_click(cx.listener(move |shell, _, _, cx| shell.open_message_hit(conv.clone(), fallback.clone(), cx)))
+                        .on_click(cx.listener(move |shell, _, _, cx| {
+                            shell.open_message_hit(conv.clone(), fallback.clone(), id.clone(), query.clone(), cx)
+                        }))
                 }))
                 .child(
                     div()
@@ -1742,6 +1782,10 @@ impl Shell {
         let members = self.members(&conv);
         let view = cx.new(|cx| ConversationView::new(backend, conv, title, members, cx));
         cx.subscribe(&view, |shell, _, event: &OpenChatWith, cx| shell.open_chat_with(&event.0, cx)).detach();
+        cx.subscribe(&view, |shell, _, _: &JumpMissed, cx| {
+            shell.notify_info("Couldn't find that message in the history; showing the latest messages.", cx)
+        })
+        .detach();
         self.conversation = Some(view);
         self.update_conversation_subtitle(cx);
         self.update_badge();
