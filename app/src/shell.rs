@@ -38,6 +38,8 @@ const CHAT_ROW_HEIGHT: f32 = 64.;
 /// Like Teams: no input for this long reports you as Away.
 const IDLE_AFTER_SECS: f64 = 5. * 60.;
 const IDLE_CHECK_EVERY: Duration = Duration::from_secs(30);
+/// The splash gives way after this even if the first chat list never arrives.
+const SPLASH_MAX: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -319,6 +321,16 @@ impl Shell {
         if let Some(data) = backend.cached_sidebar() {
             self.set_data(data, &backend.me);
         }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SPLASH_MAX).await;
+            let _ = this.update(cx, |shell, cx| {
+                if !shell.loaded {
+                    shell.loaded = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         let mut events = backend.start_realtime();
         cx.spawn(async move |this, cx| {
             while let Some(event) = events.recv().await {

@@ -27,6 +27,8 @@ const SILENCE_TIMEOUT: Duration = Duration::from_secs(95);
 /// Reconnect proactively so the auth token and registration (TTL 1 h) stay fresh.
 const MAX_CONNECTION_AGE: Duration = Duration::from_secs(50 * 60);
 const REGISTRATION_TTL_SECS: u64 = 3600;
+/// The websocket handshake has no limit of its own (HTTP calls use the client's).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -128,7 +130,10 @@ async fn connection(session: &Session, epid: &str, con_num: u32, events: &mpsc::
     let mut request = url.as_str().into_client_request().map_err(|e| Error::Other(e.to_string()))?;
     request.headers_mut().insert("Origin", "https://teams.microsoft.com".parse().unwrap());
 
-    let (ws, _) = tokio_tungstenite::connect_async(request).await.map_err(|e| Error::Other(format!("trouter connect: {e}")))?;
+    let (ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request))
+        .await
+        .map_err(|_| Error::Other("trouter connect: timed out".into()))?
+        .map_err(|e| Error::Other(format!("trouter connect: {e}")))?;
     let (mut tx, mut rx) = ws.split();
     let opened = Instant::now();
     let mut last_frame = Instant::now();

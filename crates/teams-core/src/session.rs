@@ -2,6 +2,7 @@
 //! access tokens cached in memory.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -30,9 +31,15 @@ fn save_account(account: &Account) -> Result<()> {
     secret::save(&serde_json::to_string(account)?)
 }
 
+/// A captive portal or a half-open connection after sleep may never answer;
+/// without a limit a stalled token refresh would block every request.
+pub const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(concat!("msteams-rework/", env!("CARGO_PKG_VERSION")))
+        .timeout(HTTP_TIMEOUT)
+        .connect_timeout(Duration::from_secs(10))
         .build()
         .expect("http client")
 }
@@ -108,5 +115,21 @@ impl Session {
         let t = authz::authz(&self.http, &spaces).await?;
         *skype = Some(t.clone());
         Ok(t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server that accepts the connection but never answers must not hang the client.
+    #[tokio::test(start_paused = true)]
+    async fn http_client_times_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        // Never accepted: the kernel completes the handshake, nobody ever replies.
+        let result = tokio::time::timeout(HTTP_TIMEOUT * 4, http_client().get(url).send()).await;
+        assert!(result.expect("request hung past the client timeout").unwrap_err().is_timeout());
+        drop(listener);
     }
 }
