@@ -465,8 +465,8 @@ async fn act(conv: &str, action: &str, msg_id: &str, arg: Option<&str>) -> Resul
     msg.conversation_id = conv.to_string();
     match action {
         "edit" => {
-            let out = chat::Outgoing { html: format!("<p>{}</p>", arg.unwrap_or("edited")), ..Default::default() };
-            chat::edit(&session, &msg, &out).await?
+            // Same path as the app: mentions, inline images and the quote are kept.
+            chat::edit(&session, &msg, &chat::edited(&msg, arg.unwrap_or("edited"))).await?
         }
         "delete" => chat::delete(&session, conv, msg_id).await?,
         "react" => chat::set_reaction(&session, conv, msg_id, arg.unwrap_or("like"), true).await?,

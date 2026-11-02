@@ -60,6 +60,7 @@ The response is `201 {"OriginalArrivalTime":<ms>}`. **That timestamp is the mess
 **Edit:** `PUT .../conversations/{conv}/messages/{msgId}`
 - Send the same body with `"id":"{msgId}"`, the new `content`, `"version":"<iso now>"` and `properties.edittime: <ms now>`.
 - `clientmessageid` stays the same as the original.
+- The body replaces the whole message: anything left out is gone for everyone. Keep the mention spans plus `properties.mentions`, the inline `<img>` tags plus `amsreferences`, and the Reply `<blockquote>` plus `properties.qtdMsgs` (`chat::edited`). Verified 2026-11-02 in `48:notes`: an edited image message kept its image and `amsreferences`. The server prefixes an inline image's `id` attribute with `x_` on each save (`itemid` and `src` are unchanged).
 
 **Delete:** `DELETE .../conversations/{conv}/messages/{msgId}?behavior=softDelete`. Returns `200 null`.
 

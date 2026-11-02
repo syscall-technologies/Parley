@@ -137,6 +137,41 @@ fn format_span(text: &str) -> String {
     URL.replace_all(&s, r#"<a href="$0">$0</a>"#).into_owned()
 }
 
+re!(QUOTE_BLOCK, r#"(?s)<blockquote\b[^>]*schema\.skype\.com/Reply".*?</blockquote>"#);
+re!(IMG, r#"<img\b[^>]*>"#);
+
+/// A message's HTML split for editing: the composer text plus what plain text can't hold.
+#[derive(Debug, Default, PartialEq)]
+pub struct EditParts {
+    /// Mentions as `@Name`, emoji as their character, other formatting dropped.
+    pub text: String,
+    /// Mention spans in order of appearance: (itemid, plain text).
+    pub mentions: Vec<(String, String)>,
+    /// Inline image tags (not emoji), unchanged.
+    pub images: Vec<String>,
+    /// The quoted-reply block, unchanged.
+    pub quote: Option<String>,
+}
+
+pub fn edit_parts(html: &str) -> EditParts {
+    let mut parts = EditParts::default();
+    parts.quote = QUOTE_BLOCK.find(html).map(|m| m.as_str().to_string());
+    let html = QUOTE_BLOCK.replace(html, "");
+    let html = EMOJI_IMG.replace_all(&html, |c: &regex::Captures| {
+        ALT.captures(&c[0]).map(|a| a[1].to_string()).unwrap_or_default()
+    });
+    let mut mention = |c: &regex::Captures| {
+        let text = html_to_plain(&c[2]);
+        parts.mentions.push((c[1].to_string(), text.clone()));
+        format!("@{}", escape(&text))
+    };
+    let html = MENTION.replace_all(&html, &mut mention).into_owned();
+    let html = MENTION_ID_FIRST.replace_all(&html, &mut mention).into_owned();
+    parts.images = IMG.find_iter(&html).map(|m| m.as_str().to_string()).collect();
+    parts.text = html_to_plain(&html);
+    parts
+}
+
 /// Plain text of message HTML, for editing in the composer (formatting is dropped).
 pub fn html_to_plain(html: &str) -> String {
     let html = html.replace("<br>", "\n").replace("<br/>", "\n").replace("</p>", "</p>\n\n");
@@ -197,7 +232,7 @@ fn format_duration(d: &str) -> String {
     }
 }
 
-fn escape(s: &str) -> String {
+pub fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
@@ -310,6 +345,22 @@ mod tests {
         assert!(!is_safe_link("smb://attacker/share"));
         assert!(!is_safe_link("vscode://x"));
         assert!(!is_safe_link("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn edit_parts_keep_mentions_emoji_images_quote() {
+        let html = concat!(
+            r#"<blockquote itemscope itemtype="http://schema.skype.com/Reply" itemid="17"><strong itemprop="mri" itemid="8:orgid:b">Bob</strong><p itemprop="preview">q</p></blockquote>"#,
+            r#"<p>Hi <span itemtype="http://schema.skype.com/Mention" itemscope itemid="0">Jane &amp; Co</span> "#,
+            r#"<img itemscope itemtype="http://schema.skype.com/Emoji" itemid="smile" src="x" alt="🙂"></p>"#,
+            r#"<p><img src="https://eu-api.asm.skype.com/v1/objects/0-x/views/imgo" itemtype="http://schema.skype.com/AMSImage" id="0-x"></p>"#,
+        );
+        let parts = edit_parts(html);
+        assert_eq!(parts.text, "Hi @Jane & Co 🙂");
+        assert_eq!(parts.mentions, vec![("0".to_string(), "Jane & Co".to_string())]);
+        assert_eq!(parts.images.len(), 1);
+        assert!(parts.images[0].contains("AMSImage"));
+        assert!(parts.quote.as_deref().is_some_and(|q| q.starts_with("<blockquote") && q.contains("8:orgid:b")));
     }
 
     #[test]

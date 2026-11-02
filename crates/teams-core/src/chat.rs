@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, Session};
+use crate::{Error, Result, Session, richtext};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -228,6 +228,8 @@ fn quote_html(q: &Quote) -> String {
 pub struct Mention {
     pub mri: String,
     pub display_name: String,
+    /// `person`, or `channel` / `team` for @channel and @team mentions.
+    pub mention_type: String,
 }
 
 pub fn mention_html(index: usize, display_name: &str) -> String {
@@ -258,7 +260,7 @@ fn message_body(conversation_id: &str, out: &Outgoing, me: &str, name: &str, cli
         .iter()
         .enumerate()
         .map(|(i, m)| serde_json::json!({"@type": "http://schema.skype.com/Mention", "itemid": i,
-            "mri": m.mri, "mentionType": "person", "displayName": m.display_name}))
+            "mri": m.mri, "mentionType": m.mention_type, "displayName": m.display_name}))
         .collect();
     let (content, quoted) = match &out.quote {
         Some(q) => {
@@ -326,6 +328,39 @@ pub async fn send(session: &Session, conversation_id: &str, out: &Outgoing) -> R
     Ok(resp.json::<Sent>().await?.arrival.to_string())
 }
 
+/// The edit of `original` whose composer text (from [`richtext::edit_parts`]) is now
+/// `text`: mentions still written as `@Name`, inline images and the quote are kept.
+pub fn edited(original: &Message, text: &str) -> Outgoing {
+    let parts = richtext::edit_parts(&original.content);
+    let known: Vec<serde_json::Value> = original
+        .properties
+        .get("mentions")
+        .and_then(|m| m.as_str())
+        .and_then(|m| serde_json::from_str(m).ok())
+        .unwrap_or_default();
+    let mut html = richtext::compose_html(text);
+    let mut mentions = Vec::new();
+    for (itemid, name) in &parts.mentions {
+        let Some(m) = known.iter().find(|m| m["itemid"].as_i64().map(|i| i.to_string()).as_deref().or(m["itemid"].as_str()) == Some(itemid)) else {
+            continue;
+        };
+        let needle = format!("@{}", richtext::escape(name));
+        if html.contains(&needle) {
+            html = html.replacen(&needle, &mention_html(mentions.len(), name), 1);
+            let field = |k: &str| m[k].as_str().unwrap_or_default().to_string();
+            mentions.push(Mention { mri: field("mri"), display_name: name.clone(), mention_type: field("mentionType") });
+        }
+    }
+    for img in &parts.images {
+        html.push_str(&format!("<p>{img}</p>"));
+    }
+    if let Some(quote) = parts.quote {
+        html.insert_str(0, &quote);
+    }
+    let ams_refs = original.extra.get("amsreferences").and_then(|r| serde_json::from_value(r.clone()).ok()).unwrap_or_default();
+    Outgoing { html, mentions, ams_refs, ..Default::default() }
+}
+
 /// Replaces the content of one of our messages.
 pub async fn edit(session: &Session, original: &Message, out: &Outgoing) -> Result<()> {
     let (base, token) = chat_base(session).await?;
@@ -336,6 +371,9 @@ pub async fn edit(session: &Session, original: &Message, out: &Outgoing) -> Resu
     body["id"] = original.id.clone().into();
     body["version"] = chrono_like_now().into();
     body["properties"]["edittime"] = now_ms().into();
+    if let Some(refs) = original.properties.get("qtdMsgs") {
+        body["properties"]["qtdMsgs"] = refs.clone(); // the quote block is kept by `edited`
+    }
     let resp = session
         .http()
         .put(format!("{base}/v1/users/ME/conversations/{}/messages/{}", encode(&original.conversation_id), original.id))
@@ -607,7 +645,7 @@ mod tests {
         assert_eq!(target("19:c@thread.tacv2", Some("17")), "19%3Ac%40thread.tacv2%3Bmessageid%3D17");
         let out = Outgoing {
             html: format!("<p>hi {}</p>", mention_html(0, "Jane <J>")),
-            mentions: vec![Mention { mri: "8:orgid:j".into(), display_name: "Jane <J>".into() }],
+            mentions: vec![Mention { mri: "8:orgid:j".into(), display_name: "Jane <J>".into(), mention_type: "person".into() }],
             ..Default::default()
         };
         let body = message_body("19:x", &out, "8:orgid:me", "Me", "42");
@@ -615,6 +653,34 @@ mod tests {
         let mentions: serde_json::Value = serde_json::from_str(body["properties"]["mentions"].as_str().unwrap()).unwrap();
         assert_eq!(mentions[0]["mri"], "8:orgid:j");
         assert_eq!(mentions[0]["itemid"], 0);
+    }
+
+    #[test]
+    fn edit_keeps_mentions_images_and_quote() {
+        let original = Message {
+            content: concat!(
+                r#"<blockquote itemscope itemtype="http://schema.skype.com/Reply" itemid="17"><strong itemprop="mri" itemid="8:orgid:b">Bob</strong><p itemprop="preview">q</p></blockquote>"#,
+                r#"<p>Hi <span itemtype="http://schema.skype.com/Mention" itemscope itemid="0">Jane</span> and "#,
+                r#"<span itemscope itemid="1" itemtype="http://schema.skype.com/Mention">General</span></p>"#,
+                r#"<p><img src="https://eu-api.asm.skype.com/v1/objects/0-x/views/imgo" itemtype="http://schema.skype.com/AMSImage" id="0-x"></p>"#,
+            )
+            .into(),
+            properties: serde_json::json!({
+                "mentions": r#"[{"itemid":0,"mri":"8:orgid:j","mentionType":"person","displayName":"Jane"},{"itemid":"1","mri":"19:g@thread.tacv2","mentionType":"channel","displayName":"General"}]"#,
+            }),
+            extra: serde_json::from_str(r#"{"amsreferences":["0-x"]}"#).unwrap(),
+            ..Default::default()
+        };
+        let text = richtext::edit_parts(&original.content).text;
+        assert_eq!(text, "Hi @Jane and @General");
+        let out = edited(&original, "Hi @Jane and @General, fixed typo");
+        assert!(out.html.starts_with("<blockquote"), "{}", out.html);
+        assert!(out.html.contains(&format!("Hi {} and {}, fixed typo", mention_html(0, "Jane"), mention_html(1, "General"))), "{}", out.html);
+        assert!(out.html.contains("AMSImage"));
+        assert_eq!(out.ams_refs, vec!["0-x".to_string()]);
+        assert_eq!((out.mentions[0].mri.as_str(), out.mentions[1].mention_type.as_str()), ("8:orgid:j", "channel"));
+        // A mention removed from the text is dropped.
+        assert_eq!(edited(&original, "Hi all").mentions.len(), 0);
     }
 
     #[test]

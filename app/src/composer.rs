@@ -94,7 +94,7 @@ impl Composer {
 
     /// Switches to editing one of our messages.
     pub fn start_edit(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
-        let text = richtext::html_to_plain(&message.content);
+        let text = richtext::edit_parts(&message.content).text;
         self.editing = Some(message);
         self.reply_to = None;
         self.input.update(cx, |input, cx| {

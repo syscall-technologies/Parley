@@ -148,7 +148,7 @@ impl Backend {
                 let needle = format!("@{}", escape_html(name));
                 if html.contains(&needle) {
                     html = html.replacen(&needle, &chat::mention_html(out.mentions.len(), name), 1);
-                    out.mentions.push(chat::Mention { mri: mri.clone(), display_name: name.clone() });
+                    out.mentions.push(chat::Mention { mri: mri.clone(), display_name: name.clone(), mention_type: "person".into() });
                 }
             }
             for img in draft.images {
@@ -173,10 +173,7 @@ impl Backend {
         self.spawn(async move {
             let conv = message.conversation_id.clone();
             let res = match action {
-                Action::Edit(text) => {
-                    let out = chat::Outgoing { html: teams_core::richtext::compose_html(&text), ..Default::default() };
-                    chat::edit(&session, &message, &out).await
-                }
+                Action::Edit(text) => chat::edit(&session, &message, &chat::edited(&message, &text)).await,
                 Action::Delete => chat::delete(&session, &conv, &message.id).await,
                 Action::React { key, add } => chat::set_reaction(&session, &conv, &message.id, &key, add).await,
             };
