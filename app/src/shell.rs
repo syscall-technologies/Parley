@@ -91,6 +91,29 @@ fn render_splash(cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// Orders sidebar results: each request takes a number, and a result older than one
+/// already applied is dropped (a late resync must not undo a section change).
+#[derive(Default)]
+struct Latest {
+    issued: u64,
+    applied: u64,
+}
+
+impl Latest {
+    fn issue(&mut self) -> u64 {
+        self.issued += 1;
+        self.issued
+    }
+
+    fn accept(&mut self, seq: u64) -> bool {
+        let fresh = seq > self.applied;
+        if fresh {
+            self.applied = seq;
+        }
+        fresh
+    }
+}
+
 enum State {
     SignedOut { busy: bool, error: Option<SharedString> },
     Ready(Arc<Backend>),
@@ -185,6 +208,7 @@ pub struct Shell {
     loaded: bool,
     /// The main window is in front: the open chat counts as read only then.
     window_active: bool,
+    sidebar_results: Latest,
     /// Items that arrived before this (ms) are read: Teams' "Mark all as read".
     activity_read_before: i64,
     activity_filter: ActivityFilter,
@@ -256,6 +280,7 @@ impl Shell {
             activities: Vec::new(),
             loaded: false,
             window_active: true,
+            sidebar_results: Latest::default(),
             activity_read_before: 0,
             activity_filter: ActivityFilter::All,
             activity_search: None,
@@ -1080,12 +1105,13 @@ impl Shell {
         let Some(backend) = self.backend() else { return };
         let folders = self.data.as_ref().and_then(|d| d.sidebar.conversation_folders.clone());
         let task = backend.manage_chat(conv, section, mute, folders);
+        let seq = self.sidebar_results.issue();
         cx.spawn(async move |this, cx| {
             let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
             this.update(cx, |shell, cx| {
                 match result {
                     Ok(data) => {
-                        if let Some(b) = shell.backend() {
+                        if let Some(b) = shell.backend().filter(|_| shell.sidebar_results.accept(seq)) {
                             shell.set_data(data, &b.me);
                         }
                     }
@@ -1485,13 +1511,16 @@ impl Shell {
         }
         self.syncing = true;
         let task = backend.sync_sidebar();
+        let seq = self.sidebar_results.issue();
         cx.spawn(async move |this, cx| {
             let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
             this.update(cx, |shell, cx| {
                 shell.syncing = false;
                 match result {
                     Ok(data) => {
-                        shell.set_data(data, &backend.me);
+                        if shell.sidebar_results.accept(seq) {
+                            shell.set_data(data, &backend.me);
+                        }
                         if shell.online {
                             shell.status = None;
                         }
@@ -1650,9 +1679,9 @@ impl Shell {
         }
         self.rebuild_list();
         cx.notify();
-        // User sections sync their state with Teams (no resync needed).
+        // User sections sync their state with Teams; the server's answer (merged, no full
+        // resync) keeps the folder version current for the next change.
         if self.sections.iter().any(|s| s.id == key) {
-            // Keeps the server's new folder version (a dropped result left it stale and broke the next change).
             self.folder_op(FolderOp::Expand { folder: key, expanded }, cx);
         }
     }
@@ -1668,12 +1697,13 @@ impl Shell {
     fn folder_op(&mut self, op: FolderOp, cx: &mut Context<Self>) {
         let (Some(backend), Some(folders)) = (self.backend(), self.folders()) else { return };
         let task = backend.folder_op(op, folders);
+        let seq = self.sidebar_results.issue();
         cx.spawn(async move |this, cx| {
             let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
             this.update(cx, |shell, cx| {
                 match result {
                     Ok(data) => {
-                        if let Some(b) = shell.backend() {
+                        if let Some(b) = shell.backend().filter(|_| shell.sidebar_results.accept(seq)) {
                             shell.set_data(data, &b.me);
                         }
                     }
@@ -2674,5 +2704,22 @@ impl Render for Shell {
                 )
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A push-triggered resync started before a drag lands after it: its result is dropped.
+    #[test]
+    fn late_sidebar_results_are_dropped() {
+        let mut latest = Latest::default();
+        let resync = latest.issue();
+        let drag = latest.issue();
+        assert!(latest.accept(drag));
+        assert!(!latest.accept(resync));
+        let next = latest.issue();
+        assert!(latest.accept(next));
     }
 }

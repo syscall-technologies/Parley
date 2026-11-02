@@ -410,19 +410,29 @@ impl Backend {
                     FolderOp::Expand { folder, expanded } => csa::set_folder_expanded(s, folders, folder, *expanded).await,
                 }
             };
-            match apply(&op, &folders).await {
-                Ok(_) => {}
+            let changed = match apply(&op, &folders).await {
+                Ok(changed) => Some(changed),
                 // Rejected by the server, usually a stale folderHierarchyVersion (changed in another
                 // client): redo the change against fresh folders, once. Network errors aren't retried:
                 // the first attempt may have gone through (a second Add would duplicate the section).
                 Err(first @ teams_core::Error::Status(..)) => {
                     log::warn!("folder op {op:?} failed ({first}); retrying with fresh folders");
                     let fresh = csa::sidebar(&session).await.map_err(|e| e.to_string())?.conversation_folders.unwrap_or_default();
-                    if let Some(op) = op.rebase(&fresh) {
-                        apply(&op, &fresh).await.map_err(|e| format!("{e} (first attempt: {first})"))?;
+                    match op.rebase(&fresh) {
+                        Some(op) => Some(apply(&op, &fresh).await.map_err(|e| format!("{e} (first attempt: {first})"))?),
+                        None => None,
                     }
                 }
                 Err(e) => return Err(e.to_string()),
+            };
+            // Collapse/expand: the response holds the changed folder and the new version, so
+            // merge it into the cached sidebar instead of a full resync.
+            if let (FolderOp::Expand { .. }, Some(changed)) = (&op, changed) {
+                let store = store.lock().unwrap();
+                let mut sidebar = store.sidebar().map_err(|e| e.to_string())?.unwrap_or_default();
+                sidebar.conversation_folders.get_or_insert_default().merge(changed);
+                store.save_sidebar(&sidebar).map_err(|e| e.to_string())?;
+                return Ok(with_names(&store, sidebar));
             }
             let sidebar = sync::sync_sidebar(&session, &store).await.map_err(|e| e.to_string())?;
             Ok(with_names(&store.lock().unwrap(), sidebar))
