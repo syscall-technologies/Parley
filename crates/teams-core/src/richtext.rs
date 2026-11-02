@@ -18,6 +18,7 @@ macro_rules! re {
 
 re!(EMOJI_IMG, r#"<img\b[^>]*schema\.skype\.com/Emoji"[^>]*>"#);
 re!(ALT, r#"\balt="([^"]*)""#);
+re!(ITEMID, r#"\bitemid="([^"]*)""#);
 re!(MENTION, r#"(?s)<span\b[^>]*schema\.skype\.com/Mention"[^>]*?itemid="([^"]*)"[^>]*>(.*?)</span>"#);
 re!(MENTION_ID_FIRST, r#"(?s)<span\b[^>]*?itemid="([^"]*)"[^>]*schema\.skype\.com/Mention"[^>]*>(.*?)</span>"#);
 re!(REPLY_AUTHOR, r#"(?s)<strong\b[^>]*itemprop="mri"[^>]*>(.*?)</strong>"#);
@@ -66,15 +67,19 @@ pub fn display(m: &Message) -> Display {
 
 /// Rewrites Teams microdata into plain HTML.
 pub fn to_display_html(html: &str) -> String {
-    let html = EMOJI_IMG.replace_all(html, |c: &regex::Captures| {
-        ALT.captures(&c[0]).map(|a| a[1].to_string()).unwrap_or_default()
-    });
+    let html = EMOJI_IMG.replace_all(html, |c: &regex::Captures| emoji_text(&c[0]));
     let mention = |c: &regex::Captures| format!(r#"<a href="mention:{}">{}</a>"#, &c[1], &c[2]);
     let html = MENTION.replace_all(&html, mention);
     let html = MENTION_ID_FIRST.replace_all(&html, mention);
     let html = REPLY_AUTHOR.replace_all(&html, "<p><b>$1</b></p>");
     let html = CODE_EDITOR_MARKER.replace_all(&html, "");
     EDGE_BLANK_PARAS.replace_all(html.trim(), "").trim().to_string()
+}
+
+/// An inline emoji `<img>` as text: its `alt`, or the emoji for its `itemid` when `alt` is missing.
+fn emoji_text(tag: &str) -> String {
+    let attr = |re: &Regex| re.captures(tag).map(|c| c[1].to_string()).filter(|v| !v.is_empty());
+    attr(&ALT).or_else(|| attr(&ITEMID).map(|key| crate::chat::reaction_emoji(&key))).unwrap_or_default()
 }
 
 /// A file attached to a message (`properties.files`).
@@ -197,9 +202,7 @@ pub fn edit_parts(html: &str) -> EditParts {
     let mut parts = EditParts::default();
     parts.quote = QUOTE_BLOCK.find(html).map(|m| m.as_str().to_string());
     let html = QUOTE_BLOCK.replace(html, "");
-    let html = EMOJI_IMG.replace_all(&html, |c: &regex::Captures| {
-        ALT.captures(&c[0]).map(|a| a[1].to_string()).unwrap_or_default()
-    });
+    let html = EMOJI_IMG.replace_all(&html, |c: &regex::Captures| emoji_text(&c[0]));
     let mut mention = |c: &regex::Captures| {
         let text = html_to_plain(&c[2]);
         parts.mentions.push((c[1].to_string(), text.clone()));
@@ -355,6 +358,12 @@ mod tests {
             display(&m),
             Display::Html(r#"<h3>Big &lt;news&gt;</h3><p>📎 <a href="https://x.sharepoint.com/plan.pdf">plan.pdf</a></p>"#.into())
         );
+    }
+
+    #[test]
+    fn emoji_without_alt_uses_its_key() {
+        let html = r#"<p>go <img itemscope itemtype="http://schema.skype.com/Emoji" itemid="launch" src="x"></p>"#;
+        assert_eq!(to_display_html(html), "<p>go 🚀</p>");
     }
 
     #[test]

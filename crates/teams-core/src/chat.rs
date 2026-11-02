@@ -52,18 +52,52 @@ pub struct Reaction {
 pub const QUICK_REACTIONS: [(&str, &str); 6] =
     [("like", "👍"), ("heart", "❤️"), ("laugh", "😆"), ("surprised", "😮"), ("sad", "😢"), ("angry", "😡")];
 
-/// Emoji for a reaction key. Besides the classic names (`like`, `heart`…), Teams
-/// encodes any emoji as its code points in hex followed by a name, e.g.
-/// `2795_heavyplussign` or `1f469_200d_1f4bb_womantechnologist`.
+/// Teams' named emoji keys (reactions and inline `itemid`s) without a code-point prefix.
+/// Taken from inline emoji `alt` texts and reaction keys seen in captures and live chats.
+const NAMED_EMOJI: &[(&str, &str)] = &[
+    ("angry", "😡"), ("bee", "🐝"), ("beer", "🍺"), ("bike", "🚲"), ("blankface", "😶"), ("bomb", "💣"),
+    ("bottlefeeding", "🍼"), ("cake", "🎂"), ("cat", "🐱"), ("chai", "🍵"), ("cheers", "🥂"), ("cheese", "🧀"),
+    ("clappinghands", "👏"), ("confused", "😕"), ("cool", "😎"), ("crossedfingers", "🤞"), ("cry", "😢"),
+    ("cwl", "😂"), ("doh", "😫"), ("dropthemic", "🎤"), ("dull", "🙄"), ("emo", "😑"), ("expressionless", "😑"),
+    ("facepalm", "🤦"), ("faceholdingbacktears", "🥹"), ("facewithspiraleyes", "😵‍💫"), ("fearful", "😨"),
+    ("fire", "🔥"), ("fistbump", "👊"), ("follow", "👉"), ("games", "🎮"), ("gift", "🎁"), ("giggle", "🤭"),
+    ("grinningfacewithsmilingeyes", "😄"), ("handsinair", "🙌"), ("heart", "❤️"), ("hi", "👋"), ("highfive", "✋"),
+    ("holdon", "⌛"), ("holidayspirit", "🎄"), ("hut", "🛖"), ("idea", "💡"), ("inlove", "🥰"), ("laugh", "😆"),
+    ("laughrobot", "🤖"), ("launch", "🚀"), ("lemon", "🍋"), ("like", "👍"), ("loudlycrying", "😭"),
+    ("magicwand", "🪄"), ("manshrug", "🤷‍♂️"), ("meltingface", "🫠"), ("mmm", "☺️"), ("muscle", "💪"),
+    ("nerdy", "🤓"), ("ok", "👌"), ("party", "🥳"), ("peekingeye", "🫣"), ("penguin", "🐧"), ("pensive", "😔"),
+    ("person_in_bed", "🛌"), ("pointupindex", "☝️"), ("praying", "🙏"), ("puke", "🤮"), ("rainbowsmile", "🌈"),
+    ("relieved", "😌"), ("rock", "🤘"), ("rofl", "🤣"), ("running", "🏃"), ("sad", "🙁"), ("screamingfear", "😱"),
+    ("seenoevil", "🙈"), ("shrug", "🤷"), ("smile", "🙂"), ("smilebaby", "👶"), ("smileeyes", "😊"),
+    ("smilerobot", "🤖"), ("smilingfacewithtear", "🥲"), ("smirk", "😏"), ("soccerball", "⚽"), ("stareyes", "🤩"),
+    ("stone", "🗿"), ("sun", "🌞"), ("surprised", "😮"), ("swear", "🤬"), ("sweatgrinning", "😅"), ("teapot", "🫖"),
+    ("think", "🤔"), ("tmi", "🤫"), ("tongueout", "😋"), ("upsidedownface", "🙃"), ("wink", "😉"),
+    ("woman_climbing", "🧗‍♀️"), ("yes", "👍"),
+];
+
+/// Emoji for a reaction key (also an inline emoji's `itemid`). Teams uses classic names
+/// (`like`, `launch`…), code points in hex followed by a name (`2795_heavyplussign`,
+/// `1f469_200d_1f4bb_womantechnologist`), a `-toneN` skin-tone suffix on either, and
+/// `name;{ams id}` for the organisation's custom emoji. Unknown keys become `:name:`.
 pub fn reaction_emoji(key: &str) -> String {
-    if let Some((_, e)) = QUICK_REACTIONS.iter().find(|(k, _)| *k == key) {
-        return (*e).to_string();
+    // Custom emoji are images on AMS; their name is the best text we have.
+    if let Some((name, _)) = key.split_once(';') {
+        return format!(":{name}:");
     }
-    let emoji: String = key
+    let name = key;
+    let (base, tone) = match name.rsplit_once("-tone") {
+        Some((base, n)) => (base, n.parse::<u32>().ok().filter(|n| (1..=5).contains(n))),
+        None => (name, None),
+    };
+    let tone = tone.and_then(|n| char::from_u32(0x1f3fa + n)).map(String::from).unwrap_or_default();
+    if let Some((_, e)) = NAMED_EMOJI.iter().find(|(k, _)| *k == base) {
+        return format!("{e}{tone}");
+    }
+    let emoji: String = base
         .split('_')
         .map_while(|part| u32::from_str_radix(part, 16).ok().filter(|_| part.len() >= 2).and_then(char::from_u32))
         .collect();
-    if emoji.is_empty() { key.to_string() } else { emoji }
+    if emoji.is_empty() { format!(":{name}:") } else { format!("{emoji}{tone}") }
 }
 
 impl Message {
@@ -628,7 +662,16 @@ mod tests {
         assert_eq!(reaction_emoji("like"), "👍");
         assert_eq!(reaction_emoji("2795_heavyplussign"), "➕");
         assert_eq!(reaction_emoji("1f469_200d_1f4bb_womantechnologist"), "👩‍💻");
-        assert_eq!(reaction_emoji("smilebaby"), "smilebaby");
+        assert_eq!(reaction_emoji("smilebaby"), "👶");
+        assert_eq!(reaction_emoji("launch"), "🚀");
+        assert_eq!(reaction_emoji("cwl"), "😂");
+        assert_eq!(reaction_emoji("yes-tone2"), "👍🏼");
+        assert_eq!(reaction_emoji("1f932_palmsuptogether-tone2"), "🤲🏼");
+        assert_eq!(reaction_emoji("korial;0-nde-d4-1914b1a854236026812bf529b27fcc62"), ":korial:");
+        assert_eq!(reaction_emoji("yes;0-nde-d1-d4fc5c794857f2db91c25ef1a2f9bb15"), ":yes:");
+        assert_eq!(reaction_emoji("brandnewkey"), ":brandnewkey:");
+        // Every named key maps to an emoji, never back to text.
+        assert!(NAMED_EMOJI.iter().all(|(k, e)| !e.is_empty() && !e.is_ascii() && reaction_emoji(k) == *e));
     }
 
     #[test]
