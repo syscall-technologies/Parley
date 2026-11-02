@@ -73,6 +73,26 @@ struct Row {
     expand: Option<(String, usize)>,
 }
 
+/// Parsed message bodies by message id, so rebuilding rows after a push doesn't
+/// re-parse the whole window: (version, content, display).
+#[derive(Default)]
+struct Displays(HashMap<String, (Option<String>, String, Display)>);
+
+impl Displays {
+    fn get(&mut self, m: &Message) -> Display {
+        if let Some((version, content, display)) = self.0.get(&m.id)
+            && *version == m.version
+            && *content == m.content
+            && !m.is_deleted()
+        {
+            return display.clone();
+        }
+        let display = richtext::display(m);
+        self.0.insert(m.id.clone(), (m.version.clone(), m.content.clone(), display.clone()));
+        display
+    }
+}
+
 /// Collapsed threads show this many of their latest replies (like Teams).
 const VISIBLE_REPLIES: usize = 2;
 
@@ -84,6 +104,7 @@ pub struct ConversationView {
     members: Vec<(String, String)>,
     messages: Vec<Message>,
     rows: Vec<Row>,
+    displays: Displays,
     list: ListState,
     limit: u32,
     loading_older: bool,
@@ -143,6 +164,7 @@ impl ConversationView {
             members,
             messages: Vec::new(),
             rows: Vec::new(),
+            displays: Displays::default(),
             list,
             limit: VISIBLE_MESSAGES,
             loading_older: false,
@@ -317,12 +339,35 @@ impl ConversationView {
         .detach();
     }
 
-    /// `reset` clears the scroll anchor; with bottom alignment the list then
-    /// follows the newest message, re-measuring rows as they grow.
+    /// The first load (and a jump) resets the list, which then follows the newest message.
+    /// Later only the rows that changed are spliced in, so the scroll position and the
+    /// measured heights of the other rows are kept.
     fn set_messages(&mut self, messages: Vec<Message>) {
-        self.messages = messages;
+        let old_messages = std::mem::replace(&mut self.messages, messages);
+        let old_rows = std::mem::take(&mut self.rows);
         self.rebuild_rows();
-        self.list.reset(self.rows.len());
+        if old_rows.is_empty() || self.anchor.is_some() {
+            self.list.reset(self.rows.len());
+        } else {
+            let at_end = self.list.is_scrolled_to_end() != Some(false);
+            let (new_messages, new_rows) = (&self.messages, &self.rows);
+            // The window slides when it's full: rows of messages that left it go first.
+            let gone = old_rows.iter().take_while(|r| !new_messages.iter().any(|m| m.id == old_messages[r.msg].id)).count();
+            if gone > 0 {
+                self.list.splice(0..gone, 0);
+            }
+            let old_rows = &old_rows[gone..];
+            let same = |i: usize, j: usize| {
+                old_messages[old_rows[i].msg].id == new_messages[new_rows[j].msg].id && same_row(&old_rows[i], &new_rows[j])
+            };
+            let (range, count) = splice_range(old_rows.len(), new_rows.len(), same);
+            if !range.is_empty() || count > 0 {
+                self.list.splice(range, count);
+            }
+            if at_end {
+                self.list.scroll_to_end();
+            }
+        }
         if let Some(id) = self.anchor.clone() {
             self.reveal(&id);
         }
@@ -392,9 +437,9 @@ impl ConversationView {
 
     fn rebuild_rows(&mut self) {
         self.rows = if self.is_channel {
-            thread_rows(&self.messages, &self.backend.me, &self.expanded)
+            thread_rows(&self.messages, &self.backend.me, &self.expanded, &mut self.displays)
         } else {
-            chat_rows(&self.messages, &self.backend.me)
+            chat_rows(&self.messages, &self.backend.me, &mut self.displays)
         };
         self.hovered = None;
     }
@@ -875,12 +920,27 @@ fn receipt_due(messages: &[Message], me: &str, last_read: Option<&str>, window_a
     due.then(|| newest.clone())
 }
 
+/// Rows equal except for their index into the message window (which shifts as it slides).
+fn same_row(a: &Row, b: &Row) -> bool {
+    (&a.sender, &a.sender_mri, a.mine, &a.time, a.show_header, &a.display, a.edited, &a.reactions, a.thread_reply, a.thread_root, &a.expand)
+        == (&b.sender, &b.sender_mri, b.mine, &b.time, b.show_header, &b.display, b.edited, &b.reactions, b.thread_reply, b.thread_root, &b.expand)
+}
+
+/// The smallest list splice turning `old_len` rows into `new_len`: the old range to
+/// replace and how many new rows go there. `same(i, j)` compares old row i to new row j.
+fn splice_range(old_len: usize, new_len: usize, same: impl Fn(usize, usize) -> bool) -> (std::ops::Range<usize>, usize) {
+    let prefix = (0..old_len.min(new_len)).take_while(|&i| same(i, i)).count();
+    let max_suffix = old_len.min(new_len) - prefix;
+    let suffix = (0..max_suffix).take_while(|&k| same(old_len - 1 - k, new_len - 1 - k)).count();
+    (prefix..old_len - suffix, new_len - prefix - suffix)
+}
+
 fn find_message<'a>(messages: &'a [Message], id: &str) -> Option<&'a Message> {
     messages.iter().rev().find(|m| m.id == id)
 }
 
-fn row_for(m: &Message, msg: usize, me: &str, show_header: bool) -> Row {
-    let display = richtext::display(m);
+fn row_for(m: &Message, msg: usize, me: &str, show_header: bool, displays: &mut Displays) -> Row {
+    let display = displays.get(m);
     Row {
         msg,
         sender: m.display_name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "Unknown".into()).into(),
@@ -898,7 +958,7 @@ fn row_for(m: &Message, msg: usize, me: &str, show_header: bool) -> Row {
 }
 
 /// Chats: chronological, consecutive messages from one sender grouped under one header.
-fn chat_rows(messages: &[Message], me: &str) -> Vec<Row> {
+fn chat_rows(messages: &[Message], me: &str, displays: &mut Displays) -> Vec<Row> {
     let mut out = Vec::with_capacity(messages.len());
     let mut prev: Option<(&str, i64, bool)> = None;
     for (i, m) in messages.iter().enumerate() {
@@ -907,7 +967,7 @@ fn chat_rows(messages: &[Message], me: &str) -> Vec<Row> {
             Some((p, t, was_notice)) => was_notice || p != m.sender_mri() || at - t > GROUP_WINDOW_MS,
             None => true,
         };
-        let row = row_for(m, i, me, show_header);
+        let row = row_for(m, i, me, show_header, displays);
         prev = Some((m.sender_mri(), at, matches!(row.display, Display::Notice(_))));
         out.push(row);
     }
@@ -916,7 +976,7 @@ fn chat_rows(messages: &[Message], me: &str) -> Vec<Row> {
 
 /// Channels: each post followed by its replies (indented), threads ordered by the post's time.
 /// Threads not in `expanded` show only their latest replies, behind a "Show N earlier" link.
-fn thread_rows(messages: &[Message], me: &str, expanded: &std::collections::HashSet<String>) -> Vec<Row> {
+fn thread_rows(messages: &[Message], me: &str, expanded: &std::collections::HashSet<String>, displays: &mut Displays) -> Vec<Row> {
     let mut threads: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut order: Vec<&str> = Vec::new();
     for (i, m) in messages.iter().enumerate() {
@@ -943,7 +1003,7 @@ fn thread_rows(messages: &[Message], me: &str, expanded: &std::collections::Hash
                 skipped += 1;
                 if skipped == hide {
                     let anchor = out.last().map(|r: &Row| r.msg).unwrap_or(i);
-                    let mut row = row_for(m, anchor, me, false);
+                    let mut row = row_for(m, anchor, me, false, displays);
                     row.expand = Some((root.to_string(), hide));
                     out.push(row);
                     prev = None;
@@ -951,7 +1011,7 @@ fn thread_rows(messages: &[Message], me: &str, expanded: &std::collections::Hash
                 continue;
             }
             let show_header = is_root || prev != Some(m.sender_mri());
-            let mut row = row_for(m, i, me, show_header);
+            let mut row = row_for(m, i, me, show_header, displays);
             row.thread_reply = !is_root;
             row.thread_root = is_root;
             prev = Some(m.sender_mri());
@@ -1043,6 +1103,15 @@ mod tests {
         assert_eq!(receipt_due(&messages, "me", None, true).map(|m| m.id), Some("2".into()));
         assert!(receipt_due(&messages, "me", Some("2"), true).is_none(), "sent once");
         assert!(receipt_due(&messages[..1], "me", None, true).is_none(), "our own message");
+    }
+
+    #[test]
+    fn only_changed_rows_are_spliced() {
+        let diff = |old: &[&str], new: &[&str]| splice_range(old.len(), new.len(), |i, j| old[i] == new[j]);
+        assert_eq!(diff(&["a", "b", "c"], &["a", "b", "c", "d"]), (3..3, 1), "new message appended");
+        assert_eq!(diff(&["b", "c"], &["b", "c", "d"]), (2..2, 1), "window slid (\"a\" already removed)");
+        assert_eq!(diff(&["a", "b", "c"], &["a", "B", "c"]), (1..2, 1), "reaction on b");
+        assert_eq!(diff(&["a", "b"], &["a", "b"]), (2..2, 0), "nothing changed");
     }
 
     /// A menu opened on "b"; a new message arrives and the window keeps the newest 3.
