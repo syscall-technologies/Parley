@@ -112,8 +112,9 @@ pub enum Action {
 
 /// Real-time changes for the UI, after the cache has been updated.
 pub enum UiEvent {
-    /// A message was added, edited or deleted (already stored).
-    Message { conv: String, message: Message },
+    /// A message was added, edited, reacted to or deleted (already stored).
+    /// `new`: a new message (`NewMessage` push); updates come as `MessageUpdate`.
+    Message { conv: String, message: Message, new: bool },
     /// Someone is typing (`None` = stopped).
     Typing { conv: String, who: Option<String> },
     /// Pushes may have been missed or a chat appeared/changed: resync over REST.
@@ -653,7 +654,7 @@ async fn handle_push(store: &Mutex<Store>, push: trouter::Push) -> Option<UiEven
                     if let Err(e) = store.lock().unwrap().upsert_messages(&conv, std::slice::from_ref(&message)) {
                         log::warn!("store push: {e}");
                     }
-                    Some(UiEvent::Message { conv, message })
+                    Some(UiEvent::Message { conv, message, new: push.resource_type == "NewMessage" })
                 }
             }
         }
@@ -957,6 +958,24 @@ mod tests {
 
     fn folders(json: &str) -> ConversationFolders {
         serde_json::from_str(json).unwrap()
+    }
+
+    /// Reactions and edits arrive as `MessageUpdate` (checked live): not new messages.
+    #[test]
+    fn only_new_message_pushes_count_as_new() {
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let push = |kind: &str| trouter::Push {
+            path: "/messaging".into(),
+            body: serde_json::json!({"resourceType": kind, "resourceLink": "https://x/v1/users/ME/conversations/19:c@thread.v2/messages/5",
+                "resource": {"id": "5", "messagetype": "RichText/Html", "content": "old text", "properties": {"emotions": []}}}),
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for (kind, expect) in [("NewMessage", true), ("MessageUpdate", false)] {
+            match rt.block_on(handle_push(&store, push(kind))) {
+                Some(UiEvent::Message { conv, new, .. }) => assert_eq!((conv.as_str(), new), ("19:c@thread.v2", expect)),
+                _ => panic!("{kind}: no message event"),
+            }
+        }
     }
 
     #[test]

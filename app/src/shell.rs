@@ -1164,14 +1164,15 @@ impl Shell {
             UiEvent::Message { conv, .. } if conv == activity::FEED => {
                 self.set_activities(&backend.cached_window(activity::FEED, 100));
             }
-            UiEvent::Message { conv, message } => {
+            UiEvent::Message { conv, message, new } => {
                 let open = self.conversation.as_ref().filter(|c| c.read(cx).conv() == conv).cloned();
                 if let Some(view) = &open {
                     view.update(cx, |view, cx| view.reload(cx));
                 }
                 let mine = message.sender_mri().ends_with(&backend.me);
-                let is_new = message.properties.get("edittime").is_none();
                 match self.chats.iter().position(|r| r.id == conv) {
+                    // A reaction, edit or delete: the chat keeps its place, preview and read state.
+                    Some(_) if !new => {}
                     Some(ix) => {
                         let mut row = self.chats.remove(ix);
                         let real = !message.is_deleted() && !message.message_type.starts_with("ThreadActivity");
@@ -1188,7 +1189,7 @@ impl Shell {
                             .is_some_and(|m| m.to_string().contains(&backend.me));
                         let wanted = self.settings.notifications
                             && (!self.settings.notify_mentions_only || row.partner.is_some() || mentioned);
-                        if real && is_new && !mine && !row.muted && !looking && !dnd && wanted {
+                        if real && !mine && !row.muted && !looking && !dnd && wanted {
                             let sender = message.display_name.clone().unwrap_or_default();
                             let title = if row.partner.is_some() || sender.is_empty() { row.name.to_string() } else { format!("{sender} in {}", row.name) };
                             cx.show_system_notification(SystemNotification {
@@ -1205,7 +1206,7 @@ impl Shell {
                     }
                     // Unknown conversation: a new chat. Channels live in the Teams tab and
                     // `48:*` pseudo-conversations (notes, saved…) aren't chats.
-                    None if !conv.ends_with("@thread.tacv2") && !conv.starts_with("48:") => self.sync(cx),
+                    None if new && !conv.ends_with("@thread.tacv2") && !conv.starts_with("48:") => self.sync(cx),
                     None => {}
                 }
             }

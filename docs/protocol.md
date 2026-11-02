@@ -137,6 +137,7 @@ Activity read state (`captures/teams5.har`, checked live):
 5. Pushes arrive as `3:::{"id":…,"method":"POST","url":"/v4/f/…/messaging","headers":{…},"body":"<json>"}`.
    - Acknowledge with `3:::{"id":…,"status":200,"headers":{"MS-CV":…,"trouter-request":…,"trouter-client":"{\"cd\":1}"},"body":""}`.
    - The body is `{"time","type":"EventMessage","resourceType":"NewMessage"|"MessageUpdate"|"ConversationUpdate"|"ThreadUpdate"|"CustomUserProperties"|…,"resourceLink","resource":{…}}`.
+   - Verified live 2026-11-02 (`probe listen` while acting in `48:notes`): a new message comes as `NewMessage`; a reaction, an edit and a delete each come as `MessageUpdate` carrying the full message. Only `NewMessage` should notify, move the chat up or mark it unread.
    - For messages, `resource` is the message as chatsvc returns it, plus `conversationLink`.
    - Typing indicators are `NewMessage` events with `messagetype` `Control/Typing` or `Control/ClearTyping`.
 6. Ping: `5:N+::{"name":"ping"}`; the server replies `6:::N+["pong"]`. Activity: `5:N+::{"name":"user.activity","args":[{"state":"active","cv":…}]}`.
