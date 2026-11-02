@@ -417,6 +417,44 @@ impl Shell {
             });
         }
         self.state = State::Ready(backend);
+        // Dev aid for screenshots without Accessibility access: real input events through gpui,
+        // e.g. `MSTEAMS_DEBUG_CLICKS="wait:12;move:400,300;right:400,300;key:escape"` (points from the
+        // top-left of the content, under the 28 pt title bar; steps are 1.5 s apart after sign-in).
+        if let Ok(spec) = std::env::var("MSTEAMS_DEBUG_CLICKS") {
+            let spec: &'static str = spec.leak(); // `Keystroke::parse` wants 'static; read once
+            cx.spawn(async move |_, cx| {
+                for step in spec.split(';').map(str::trim) {
+                    let (kind, arg) = step.split_once(':').unwrap_or((step, ""));
+                    let point = arg.split_once(',').and_then(|(x, y)| Some(gpui::point(px(x.parse().ok()?), px(y.parse().ok()?))));
+                    let wait = if kind == "wait" { arg.parse().unwrap_or(1.) } else { 1.5 };
+                    cx.background_executor().timer(Duration::from_secs_f32(wait)).await;
+                    let inputs: Vec<gpui::PlatformInput> = match (kind, point) {
+                        ("move", Some(position)) => vec![gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position, ..Default::default() })],
+                        ("left" | "right", Some(position)) => {
+                            let button = if kind == "left" { gpui::MouseButton::Left } else { gpui::MouseButton::Right };
+                            vec![
+                                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position, ..Default::default() }),
+                                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button, position, click_count: 1, ..Default::default() }),
+                                gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button, position, click_count: 1, ..Default::default() }),
+                            ]
+                        }
+                        ("key", _) => gpui::Keystroke::parse(arg)
+                            .map(|keystroke| vec![gpui::PlatformInput::KeyDown(gpui::KeyDownEvent { keystroke, is_held: false, prefer_character_input: false })])
+                            .unwrap_or_default(),
+                        _ => Vec::new(),
+                    };
+                    let _ = cx.update(|cx| {
+                        let Some(window) = cx.windows().first().cloned() else { return };
+                        let _ = window.update(cx, |_, window, cx| {
+                            for input in inputs {
+                                window.dispatch_event(input, cx);
+                            }
+                        });
+                    });
+                }
+            })
+            .detach();
+        }
         // Dev aid for screenshots/tests: open the n-th chat, a conversation id, `tab:<name>`,
         // `jump:<query>` (first message hit), `suggest:<query>` (results + dropdown) or `activity:<n>`.
         if let Ok(target) = std::env::var("MSTEAMS_DEBUG_OPEN") {
