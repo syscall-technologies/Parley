@@ -13,6 +13,8 @@ const BRAND_DARK: u32 = 0x7f85f5;
 pub struct Palette {
     /// Conversation background; messages sit on it as bubbles.
     pub chat_bg: Hsla,
+    /// Chat/Activity list pane, between the rail and the conversation (lighter than the rail in light).
+    pub list_pane: Hsla,
     pub own_bubble: Hsla,
     pub other_bubble: Hsla,
     /// Channel thread cards (a post and its replies) and their border and dividers.
@@ -31,6 +33,7 @@ pub fn palette(cx: &App) -> Palette {
     if Theme::global(cx).is_dark() {
         Palette {
             chat_bg: color(0x1f1f1f),
+            list_pane: color(0x141414),
             own_bubble: color(0x2f2f4a),
             other_bubble: color(0x2d2d2d),
             card: color(0x292929),
@@ -39,7 +42,8 @@ pub fn palette(cx: &App) -> Palette {
         }
     } else {
         Palette {
-            chat_bg: color(0xf5f5f5),
+            chat_bg: color(0xfafafa),
+            list_pane: color(0xf5f5f5),
             own_bubble: color(0xe8ebfa),
             other_bubble: color(0xffffff),
             card: color(0xffffff),
@@ -79,6 +83,8 @@ pub fn apply(pref: ThemePref, window: Option<&mut Window>, cx: &mut App) {
             theme.list_hover = color(0x262626);
         } else {
             theme.sidebar = color(0xebebeb);
+            // The default divider (#e5e5e5) vanishes against the rail and list pane.
+            theme.border = color(0xe0e0e0);
             theme.list_active = color(0xffffff);
             theme.list_hover = color(0xfafafa);
         }

@@ -107,6 +107,12 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-02: Light theme separates the window areas, like Teams (Boss request)
+
+- Bug: in light mode the top bar, rail and chat list were all `#ebebeb`, the conversation was `#f5f5f5`, and the default divider (`#e5e5e5`) was barely visible against them, so the areas blended together.
+- The new `Palette::list_pane` gives the Chat/Activity list its own surface: `#f5f5f5` in light, and `#141414` in dark (same as before). The rail and top bar stay `#ebebeb`, the conversation body (`chat_bg`) is now `#fafafa` under its white header, and the light `theme.border` is `#e0e0e0`, so the existing 1px dividers between panes and under the headers show. The dark palette is unchanged.
+- Verified: private-instance screenshots in light (chat with an open conversation, Activity, calendar, settings) and dark (chat, unchanged), in `target/tmp/lightsep/` (gitignored). `cargo test --workspace` and `cargo build -p msteams` are clean. Not checked: the search results page (it uses the same pane chrome).
+
 ## 2026-11-02: Search-term marks readable in dark theme
 
 - Bug: after jumping to a message from search, the `<mark>`ed terms had gpui-base's fixed light-yellow background (`#fef08a`) under the white dark-theme text, so they were unreadable.

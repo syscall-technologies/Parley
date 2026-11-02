@@ -2124,7 +2124,7 @@ impl Shell {
             .h_full()
             .flex()
             .flex_col()
-            .bg(theme.sidebar)
+            .bg(theme::palette(cx).list_pane)
             .border_r_1()
             .border_color(theme.border)
             .child(header)
