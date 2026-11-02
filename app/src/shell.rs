@@ -136,6 +136,8 @@ pub struct Shell {
     show_settings: bool,
     /// Activity feed, newest first.
     activities: Vec<Activity>,
+    /// Items that arrived before this (ms) are read: Teams' "Mark all as read".
+    activity_read_before: i64,
     activity_filter: ActivityFilter,
     /// Text filter (search icon in the Activity header).
     activity_search: Option<Entity<InputState>>,
@@ -201,6 +203,7 @@ impl Shell {
             settings: Settings::default(),
             show_settings: false,
             activities: Vec::new(),
+            activity_read_before: 0,
             activity_filter: ActivityFilter::All,
             activity_search: None,
             activity_query: String::new(),
@@ -353,7 +356,11 @@ impl Shell {
         let Some(backend) = self.backend() else { return };
         self.set_activities(&backend.cached_window(activity::FEED, 100));
         let task = backend.sync_messages(activity::FEED.to_string(), 100);
+        let read_before = backend.activity_read_before();
         cx.spawn(async move |this, cx| {
+            if let Ok(Some(ms)) = read_before.await {
+                let _ = this.update(cx, |shell, _| shell.activity_read_before = ms);
+            }
             if let Ok(Ok(messages)) = task.await {
                 let _ = this.update(cx, |shell, cx| {
                     shell.set_activities(&messages);
@@ -366,6 +373,9 @@ impl Shell {
 
     fn set_activities(&mut self, messages: &[teams_core::chat::Message]) {
         let mut list: Vec<Activity> = messages.iter().filter_map(Activity::from_message).collect();
+        for a in &mut list {
+            a.is_read |= a.at_ms < self.activity_read_before;
+        }
         list.sort_by(|a, b| b.at_ms.cmp(&a.at_ms));
         self.activities = list;
         self.rebuild_activity();
@@ -394,6 +404,9 @@ impl Shell {
     }
 
     fn mark_all_activity_read(&mut self, cx: &mut Context<Self>) {
+        self.activity_read_before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
         for a in &mut self.activities {
             a.is_read = true;
         }
@@ -437,6 +450,12 @@ impl Shell {
     }
 
     fn open_activity(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(a) = self.activities.get(ix) else { return };
+        if !a.is_read {
+            if let Some(b) = self.backend() {
+                b.mark_activity_item_read(a.id.clone());
+            }
+        }
         let Some(a) = self.activities.get_mut(ix) else { return };
         a.is_read = true;
         let a = a.clone();

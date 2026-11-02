@@ -194,6 +194,10 @@ impl Backend {
     pub fn mark_activity_read(&self) {
         let (session, store) = (self.session.clone(), self.store.clone());
         self.spawn(async move {
+            // Like Teams: the "0;now;0" bookmark is what marks every item read.
+            if let Err(e) = chat::clear_unread_bookmark(&session, teams_core::activity::FEED).await {
+                log::warn!("mark activity read: {e}");
+            }
             let newest = store.lock().unwrap().messages(teams_core::activity::FEED, 1).ok().and_then(|mut m| m.pop());
             if let Some(mut m) = newest {
                 m.conversation_id = teams_core::activity::FEED.to_string();
@@ -202,6 +206,33 @@ impl Backend {
                 }
             }
         });
+    }
+
+    /// Marks one activity item read on the server and in the cache.
+    pub fn mark_activity_item_read(&self, id: String) {
+        let (session, store) = (self.session.clone(), self.store.clone());
+        self.spawn(async move {
+            let feed = teams_core::activity::FEED;
+            if let Err(e) = chat::set_message_read(&session, feed, &id).await {
+                log::warn!("mark activity item read: {e}");
+                return;
+            }
+            let mut store = store.lock().unwrap();
+            let cached = store.messages(feed, 200).ok().and_then(|ms| ms.into_iter().find(|m| m.id == id));
+            if let Some(mut m) = cached {
+                m.properties["isread"] = "true".into();
+                let _ = store.upsert_messages(feed, &[m]);
+            }
+        });
+    }
+
+    /// Items that arrived before this time are read (the feed's mark-all bookmark).
+    pub fn activity_read_before(&self) -> JoinHandle<Option<i64>> {
+        let session = self.session.clone();
+        self.spawn(async move {
+            let props = chat::conversation_properties(&session, teams_core::activity::FEED).await.ok()?;
+            teams_core::activity::read_before_ms(&props)
+        })
     }
 
     /// Fire-and-forget read receipt up to `message`.

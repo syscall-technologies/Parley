@@ -95,6 +95,13 @@ Other endpoints seen: `PUT me/endpoints/`, `POST presence/getpresence/`, `POST p
 ## Pseudo-conversations (feeds)
 `48:notifications` (activity), `48:mentions`, `48:calllogs`, `48:saved`, `48:starred`, `48:threads`, `48:annotations`, `48:notes`, `48:tagmentions`. Read them with `GET .../conversations/{id}/messages`.
 
+Activity read state (`captures/teams5.har`, checked live):
+- Each feed item has `properties.isread` (`true`/`false`, sometimes as a string).
+- Opening one item: `PUT .../conversations/48:notifications/messages/{id}/properties?name=isread` with `{"isread":"true"}`.
+- Opening the Activity tab: `PUT .../conversations/48:notifications/properties?name=consumptionhorizon` with `{newestId};{now};{clientMessageId}`.
+- **Mark all as read** does not touch the items' `isread`. It sends `consumptionHorizonBookmark = "0;{now};0"`, then the consumption horizon. Items that arrived before that bookmark time count as read: after a web mark-all, 101 items still had `isread=false`.
+- The bookmark is read back with `GET .../conversations/48:notifications?view=msnp24Equivalent` → `properties.consumptionHorizonBookmark`.
+
 ## Sidebar (CSA)
 - Request: `GET {regionGtms.chatSvcAggAfd}/api/v3/teams/users/me?isPrefetch=false&enableMembershipSummary=true`
 - Headers: `Authorization: Bearer <chatsvcagg token>`, `x-skypetoken`.

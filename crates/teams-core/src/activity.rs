@@ -134,9 +134,28 @@ impl Activity {
     }
 }
 
+/// Teams' "Mark all as read" sets the feed's `consumptionHorizonBookmark` to `0;{ms};0`
+/// without touching each item's `isread`: items that arrived before `ms` count as read.
+pub fn read_before_ms(feed_properties: &Value) -> Option<i64> {
+    let bookmark = feed_properties.get("consumptionHorizonBookmark")?.as_str()?;
+    match bookmark.split(';').collect::<Vec<_>>()[..] {
+        ["0", ms, _] => ms.parse().ok(),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mark_all_bookmark() {
+        let p = serde_json::json!({"consumptionHorizonBookmark": "0;1793640303626;0", "consumptionhorizon": "1;2;3"});
+        assert_eq!(read_before_ms(&p), Some(1793640303626));
+        // A "mark as unread" bookmark points at a message: not a mark-all.
+        assert_eq!(read_before_ms(&serde_json::json!({"consumptionHorizonBookmark": "17;18;19"})), None);
+        assert_eq!(read_before_ms(&serde_json::json!({})), None);
+    }
 
     fn msg(activity: Value, isread: Value) -> Message {
         Message {

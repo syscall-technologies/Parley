@@ -439,6 +439,41 @@ pub async fn clear_unread_bookmark(session: &Session, conversation_id: &str) -> 
     put_property(session, conversation_id, "consumptionHorizonBookmark", format!("0;{};0", now_ms()).into()).await
 }
 
+/// Marks one message read (`isread`, used by the activity feed).
+pub async fn set_message_read(session: &Session, conversation_id: &str, message_id: &str) -> Result<()> {
+    let (base, token) = chat_base(session).await?;
+    let resp = session
+        .http()
+        .put(format!(
+            "{base}/v1/users/ME/conversations/{}/messages/{message_id}/properties?name=isread",
+            encode(conversation_id)
+        ))
+        .header("Authentication", format!("skypetoken={token}"))
+        .header("behavioroverride", "redirectAs404")
+        .json(&serde_json::json!({"isread": "true"}))
+        .send()
+        .await?;
+    check(resp, "chatsvc set isread").await
+}
+
+/// A conversation's own properties (horizon, bookmark, …).
+pub async fn conversation_properties(session: &Session, conversation_id: &str) -> Result<serde_json::Value> {
+    let (base, token) = chat_base(session).await?;
+    let resp = session
+        .http()
+        .get(format!("{base}/v1/users/ME/conversations/{}?view=msnp24Equivalent", encode(conversation_id)))
+        .header("Authentication", format!("skypetoken={token}"))
+        .header("behavioroverride", "redirectAs404")
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(Error::Status("chatsvc conversation", status.as_u16(), resp.text().await?));
+    }
+    let mut conv: serde_json::Value = resp.json().await?;
+    Ok(conv["properties"].take())
+}
+
 /// "Mark all as read": one consumption horizon per (conversation, newest message).
 pub async fn mark_all_read(session: &Session, newest: &[(String, Message)]) -> Result<()> {
     let (base, token) = chat_base(session).await?;

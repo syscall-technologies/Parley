@@ -10,7 +10,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - **M5** (compose) is implemented, with its API verified live; the UI click-through is deferred.
   - **M7** (non-call features) is about two-thirds done.
 - **Phases 2 and 3** (meetings and screenshare, then Linux and Windows) haven't started.
-- 52 tests pass (`cargo test`). The working tree is committed. The full history is in `git log` and the dated entries below.
+- 53 tests pass (`cargo test`). The working tree is committed. The full history is in `git log` and the dated entries below.
 
 ### What works today, against Boss's real tenant
 - **Sign-in and session:**
@@ -51,9 +51,9 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - Santa: `AllowedPathRegex` for this repo's `target/` (edited profile `~/Downloads/santa_standalone.msteams-rework.mobileconfig`).
 
 ### Open questions for Boss
-- In `teams3.har`, a chat had `unpinnedTime` + `historyHiddenTime` set together. Was that **Hide** or **Delete chat**? Not implemented until confirmed.
-- Does **Mark all as read** in the Activity tab also clear the badge in official Teams? Not yet confirmed.
-- Images 18–22 sent in the last messages were Grafana screenshots. If anything still looks cramped, or the error came back, please resend (the error now has a Copy button).
+- Resolved 2026-11-02: hide/delete chat (`unpinnedTime` + `historyHiddenTime`) is dropped; Boss doesn't remember what it was. Not implemented.
+- Resolved 2026-11-02: **Mark all as read** in Activity also clears the badge in official Teams (confirmed by Boss).
+- Resolved 2026-11-02: the Grafana screenshots were sent by mistake; ignore them.
 
 ### Pending click-through checks
 These are listed in `plan.md` under "Deferred checks":
@@ -95,6 +95,17 @@ These are listed in `plan.md` under "Deferred checks":
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-02: Activity read state persists
+
+- Bug (Boss): the Activity badge came back after restarting the app. Opening an item only changed local state, and Mark all as read sent a horizon that Teams doesn't use for item read state.
+- `captures/teams5.har` (click two items, then Mark all as read) showed the real requests; written up in `docs/protocol.md`.
+- Fix:
+  - Opening an item sends `isread=true` for it (`chat::set_message_read`) and updates the cached copy.
+  - Mark all as read also sends `consumptionHorizonBookmark = "0;now;0"`, as Teams does.
+  - On load, the feed's bookmark is fetched (`chat::conversation_properties`, `activity::read_before_ms`); items older than it count as read.
+- Boss confirmed that Mark all as read clears the badge in official Teams, and after the fix nothing shows unread on restart.
+- Known gap: an item read on another device stays unread here until the cache refetches it, because incremental sync only fetches newer items.
 
 ## 2026-10-30 (night 10): search layout, Activity filters, closable errors, section version fix
 
