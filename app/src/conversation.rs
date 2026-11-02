@@ -6,10 +6,12 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 use gpui::{
-    AnyElement, Context, ElementId, Entity, EventEmitter, FontWeight, ListAlignment, ListOffset, ListState, SharedString,
-    Window, div, img, list, prelude::*, px,
+    Anchor, AnyElement, Context, ElementId, Entity, EventEmitter, FontWeight, ListAlignment, ListOffset, ListState,
+    SharedString, WeakEntity, Window, div, img, list, prelude::*, px,
 };
-use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_component::popover::Popover;
 use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Icon, IconName, Sizable};
@@ -19,6 +21,7 @@ use teams_core::richtext::{self, Display, ImagePreview};
 
 use crate::backend::{Action, Backend, VISIBLE_MESSAGES};
 use crate::composer::{Composer, Sent};
+use crate::emoji_picker::{EmojiPicker, Picked};
 use crate::settings::MessageLayout;
 use crate::theme;
 
@@ -163,6 +166,13 @@ pub struct ConversationView {
     viewer: Option<String>,
     /// Message whose "add reaction" choices are open.
     reacting: Option<String>,
+    /// Hover bar's "More reactions" picker: (message id, picker).
+    emoji_picker: Option<(String, Entity<EmojiPicker>)>,
+    /// Message whose hover bar "…" menu is open (its bar stays up meanwhile).
+    bar_menu: Option<String>,
+    /// Dev aid for screenshots: `MSTEAMS_DEBUG_EMOJI=bar|react[:query]|compose[:query]` shows
+    /// the hover bar on the newest message, or a picker, once messages are in.
+    debug_emoji: Option<String>,
     /// Layout the rows were last drawn with; a change re-measures them.
     layout: MessageLayout,
 }
@@ -220,6 +230,9 @@ impl ConversationView {
             marked: None,
             viewer: None,
             reacting: None,
+            emoji_picker: None,
+            bar_menu: None,
+            debug_emoji: std::env::var("MSTEAMS_DEBUG_EMOJI").ok(),
             layout: MessageLayout::default(),
         };
         view.set_messages(backend.cached_messages(&conv));
@@ -727,12 +740,17 @@ impl ConversationView {
             return self.card_frame(link, card, None, cx);
         }
         let deleted = matches!(row.display, Display::Deleted);
-        let toolbar = (self.hovered == Some(ix) && !deleted && !matches!(row.display, Display::Notice(_)))
-            .then(|| self.render_toolbar(self.messages[row.msg].id.clone().into(), cx).into_any_element());
         let receipt = if row.mine { self.render_receipt(row.msg, cx) } else { None };
         let thumbnails = self.rows.get(ix).map(|r| r.images.clone()).and_then(|images| self.render_thumbnails(&images, cx));
         let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
         let Some(message) = self.messages.get(row.msg) else { return div().into_any_element() };
+        let id: SharedString = message.id.clone().into();
+        let (view, mine, can_act) = (cx.entity().downgrade(), row.mine, !deleted && !matches!(row.display, Display::Notice(_)));
+        let plain = richtext::html_to_plain(&message.content);
+        // The hover bar stays up while its picker or menu is open (the pointer is over those).
+        let bar_open = self.emoji_picker.as_ref().is_some_and(|(m, _)| *m == message.id) || self.bar_menu.as_ref() == Some(&message.id);
+        let toolbar = (can_act && (self.hovered == Some(ix) || bar_open))
+            .then(|| self.render_toolbar(id.clone(), message_menu(view.clone(), id.clone(), plain.clone(), mine), cx).into_any_element());
         let palette = theme::palette(cx);
         let theme = cx.theme();
         let card = row.card;
@@ -744,7 +762,6 @@ impl ConversationView {
             (false, _) => px(2.),
         };
         let indent = if row.thread_reply { px(REPLY_INDENT) } else { px(0.) };
-        let id: SharedString = message.id.clone().into();
         let side = if card.is_some() { px(CARD_PADDING) } else { px(24.) };
 
         let body = match &row.display {
@@ -789,8 +806,6 @@ impl ConversationView {
         };
 
         let edited = row.edited.then(|| div().text_xs().text_color(theme.muted_foreground).child("Edited"));
-        let (view, mine, can_act) = (cx.entity().downgrade(), row.mine, !deleted && !matches!(row.display, Display::Notice(_)));
-        let plain = richtext::html_to_plain(&message.content);
         let tint = match &mut self.highlight {
             Some((id, at)) if *id == message.id => highlight_alpha(at.get_or_insert_with(Instant::now).elapsed()),
             _ => None,
@@ -809,9 +824,9 @@ impl ConversationView {
         let bubble = div()
             .relative()
             .when(!teams, |d| {
-                d.max_w(px(720.))
-                    .when(card.is_none(), |d| d.px_3().py_2())
-                    .when(card.is_some(), |d| d.py(px(2.)))
+                d.when(card.is_none(), |d| d.max_w(px(720.)).px_3().py_2())
+                    // Card width, so the hover bar sits at the card's top-right like Teams.
+                    .when(card.is_some(), |d| d.w_full().py(px(2.)))
                     .rounded(px(6.))
                     .bg(tint.map_or(bubble_bg, |a| bubble_bg.blend(theme.primary.opacity(a))))
             })
@@ -823,32 +838,7 @@ impl ConversationView {
         let bubble = if !can_act {
             bubble.into_any_element()
         } else {
-            let id = id.clone();
-            bubble
-                .context_menu(move |menu, _window, _cx| {
-                    let item = |label: &'static str, f: fn(&mut ConversationView, &str, &mut Window, &mut Context<ConversationView>)| {
-                        let (view, id) = (view.clone(), id.clone());
-                        PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                            if let Some(view) = view.upgrade() {
-                                view.update(cx, |v, cx| f(v, &id, window, cx));
-                            }
-                        })
-                    };
-                    let copy_text = plain.clone();
-                    let mut menu = menu
-                        .item(item("Reply", |v, m, w, cx| v.quote_or_reply(m, w, cx)))
-                        .item(PopupMenuItem::new("Copy text").on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()))
-                        }));
-                    if mine {
-                        menu = menu
-                            .separator()
-                            .item(item("Edit", |v, m, w, cx| v.edit(m, w, cx)))
-                            .item(item("Delete", |v, m, _, cx| v.act(m, Action::Delete, cx)));
-                    }
-                    menu
-                })
-                .into_any_element()
+            bubble.context_menu(message_menu(view.clone(), id.clone(), plain, mine)).into_any_element()
         };
 
         let reactions = (!row.reactions.is_empty()).then(|| {
@@ -1004,7 +994,7 @@ impl ConversationView {
                     .flex()
                     .flex_col()
                     .when(!teams, |d| d.gap_1())
-                    .when(teams, |d| d.flex_1())
+                    .when(teams || card.is_some(), |d| d.flex_1())
                     .min_w_0()
                     .children(header)
                     .child(bubble)
@@ -1106,36 +1096,162 @@ impl ConversationView {
         )
     }
 
-    /// Hover toolbar: quick reactions (other actions are in the right-click menu).
-    fn render_toolbar(&self, id: SharedString, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Hover bar, like Teams: quick reactions, "More reactions" (the emoji picker),
+    /// Quote, and "…" with the right-click actions.
+    fn render_toolbar(
+        &self,
+        id: SharedString,
+        menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
-        let button = |id: SharedString, label: &'static str| {
-            div().id(id).px_1().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(theme.list_hover)).child(label)
+        let button = |name: String| {
+            div()
+                .id(SharedString::from(name))
+                .size(px(32.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(|d| d.bg(theme.list_hover))
         };
-        let mut bar = div()
+        let picker = self.emoji_picker.as_ref().filter(|(m, _)| **m == *id).map(|(_, p)| p.clone());
+        let view = cx.entity().downgrade();
+        let more = Popover::new(SharedString::from(format!("more-rx-{id}")))
+            .anchor(Anchor::BottomRight)
+            .open(picker.is_some())
+            .trigger(
+                Button::new(SharedString::from(format!("more-rx-btn-{id}")))
+                    .ghost()
+                    .size(px(32.))
+                    .icon(Icon::empty().path("icons/face-slightly-smiling-plus.svg"))
+                    .tooltip("More reactions"),
+            )
+            .on_open_change({
+                let (view, id) = (view.clone(), id.clone());
+                move |open, window, cx| {
+                    _ = view.update(cx, |v, cx| {
+                        if *open {
+                            v.open_picker(&id, window, cx);
+                        } else {
+                            v.close_picker(cx);
+                        }
+                    });
+                }
+            })
+            .when_some(picker, |p, picker| p.content(move |_, _, _| picker.clone()));
+        let actions = Button::new(SharedString::from(format!("bar-more-{id}")))
+            .ghost()
+            .size(px(32.))
+            .icon(IconName::Ellipsis)
+            .tooltip("More actions")
+            .dropdown_menu_with_anchor(Anchor::TopRight, menu)
+            .on_open_change({
+                let id = id.to_string();
+                move |open, _, cx| {
+                    _ = view.update(cx, |v, cx| {
+                        v.bar_menu = open.then(|| id.clone());
+                        cx.notify();
+                    });
+                }
+            });
+        div()
             .absolute()
-            .top(px(-14.))
+            .top(px(-22.))
             .right(px(8.))
             .flex()
-            .gap_1()
-            .px_1()
-            .py(px(2.))
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
             .rounded(px(6.))
             .border_1()
             .border_color(theme.border)
             .bg(theme.background)
             .shadow_sm()
-            .text_sm();
-        for (key, emoji) in QUICK_REACTIONS {
-            bar = bar.child(
-                button(format!("q-{key}").into(), emoji)
-                    .on_click(cx.listener({
-                        let id = id.clone();
-                        move |view, _, _, cx| view.toggle_reaction(&id, key, cx)
-                    })),
-            );
+            .text_size(px(18.))
+            .children(QUICK_REACTIONS.iter().map(|&(key, emoji)| {
+                let id = id.clone();
+                button(format!("q-{key}"))
+                    .child(emoji)
+                    .on_click(cx.listener(move |view, _, _, cx| view.toggle_reaction(&id, key, cx)))
+            }))
+            .child(more)
+            .child(div().w(px(1.)).h(px(20.)).mx_1().bg(theme.border))
+            .child(
+                button("bar-quote".into())
+                    .text_size(px(20.))
+                    .tooltip(|window, cx| Tooltip::new("Quote").build(window, cx))
+                    .child("99")
+                    .on_click(cx.listener(move |view, _, window, cx| view.quote_or_reply(&id, window, cx))),
+            )
+            .child(actions)
+    }
+
+    fn open_picker(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<EmojiPicker> {
+        let picker = cx.new(|cx| EmojiPicker::new(self.backend.clone(), window, cx));
+        let message = id.to_string();
+        cx.subscribe(&picker, move |view, _, Picked(e), cx| {
+            view.close_picker(cx);
+            view.toggle_reaction(&message, e.key, cx);
+        })
+        .detach();
+        picker.read(cx).focus_handle(cx).focus(window, cx);
+        self.emoji_picker = Some((id.to_string(), picker.clone()));
+        cx.notify();
+        picker
+    }
+
+    fn open_debug_emoji(&mut self, target: &str, composer: &Entity<Composer>, window: &mut Window, cx: &mut Context<Self>) {
+        let (what, query) = target.split_once(':').unwrap_or((target, ""));
+        let Some(ix) = self.rows.iter().rposition(|r| r.expand.is_none() && matches!(r.display, Display::Html(_))) else { return };
+        // Pinned like an open "…" menu would (a real hover ends with the next mouse event).
+        self.bar_menu = Some(self.messages[self.rows[ix].msg].id.clone());
+        let picker = match what {
+            "react" => Some(self.open_picker(&self.messages[self.rows[ix].msg].id.clone(), window, cx)),
+            "compose" => Some(composer.update(cx, |c, cx| c.open_picker(window, cx))),
+            _ => None,
+        };
+        if let Some(picker) = picker {
+            picker.update(cx, |p, cx| p.set_query(query, window, cx));
         }
-        bar
+    }
+
+    fn close_picker(&mut self, cx: &mut Context<Self>) {
+        self.emoji_picker = None;
+        cx.notify();
+    }
+}
+
+/// A message's actions: the right-click menu, also behind "…" on the hover bar.
+fn message_menu(
+    view: WeakEntity<ConversationView>,
+    id: SharedString,
+    plain: String,
+    mine: bool,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _window, _cx| {
+        let item = |label: &'static str, f: fn(&mut ConversationView, &str, &mut Window, &mut Context<ConversationView>)| {
+            let (view, id) = (view.clone(), id.clone());
+            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                if let Some(view) = view.upgrade() {
+                    view.update(cx, |v, cx| f(v, &id, window, cx));
+                }
+            })
+        };
+        let copy_text = plain.clone();
+        let mut menu = menu
+            .item(item("Reply", |v, m, w, cx| v.quote_or_reply(m, w, cx)))
+            .item(PopupMenuItem::new("Copy text").on_click(move |_, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()))
+            }));
+        if mine {
+            menu = menu
+                .separator()
+                .item(item("Edit", |v, m, w, cx| v.edit(m, w, cx)))
+                .item(item("Delete", |v, m, _, cx| v.act(m, Action::Delete, cx)));
+        }
+        menu
     }
 }
 
@@ -1317,6 +1433,11 @@ pub fn format_time(ms: i64) -> String {
 impl Render for ConversationView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let composer = self.ensure_composer(window, cx);
+        if !self.rows.is_empty()
+            && let Some(target) = self.debug_emoji.take()
+        {
+            self.open_debug_emoji(&target, &composer, window, cx);
+        }
         let layout = MessageLayout::current(cx);
         if layout != self.layout {
             self.layout = layout;
