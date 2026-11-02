@@ -3,7 +3,7 @@
 //! One refresh token (FOCI) is redeemed for an access token per audience
 //! (`api.spaces.skype.com`, `chatsvcagg.teams.microsoft.com`, ...).
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -83,13 +83,15 @@ pub fn parse_redirect(url: &str) -> Option<Redirect> {
 #[derive(Debug, Clone)]
 pub struct AccessToken {
     pub token: String,
-    pub expires_at: Instant,
+    /// Wall-clock time: `Instant` stops while the Mac sleeps, so a token would
+    /// still look fresh after waking up from a night's sleep.
+    pub expires_at: SystemTime,
 }
 
 impl AccessToken {
     /// Considered expired 5 minutes early so in-flight requests don't race expiry.
     pub fn is_fresh(&self) -> bool {
-        Instant::now() + Duration::from_secs(300) < self.expires_at
+        SystemTime::now() + Duration::from_secs(300) < self.expires_at
     }
 }
 
@@ -148,7 +150,7 @@ async fn token_request(http: &reqwest::Client, tenant: &str, form: &[(&str, &str
     Ok(Grant {
         access: AccessToken {
             token: t.access_token,
-            expires_at: Instant::now() + Duration::from_secs(t.expires_in),
+            expires_at: SystemTime::now() + Duration::from_secs(t.expires_in),
         },
         refresh_token: t.refresh_token,
         claims: t.id_token.as_deref().and_then(decode_claims),
@@ -236,6 +238,15 @@ pub async fn device_code_poll(http: &reqwest::Client, dc: &DeviceCode) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_freshness_uses_wall_clock() {
+        let token = |expires_at| AccessToken { token: String::new(), expires_at };
+        let now = SystemTime::now();
+        assert!(token(now + Duration::from_secs(3600)).is_fresh());
+        assert!(!token(now + Duration::from_secs(60)).is_fresh());
+        assert!(!token(now - Duration::from_secs(3600)).is_fresh());
+    }
 
     #[test]
     fn redirect_with_code() {

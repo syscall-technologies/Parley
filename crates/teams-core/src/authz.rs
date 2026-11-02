@@ -1,6 +1,6 @@
 //! Skypetoken exchange: the Teams-wide service token plus per-user service hosts.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 
@@ -11,7 +11,8 @@ const AUTHZ_URL: &str = "https://teams.microsoft.com/api/authsvc/v1.0/authz";
 #[derive(Debug, Clone)]
 pub struct SkypeToken {
     pub token: String,
-    pub expires_at: Instant,
+    /// Wall-clock time, see [`crate::auth::AccessToken::expires_at`].
+    pub expires_at: SystemTime,
     pub region: String,
     /// Service host map (`chatService`, `amsV2`, `middleTier`, `calling_*`, ...).
     /// Kept as raw JSON: it has dozens of keys and changes over time.
@@ -24,7 +25,7 @@ impl SkypeToken {
     }
 
     pub fn is_fresh(&self) -> bool {
-        Instant::now() + Duration::from_secs(300) < self.expires_at
+        SystemTime::now() + Duration::from_secs(300) < self.expires_at
     }
 }
 
@@ -61,8 +62,21 @@ pub async fn authz(http: &reqwest::Client, spaces_token: &str) -> Result<SkypeTo
     let r: AuthzResponse = serde_json::from_slice(&body)?;
     Ok(SkypeToken {
         token: r.tokens.skype_token,
-        expires_at: Instant::now() + Duration::from_secs(r.tokens.expires_in),
+        expires_at: SystemTime::now() + Duration::from_secs(r.tokens.expires_in),
         region: r.region,
         region_gtms: r.region_gtms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skype_token_freshness_uses_wall_clock() {
+        let token = |expires_at| SkypeToken { token: String::new(), expires_at, region: String::new(), region_gtms: Default::default() };
+        let now = SystemTime::now();
+        assert!(token(now + Duration::from_secs(3600)).is_fresh());
+        assert!(!token(now - Duration::from_secs(3600)).is_fresh());
+    }
 }

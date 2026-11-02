@@ -202,7 +202,7 @@ async fn print_whoami(session: &Session) -> Result<()> {
     println!("oid       {}", account.oid);
 
     let skype = session.skype_token().await?;
-    let ttl = skype.expires_at.saturating_duration_since(Instant::now());
+    let ttl = skype.expires_at.duration_since(std::time::SystemTime::now()).unwrap_or_default();
     println!("skype     ok, expires in {} min, region {}", ttl.as_secs() / 60, skype.region);
     let chat = skype.gtms("chatService").unwrap_or("?");
     println!("chat host {chat}");
