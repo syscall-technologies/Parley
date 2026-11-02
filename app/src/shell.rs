@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Context, Div, Entity, FontWeight, Hsla, ListAlignment, ListState, SharedString, SystemNotification,
-    Window, div, list, prelude::*, px, rgb,
+    Animation, AnimationExt, AnyElement, App, Context, Div, Entity, FontWeight, Hsla, ListAlignment, ListState,
+    SharedString, SystemNotification, Window, div, list, prelude::*, pulsating_between, px, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::menu::DropdownMenu;
@@ -44,6 +44,49 @@ enum Tab {
     Activity,
     Chat,
     Calendar,
+}
+
+/// Startup splash until the first chat list (cached or synced) is ready.
+fn render_splash(cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let pulse = |i: usize| {
+        Animation::new(std::time::Duration::from_millis(1200))
+            .repeat()
+            .with_max_fps(30.)
+            .with_easing(move |t| pulsating_between(0.25, 1.)((t + i as f32 * 0.2) % 1.))
+    };
+    let dot = |i: usize| {
+        div()
+            .size_2()
+            .rounded_full()
+            .bg(theme.primary)
+            .with_animation(SharedString::from(format!("splash-dot-{i}")), pulse(i), |d, o| d.opacity(o))
+    };
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_4()
+        .bg(theme.background)
+        .child(
+            div()
+                .size_16()
+                .rounded_xl()
+                .bg(rgb(0x5B5FC7))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_3xl()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(0xFFFFFF))
+                .child("T")
+                .with_animation("splash-mark", Animation::new(std::time::Duration::from_millis(1600)).repeat().with_max_fps(30.).with_easing(pulsating_between(0.7, 1.)), |d, o| d.opacity(o)),
+        )
+        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child("msteams"))
+        .child(div().flex().gap_2().children((0..3).map(dot)))
+        .into_any_element()
 }
 
 enum State {
@@ -136,6 +179,8 @@ pub struct Shell {
     show_settings: bool,
     /// Activity feed, newest first.
     activities: Vec<Activity>,
+    /// The chat list has been shown once (cached or synced); until then, the splash.
+    loaded: bool,
     /// Items that arrived before this (ms) are read: Teams' "Mark all as read".
     activity_read_before: i64,
     activity_filter: ActivityFilter,
@@ -203,6 +248,7 @@ impl Shell {
             settings: Settings::default(),
             show_settings: false,
             activities: Vec::new(),
+            loaded: false,
             activity_read_before: 0,
             activity_filter: ActivityFilter::All,
             activity_search: None,
@@ -1374,7 +1420,10 @@ impl Shell {
                             backend.watch_presence(new);
                         }
                     }
-                    Err(e) => shell.notify_error(format!("Sync failed: {e}"), cx),
+                    Err(e) => {
+                        shell.loaded = true;
+                        shell.notify_error(format!("Sync failed: {e}"), cx)
+                    }
                 }
                 if std::mem::take(&mut shell.resync_pending) {
                     shell.sync(cx);
@@ -1386,6 +1435,7 @@ impl Shell {
     }
 
     fn set_data(&mut self, data: SidebarData, me: &str) {
+        self.loaded = true;
         let my_name = self.backend().map(|b| b.my_name.clone()).unwrap_or_default();
         let by_id: HashMap<&str, &Chat> = data.sidebar.chats.iter().map(|c| (c.id.as_str(), c)).collect();
         let mut rows = Vec::new();
@@ -2463,6 +2513,9 @@ fn preview(html: &str) -> String {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if matches!(self.state, State::Ready(_)) && !self.loaded {
+            return render_splash(cx);
+        }
         let search = matches!(self.state, State::Ready(_)).then(|| self.ensure_search_input(window, cx));
         let top_search = matches!(self.state, State::Ready(_)).then(|| self.ensure_top_search(window, cx));
         let search_page = self.search.is_some() && !self.show_settings;
@@ -2528,5 +2581,6 @@ impl Render for Shell {
                         .children(self.stats.clone()),
                 )
             })
+            .into_any_element()
     }
 }
