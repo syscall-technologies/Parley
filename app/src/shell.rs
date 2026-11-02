@@ -1719,8 +1719,9 @@ impl Shell {
     fn drop_row(&mut self, dragged: &DraggedRow, target_section: Option<String>, target: Option<String>, cx: &mut Context<Self>) {
         if dragged.section == target_section {
             // Reorder inside a user section ("Chats" is ordered by recency).
-            let (Some(folder), Some(target)) = (target_section, target) else { return };
-            if target == dragged.conv {
+            // A drop on the section's own header moves the item to the end.
+            let Some(folder) = target_section else { return };
+            if target.as_deref() == Some(dragged.conv.as_str()) {
                 return;
             }
             // The server wants every item of the section, including ones the list doesn't show.
@@ -1730,9 +1731,7 @@ impl Shell {
             }) else {
                 return;
             };
-            order.retain(|c| *c != dragged.conv);
-            let at = order.iter().position(|c| *c == target).unwrap_or(order.len());
-            order.insert(at, dragged.conv.clone());
+            reorder(&mut order, &dragged.conv, target.as_deref());
             // Instant local feedback (a section's rows are contiguous); the server confirms with a resync.
             let at = self.chats.iter().position(|r| r.section.as_deref() == Some(folder.as_str())).unwrap_or(0);
             let (mut in_folder, mut rows): (Vec<ChatRow>, Vec<ChatRow>) =
@@ -2707,9 +2706,37 @@ impl Render for Shell {
     }
 }
 
+/// Moves `dragged` to where it was dropped: before `target` when moving up, after it when
+/// moving down (so it can go down one place or become last), at the end when `None`.
+fn reorder(order: &mut Vec<String>, dragged: &str, target: Option<&str>) {
+    let Some(from) = order.iter().position(|c| c == dragged) else { return };
+    let to = target.and_then(|t| order.iter().position(|c| c == t));
+    let item = order.remove(from);
+    let at = match to {
+        Some(to) if to > from => to, // the target shifted up by one: this is just after it
+        Some(to) => to,
+        None => order.len(),
+    };
+    order.insert(at, item);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_can_move_down_one_and_to_the_end() {
+        let run = |dragged: &str, target: Option<&str>| {
+            let mut order: Vec<String> = ["A", "B", "C"].map(String::from).to_vec();
+            reorder(&mut order, dragged, target);
+            order.join("")
+        };
+        assert_eq!(run("A", Some("B")), "BAC", "down one");
+        assert_eq!(run("A", Some("C")), "BCA", "to the end");
+        assert_eq!(run("C", Some("A")), "CAB", "up");
+        assert_eq!(run("B", Some("A")), "BAC", "up one");
+        assert_eq!(run("A", None), "BCA", "dropped on the section header");
+    }
 
     /// A push-triggered resync started before a drag lands after it: its result is dropped.
     #[test]
