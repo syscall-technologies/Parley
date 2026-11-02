@@ -408,8 +408,13 @@ impl ConversationView {
         self.backend.mark_read(m);
     }
 
-    fn act(&mut self, msg: usize, action: Action, cx: &mut Context<Self>) {
-        let Some(mut message) = self.messages.get(msg).cloned() else { return };
+    /// Actions keep the message id, not its position: positions shift as new messages arrive.
+    fn message(&self, id: &str) -> Option<&Message> {
+        find_message(&self.messages, id)
+    }
+
+    fn act(&mut self, id: &str, action: Action, cx: &mut Context<Self>) {
+        let Some(mut message) = self.message(id).cloned() else { return };
         message.conversation_id = self.conv.clone();
         let task = self.backend.act(message, action);
         cx.spawn(async move |this, cx| {
@@ -425,21 +430,21 @@ impl ConversationView {
         .detach();
     }
 
-    fn toggle_reaction(&mut self, msg: usize, key: &str, cx: &mut Context<Self>) {
+    fn toggle_reaction(&mut self, id: &str, key: &str, cx: &mut Context<Self>) {
         let me = self.backend.me.clone();
-        let mine = self.messages.get(msg).is_some_and(|m| m.reactions(&me).iter().any(|r| r.key == key && r.mine));
-        self.act(msg, Action::React { key: key.to_string(), add: !mine }, cx);
+        let mine = self.message(id).is_some_and(|m| m.reactions(&me).iter().any(|r| r.key == key && r.mine));
+        self.act(id, Action::React { key: key.to_string(), add: !mine }, cx);
     }
 
-    fn edit(&mut self, msg: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(message), Some(composer)) = (self.messages.get(msg).cloned(), self.composer.clone()) else { return };
+    fn edit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(message), Some(composer)) = (self.message(id).cloned(), self.composer.clone()) else { return };
         let mut message = message;
         message.conversation_id = self.conv.clone();
         composer.update(cx, |c, cx| c.start_edit(message, window, cx));
     }
 
-    fn show_profile(&mut self, msg: usize, cx: &mut Context<Self>) {
-        let Some(m) = self.messages.get(msg) else { return };
+    fn show_profile(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(m) = self.message(id) else { return };
         let mri = m.sender_mri().to_string();
         if !mri.starts_with("8:") {
             return; // bots and connectors have no profile
@@ -546,16 +551,16 @@ impl ConversationView {
     }
 
     /// Chats: quote the message. Channels: reply in its thread.
-    fn quote_or_reply(&mut self, msg: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn quote_or_reply(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_channel {
-            return self.reply(msg, window, cx);
+            return self.reply(id, window, cx);
         }
-        let (Some(message), Some(composer)) = (self.messages.get(msg).cloned(), self.composer.clone()) else { return };
+        let (Some(message), Some(composer)) = (self.message(id).cloned(), self.composer.clone()) else { return };
         composer.update(cx, |c, cx| c.start_quote(&message, window, cx));
     }
 
-    fn reply(&mut self, msg: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(message), Some(composer)) = (self.messages.get(msg), self.composer.clone()) else { return };
+    fn reply(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(message), Some(composer)) = (self.message(id), self.composer.clone()) else { return };
         let root = message.root_message_id.clone().unwrap_or_else(|| message.id.clone());
         let author: SharedString = message.display_name.clone().unwrap_or_default().into();
         composer.update(cx, |c, cx| c.start_reply(root, author, window, cx));
@@ -616,7 +621,7 @@ impl ConversationView {
         }
         let deleted = matches!(row.display, Display::Deleted);
         let toolbar = (self.hovered == Some(ix) && !deleted && !matches!(row.display, Display::Notice(_)))
-            .then(|| self.render_toolbar(row.msg, cx).into_any_element());
+            .then(|| self.render_toolbar(self.messages[row.msg].id.clone().into(), cx).into_any_element());
         let receipt = if row.mine { self.render_receipt(row.msg, cx) } else { None };
         let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
         let Some(message) = self.messages.get(row.msg) else { return div().into_any_element() };
@@ -624,7 +629,7 @@ impl ConversationView {
         let theme = cx.theme();
         let top = if row.show_header { px(14.) } else { px(2.) };
         let indent = if row.thread_reply { px(REPLY_INDENT) } else { px(0.) };
-        let msg = row.msg;
+        let id: SharedString = message.id.clone().into();
 
         let body = match &row.display {
             Display::Notice(text) => {
@@ -687,13 +692,14 @@ impl ConversationView {
         let bubble = if !can_act {
             bubble.into_any_element()
         } else {
+            let id = id.clone();
             bubble
                 .context_menu(move |menu, _window, _cx| {
-                    let item = |label: &'static str, f: fn(&mut ConversationView, usize, &mut Window, &mut Context<ConversationView>)| {
-                        let view = view.clone();
+                    let item = |label: &'static str, f: fn(&mut ConversationView, &str, &mut Window, &mut Context<ConversationView>)| {
+                        let (view, id) = (view.clone(), id.clone());
                         PopupMenuItem::new(label).on_click(move |_, window, cx| {
                             if let Some(view) = view.upgrade() {
-                                view.update(cx, |v, cx| f(v, msg, window, cx));
+                                view.update(cx, |v, cx| f(v, &id, window, cx));
                             }
                         })
                     };
@@ -727,7 +733,10 @@ impl ConversationView {
                     .text_xs()
                     .cursor_pointer()
                     .child(format!("{} {}", reaction_emoji(&r.key), r.count))
-                    .on_click(cx.listener(move |view, _, _, cx| view.toggle_reaction(msg, &key, cx)))
+                    .on_click(cx.listener({
+                        let id = id.clone();
+                        move |view, _, _, cx| view.toggle_reaction(&id, &key, cx)
+                    }))
             }))
         });
         let reply = (row.thread_root && !deleted).then(|| {
@@ -737,7 +746,10 @@ impl ConversationView {
                 .text_color(theme.primary)
                 .cursor_pointer()
                 .child("↩ Reply")
-                .on_click(cx.listener(move |view, _, window, cx| view.reply(msg, window, cx)))
+                .on_click(cx.listener({
+                    let id = id.clone();
+                    move |view, _, window, cx| view.reply(&id, window, cx)
+                }))
         });
 
         let row_el = div()
@@ -778,7 +790,10 @@ impl ConversationView {
             .when(row.show_header, |d| {
                 d.child(crate::avatar::person(&self.backend, Some(&row.sender_mri), &row.sender).with_size(gpui_component::Size::Small))
             })
-            .on_click(cx.listener(move |view, _, _, cx| view.show_profile(msg, cx)));
+            .on_click(cx.listener({
+                let id = id.clone();
+                move |view, _, _, cx| view.show_profile(&id, cx)
+            }));
         let header = row.show_header.then(|| {
             div()
                 .flex()
@@ -791,7 +806,7 @@ impl ConversationView {
                         .cursor_pointer()
                         .hover(|d| d.underline())
                         .child(row.sender.clone())
-                        .on_click(cx.listener(move |view, _, _, cx| view.show_profile(msg, cx))),
+                        .on_click(cx.listener(move |view, _, _, cx| view.show_profile(&id, cx))),
                 )
                 .child(div().text_color(theme.muted_foreground).child(row.time.clone()))
         });
@@ -814,7 +829,7 @@ impl ConversationView {
     }
 
     /// Hover toolbar: quick reactions (other actions are in the right-click menu).
-    fn render_toolbar(&self, msg: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toolbar(&self, id: SharedString, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let button = |id: SharedString, label: &'static str| {
             div().id(id).px_1().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(theme.list_hover)).child(label)
@@ -836,11 +851,18 @@ impl ConversationView {
         for (key, emoji) in QUICK_REACTIONS {
             bar = bar.child(
                 button(format!("q-{key}").into(), emoji)
-                    .on_click(cx.listener(move |view, _, _, cx| view.toggle_reaction(msg, key, cx))),
+                    .on_click(cx.listener({
+                        let id = id.clone();
+                        move |view, _, _, cx| view.toggle_reaction(&id, key, cx)
+                    })),
             );
         }
         bar
     }
+}
+
+fn find_message<'a>(messages: &'a [Message], id: &str) -> Option<&'a Message> {
+    messages.iter().rev().find(|m| m.id == id)
 }
 
 fn row_for(m: &Message, msg: usize, me: &str, show_header: bool) -> Row {
@@ -998,6 +1020,18 @@ impl Render for ConversationView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A menu opened on "b"; a new message arrives and the window keeps the newest 3.
+    #[test]
+    fn actions_find_their_message_by_id() {
+        let m = |id: &str| Message { id: id.into(), ..Default::default() };
+        let before = [m("a"), m("b"), m("c")];
+        let (clicked_ix, clicked_id) = (1, before[1].id.clone());
+        let after = [m("b"), m("c"), m("d")];
+        assert_eq!(after[clicked_ix].id, "c", "a position now points at another message");
+        assert_eq!(find_message(&after, &clicked_id).map(|m| m.id.as_str()), Some("b"));
+        assert!(find_message(&after[1..], &clicked_id).is_none(), "gone from the window: no action");
+    }
 
     #[test]
     fn receipt_labels() {
