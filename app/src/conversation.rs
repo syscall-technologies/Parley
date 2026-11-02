@@ -181,6 +181,10 @@ pub struct ConversationView {
     viewer_focus: FocusHandle,
     /// Short status line, e.g. where an image was saved.
     notice: Option<SharedString>,
+    /// Inline image under the mouse, and the one whose "…" menu is open (thumbnail URLs):
+    /// either shows its Share / "…" overlay.
+    image_hover: Option<String>,
+    image_menu: Option<String>,
     /// Message whose "add reaction" choices are open.
     reacting: Option<String>,
     /// Hover bar's "More reactions" picker: (message id, picker).
@@ -248,6 +252,8 @@ impl ConversationView {
             viewer: None,
             viewer_focus: cx.focus_handle(),
             notice: None,
+            image_hover: None,
+            image_menu: None,
             reacting: None,
             emoji_picker: None,
             bar_menu: None,
@@ -1073,24 +1079,111 @@ impl ConversationView {
         if images.is_empty() {
             return None;
         }
-        let theme = cx.theme();
+        let border = cx.theme().border;
         let cache = self.backend.images();
         let thumbs = images.iter().enumerate().map(|(i, image)| {
             let (w, h) = thumbnail_size(image.width, image.height);
             let (msg, full) = (msg.to_string(), image.full_url.clone());
+            let key = image.thumb_url.clone();
+            let overlay = [&self.image_hover, &self.image_menu]
+                .iter()
+                .any(|k| k.as_deref() == Some(key.as_str()))
+                .then(|| self.render_image_actions(i, image, cx));
             div()
                 .id(SharedString::from(format!("thumb-{i}-{}", image.thumb_url)))
+                .relative()
                 .w(px(w))
                 .h(px(h))
                 .rounded(px(4.))
                 .overflow_hidden()
                 .border_1()
-                .border_color(theme.border)
+                .border_color(border)
                 .cursor_pointer()
                 .child(img(cache.resolve(&image.thumb_url)).size_full())
+                .children(overlay)
+                .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                    if *hovered {
+                        view.image_hover = Some(key.clone());
+                    } else if view.image_hover.as_deref() == Some(key.as_str()) {
+                        view.image_hover = None;
+                    }
+                    cx.notify();
+                }))
                 .on_click(cx.listener(move |view, _, window, cx| view.open_image(msg.clone(), full.clone(), window, cx)))
         });
         Some(div().pt_1().flex().flex_wrap().gap_2().children(thumbs).into_any_element())
+    }
+
+    /// Overlay at an inline image's top-right, like Teams: Share and a "…" menu.
+    /// Share (forward) and Favorite aren't in our captures yet, so they are disabled.
+    fn render_image_actions(&self, i: usize, image: &ImagePreview, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let view = cx.entity().downgrade();
+        let key = image.thumb_url.clone();
+        let (file_url, full_url, name) = (image.file_url.clone(), image.full_url.clone(), image.name.clone());
+        div()
+            .id(("image-actions", i))
+            .absolute()
+            .top_1()
+            .right_1()
+            .flex()
+            .items_center()
+            .gap_1()
+            .p(px(2.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .shadow_sm()
+            .child(
+                div()
+                    .id(("image-share", i))
+                    .p_1()
+                    .text_color(theme.muted_foreground)
+                    .opacity(0.5)
+                    .child(Icon::new(Lucide::Share).size_4())
+                    .tooltip(|window, cx| Tooltip::new("Share: needs a capture").build(window, cx)),
+            )
+            .child(
+                Button::new(("image-more", i))
+                    .ghost()
+                    .small()
+                    .icon(IconName::Ellipsis)
+                    .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
+                        let (v1, v2, u1, u2, u3, name) =
+                            (view.clone(), view.clone(), file_url.clone(), full_url.clone(), file_url.clone(), name.clone());
+                        // Kept for when Share and Favorite are captured: disabled, with the reason on hover.
+                        let needs_capture = |label: &'static str, icon: Lucide| {
+                            PopupMenuItem::element(move |_, _| {
+                                div()
+                                    .id(label)
+                                    .child(label)
+                                    .tooltip(|window, cx| Tooltip::new("Needs a capture").build(window, cx))
+                            })
+                            .icon(icon)
+                            .disabled(true)
+                        };
+                        menu.item(PopupMenuItem::new("Open in browser").icon(Lucide::Globe).on_click(move |_, _, cx| cx.open_url(&u1)))
+                            .item(PopupMenuItem::new("Download").icon(Lucide::Download).on_click(move |_, _, cx| {
+                                if let Some(v) = v1.upgrade() {
+                                    v.update(cx, |v, cx| v.download_image(u2.clone(), name.clone(), cx));
+                                }
+                            }))
+                            .item(needs_capture("Share", Lucide::Share))
+                            .item(PopupMenuItem::new("Copy link").icon(Lucide::Link).on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(u3.clone()));
+                                if let Some(v) = v2.upgrade() {
+                                    v.update(cx, |v, cx| v.set_notice("Link copied".into(), cx));
+                                }
+                            }))
+                            .item(needs_capture("Favorite", Lucide::Star))
+                    })
+                    .on_open_change(cx.listener(move |view, open: &bool, _, cx| {
+                        view.image_menu = open.then(|| key.clone());
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
     }
 
     /// The conversation's image attachments in display order: (row, image).

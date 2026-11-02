@@ -97,6 +97,9 @@ pub struct Attachment {
 pub struct ImagePreview {
     /// The file's name, e.g. `Screenshot 2026-11-02 at 17.19.07.png`.
     pub name: String,
+    /// The file on SharePoint/OneDrive for "Open in browser" and "Copy link": the sharing
+    /// link (`fileInfo.shareUrl`) when there is one, else the file itself (`objectUrl`).
+    pub file_url: String,
     pub thumb_url: String,
     pub full_url: String,
     pub width: u32,
@@ -114,12 +117,13 @@ pub fn attachments(m: &Message) -> Vec<Attachment> {
         .filter_map(|f| {
             let name = f.get("fileName").or_else(|| f.get("title"))?.as_str()?.to_string();
             let url = f.get("objectUrl").or_else(|| f.get("baseUrl"))?.as_str()?.to_string();
-            Some(Attachment { image: image_preview(f, &name), name, url })
+            let share = f.pointer("/fileInfo/shareUrl").and_then(|u| u.as_str()).filter(|u| u.starts_with("https://"));
+            Some(Attachment { image: image_preview(f, &name, share.unwrap_or(&url)), name, url })
         })
         .collect()
 }
 
-fn image_preview(file: &serde_json::Value, name: &str) -> Option<ImagePreview> {
+fn image_preview(file: &serde_json::Value, name: &str, file_url: &str) -> Option<ImagePreview> {
     let ext = file.get("fileType").and_then(|t| t.as_str()).map(str::to_string);
     let ext = ext.or_else(|| name.rsplit_once('.').map(|(_, e)| e.to_string()))?.to_ascii_lowercase();
     if !IMAGE_TYPES.contains(&ext.as_str()) {
@@ -135,7 +139,7 @@ fn image_preview(file: &serde_json::Value, name: &str) -> Option<ImagePreview> {
         Some(object) => format!("{object}/views/imgpsh_fullsize"),
         None => thumb_url.clone(),
     };
-    Some(ImagePreview { name: name.to_string(), full_url, width: dim("previewWidth"), height: dim("previewHeight"), thumb_url })
+    Some(ImagePreview { name: name.to_string(), file_url: file_url.to_string(), full_url, width: dim("previewWidth"), height: dim("previewHeight"), thumb_url })
 }
 
 re!(MD_BOLD, r"\*\*([^*\n]+)\*\*");
@@ -374,6 +378,7 @@ mod tests {
         let ams = "https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-nde-d4-abc";
         let files = serde_json::json!([
             {"fileName": "Screenshot 1.png", "fileType": "png", "objectUrl": "https://x.sharepoint.com/s1.png",
+             "fileInfo": {"shareUrl": "https://x-my.sharepoint.com/:i:/g/personal/me/abc"},
              "filePreview": {"previewUrl": format!("{ams}/views/imgo"), "previewWidth": 5084, "previewHeight": 2592}},
             {"fileName": "photo.JPG", "objectUrl": "https://x.sharepoint.com/p.jpg"},
             {"fileName": "plan.pdf", "fileType": "pdf", "objectUrl": "https://x.sharepoint.com/plan.pdf",
@@ -387,6 +392,7 @@ mod tests {
             a[0].image,
             Some(ImagePreview {
                 name: "Screenshot 1.png".into(),
+                file_url: "https://x-my.sharepoint.com/:i:/g/personal/me/abc".into(),
                 thumb_url: format!("{ams}/views/imgo"),
                 full_url: format!("{ams}/views/imgpsh_fullsize"),
                 width: 5084,
@@ -397,6 +403,19 @@ mod tests {
         assert!(a[1..].iter().all(|f| f.image.is_none()), "{a:?}");
         let Display::Html(html) = display(&m) else { panic!() };
         assert!(!html.contains("Screenshot 1.png") && html.contains("photo.JPG") && html.contains("plan.pdf"), "{html}");
+    }
+
+    #[test]
+    fn image_file_url_without_share_link_is_the_file() {
+        let mut m = msg("RichText/Html", "");
+        let preview = serde_json::json!({"previewUrl": "https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-x/views/imgo"});
+        let files = serde_json::json!([
+            {"fileName": "a.png", "objectUrl": "https://x.sharepoint.com/a.png", "filePreview": preview},
+            {"fileName": "b.png", "objectUrl": "https://x.sharepoint.com/b.png", "fileInfo": {"shareUrl": "javascript:alert(1)"}, "filePreview": preview}
+        ]);
+        m.properties = serde_json::json!({ "files": files.to_string() });
+        let urls: Vec<_> = attachments(&m).into_iter().filter_map(|a| a.image).map(|i| i.file_url).collect();
+        assert_eq!(urls, ["https://x.sharepoint.com/a.png", "https://x.sharepoint.com/b.png"]);
     }
 
     #[test]
