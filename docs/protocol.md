@@ -115,6 +115,7 @@ Activity read state (`captures/teams5.har`, checked live):
 - Request: `GET {chatService}/v1/users/ME/conversations/{urlencoded conv}/messages?view=msnp24Equivalent|supportsMessageProperties&pageSize=N&startTime=<ms>`
 - Messages come newest first and include only those at or after `startTime` (`1` = everything).
 - To page older, follow `_metadata.backwardLink`.
+- `backwardLink` keeps the request's `startTime` (seen live 2026-11-02 on `48:notifications`: `...messages?startTime=<same ms>&syncState=…&pageSize=5&view=…`). Following it from an incremental sync therefore stops at that time; it does not continue into older history. The app keeps such links as per-conversation "gaps" (`teams-store::sync`) and fills them before the normal scroll-back cursor.
 - `_metadata.syncState` has the same value as `backwardLink`; it is **not** a "what's new" cursor.
 
 ## Profiles (middle tier)

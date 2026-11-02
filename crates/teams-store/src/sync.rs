@@ -3,10 +3,12 @@
 //! The store lock is only taken around each (fast, local) SQLite call, never
 //! across network requests, so UI threads reading the cache never stall.
 
+use std::future::Future;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use teams_core::csa::Sidebar;
+use teams_core::chat::MessagePage;
 use teams_core::{Session, chat, csa, mt};
 
 use crate::{Cursors, Result, Store};
@@ -48,22 +50,58 @@ pub async fn sync_messages(session: &Session, store: &Mutex<Store>, conv: &str) 
         lock(store).set_cursors(conv, &Cursors { backward_link: page.metadata.backward_link })?;
         return Ok(page.messages.len());
     };
-    let mut page = chat::latest(session, conv, INITIAL_PAGE, newest).await?;
+    let page = chat::latest(session, conv, INITIAL_PAGE, newest).await?;
+    store_newer(store, conv, newest, page, |link| async move { chat::page(session, &link).await }).await
+}
+
+/// Stores the messages newer than `newest` from `page` and the pages behind it (`next`
+/// follows a backward link). Past [`MAX_SYNC_PAGES`] the rest is left as a gap that
+/// [`load_older`] fills before going further back.
+async fn store_newer<F, Fut>(store: &Mutex<Store>, conv: &str, newest: i64, mut page: MessagePage, mut next: F) -> Result<usize>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = teams_core::Result<MessagePage>>,
+{
     let mut received = 0;
-    for _ in 0..MAX_SYNC_PAGES {
+    for fetched in 1.. {
         let new: Vec<_> = page.messages.into_iter().filter(|m| m.arrival_ms() > newest).collect();
         lock(store).upsert_messages(conv, &new)?;
         received += new.len();
-        match page.metadata.backward_link {
-            Some(link) if !new.is_empty() => page = chat::page(session, &link).await?,
-            _ => break,
+        let Some(link) = page.metadata.backward_link.filter(|_| !new.is_empty()) else { break };
+        if fetched == MAX_SYNC_PAGES {
+            let mut gaps = gaps(&lock(store), conv)?;
+            gaps.push(link);
+            set_gaps(&lock(store), conv, &gaps)?;
+            break;
         }
+        page = next(link).await?;
     }
     Ok(received)
 }
 
+/// Unfetched stretches of history left by capped syncs, oldest first, as backward links.
+/// Their links keep the sync's `startTime`, so each ends where the cache resumes.
+fn gaps(store: &Store, conv: &str) -> Result<Vec<String>> {
+    Ok(store.get_kv(&format!("gaps:{conv}"))?.map(|j| serde_json::from_str(&j)).transpose()?.unwrap_or_default())
+}
+
+fn set_gaps(store: &Store, conv: &str, gaps: &[String]) -> Result<()> {
+    store.set_kv(&format!("gaps:{conv}"), &serde_json::to_string(gaps)?)
+}
+
 /// Loads one page of older history; returns 0 once the beginning is reached.
+/// Gaps left by capped syncs are filled first (newest gap first).
 pub async fn load_older(session: &Session, store: &Mutex<Store>, conv: &str) -> Result<usize> {
+    let mut gaps = gaps(&lock(store), conv)?;
+    if let Some(link) = gaps.pop() {
+        let page = chat::page(session, &link).await?;
+        lock(store).upsert_messages(conv, &page.messages)?;
+        gaps.extend(page.metadata.backward_link);
+        set_gaps(&lock(store), conv, &gaps)?;
+        if !page.messages.is_empty() {
+            return Ok(page.messages.len());
+        }
+    }
     let mut cursors = lock(store).cursors(conv)?;
     let Some(link) = cursors.backward_link.take() else { return Ok(0) };
     let page = chat::page(session, &link).await?;
@@ -71,4 +109,31 @@ pub async fn load_older(session: &Session, store: &Mutex<Store>, conv: &str) -> 
     cursors.backward_link = page.metadata.backward_link;
     lock(store).set_cursors(conv, &cursors)?;
     Ok(page.messages.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use teams_core::chat::{Message, PageMetadata};
+
+    fn page(ids: std::ops::Range<i64>, link: Option<String>) -> MessagePage {
+        let messages = ids.rev().map(|id| Message { id: id.to_string(), ..Default::default() }).collect();
+        MessagePage { messages, metadata: PageMetadata { backward_link: link } }
+    }
+
+    /// 1,100 new messages: the newest 1,000 are stored and the rest is left as a gap for scroll-back.
+    #[tokio::test]
+    async fn capped_sync_leaves_a_gap_for_scroll_back() {
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let newest = 1000;
+        // Page n (0 = newest) holds ids 2100-50(n+1) .. 2100-50n; its backward link is page n+1.
+        let at = |n: i64| page(2100 - 50 * (n + 1)..2100 - 50 * n, Some((n + 1).to_string()));
+        let received = store_newer(&store, "c", newest, at(0), |link| async move { Ok(at(link.parse().unwrap())) }).await.unwrap();
+        assert_eq!(received, 1000);
+        assert_eq!(gaps(&store.lock().unwrap(), "c").unwrap(), ["20"]);
+        // Up to date: no gap.
+        let received = store_newer(&store, "d", newest, page(1001..1003, Some("x".into())), |_| async { Ok(page(990..1001, None)) }).await.unwrap();
+        assert_eq!(received, 2);
+        assert!(gaps(&store.lock().unwrap(), "d").unwrap().is_empty());
+    }
 }
