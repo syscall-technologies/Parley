@@ -40,6 +40,7 @@ fn main() {
             },
             |window, cx| {
                 let shell = cx.new(shell::Shell::new);
+                shell.update(cx, |shell, cx| shell.watch_window(window, cx));
                 cx.new(|cx| Root::new(shell, window, cx))
             },
         )

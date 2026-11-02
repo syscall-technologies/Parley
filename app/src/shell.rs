@@ -183,6 +183,8 @@ pub struct Shell {
     activities: Vec<Activity>,
     /// The chat list has been shown once (cached or synced); until then, the splash.
     loaded: bool,
+    /// The main window is in front: the open chat counts as read only then.
+    window_active: bool,
     /// Items that arrived before this (ms) are read: Teams' "Mark all as read".
     activity_read_before: i64,
     activity_filter: ActivityFilter,
@@ -253,6 +255,7 @@ impl Shell {
             show_settings: false,
             activities: Vec::new(),
             loaded: false,
+            window_active: true,
             activity_read_before: 0,
             activity_filter: ActivityFilter::All,
             activity_search: None,
@@ -285,6 +288,26 @@ impl Shell {
             Err(e) => shell.state = State::SignedOut { busy: false, error: Some(e.to_string().into()) },
         }
         shell
+    }
+
+    /// Read receipts and unread state follow whether the window is in front.
+    pub fn watch_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.window_active = window.is_window_active();
+        cx.observe_window_activation(window, |shell, window, cx| shell.set_window_active(window.is_window_active(), cx)).detach();
+    }
+
+    fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.window_active = active;
+        let Some(view) = self.conversation.clone() else { return };
+        view.update(cx, |view, _| view.set_window_active(active));
+        // Back in front: the open chat is being read again.
+        let conv = view.read(cx).conv().to_string();
+        if active && let Some(row) = self.chats.iter_mut().find(|r| r.id == conv && r.unread) {
+            row.unread = false;
+            self.rebuild_list();
+            self.update_badge();
+            cx.notify();
+        }
     }
 
     fn start(&mut self, session: Session, cx: &mut Context<Self>) {
@@ -1180,8 +1203,8 @@ impl Shell {
                             row.preview = preview(&message.content).into();
                             row.time = format_time(message.arrival_ms()).into();
                         }
-                        row.unread |= open.is_none() && !mine;
-                        let looking = open.is_some() && cx.active_window().is_some();
+                        let looking = open.is_some() && self.window_active;
+                        row.unread |= !looking && !mine;
                         let dnd = self.my_presence.as_ref().is_some_and(|(a, _)| *a == Availability::DoNotDisturb);
                         let mentioned = message
                             .properties
@@ -1804,7 +1827,8 @@ impl Shell {
         cx.dismiss_system_notification(&conv);
         self.show_settings = false;
         let members = self.members(&conv);
-        let view = cx.new(|cx| ConversationView::new(backend, conv, title, members, cx));
+        let active = self.window_active;
+        let view = cx.new(|cx| ConversationView::new(backend, conv, title, members, active, cx));
         cx.subscribe(&view, |shell, _, event: &OpenChatWith, cx| shell.open_chat_with(&event.0, cx)).detach();
         cx.subscribe(&view, |shell, _, _: &JumpMissed, cx| {
             shell.notify_info("Couldn't find that message in the history; showing the latest messages.", cx)

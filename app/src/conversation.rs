@@ -95,6 +95,8 @@ pub struct ConversationView {
     /// e.g. the other person's status in a 1:1 chat.
     subtitle: Option<SharedString>,
     last_read: Option<String>,
+    /// Our window is in front (read receipts wait until it is).
+    window_active: bool,
     profile_card: Option<ProfileCard>,
     /// Channel threads the user expanded.
     expanded: std::collections::HashSet<String>,
@@ -119,6 +121,7 @@ impl ConversationView {
         conv: String,
         title: SharedString,
         members: Vec<(String, String)>,
+        window_active: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let list = ListState::new(0, ListAlignment::Bottom, px(800.));
@@ -149,6 +152,7 @@ impl ConversationView {
             composer: None,
             subtitle: None,
             last_read: None,
+            window_active,
             profile_card: None,
             expanded: Default::default(),
             horizons: Vec::new(),
@@ -396,16 +400,19 @@ impl ConversationView {
     }
 
     /// Read receipt for the newest message from someone else (once per message).
+    /// Only while the window is in front: messages that arrive while away stay unread.
     fn send_read_receipt(&mut self) {
-        let me = &self.backend.me;
-        let Some(newest) = self.messages.iter().rev().find(|m| !m.message_type.starts_with("Control/")) else { return };
-        if newest.sender_mri().ends_with(me.as_str()) || self.last_read.as_deref() == Some(newest.id.as_str()) {
-            return;
-        }
+        let Some(newest) = receipt_due(&self.messages, &self.backend.me, self.last_read.as_deref(), self.window_active) else { return };
         self.last_read = Some(newest.id.clone());
-        let mut m = newest.clone();
+        let mut m = newest;
         m.conversation_id = self.conv.clone();
         self.backend.mark_read(m);
+    }
+
+    /// The window came to the front or went to the back; in front, catch up on the read receipt.
+    pub fn set_window_active(&mut self, active: bool) {
+        self.window_active = active;
+        self.send_read_receipt();
     }
 
     /// Actions keep the message id, not its position: positions shift as new messages arrive.
@@ -861,6 +868,13 @@ impl ConversationView {
     }
 }
 
+/// The newest message from someone else, if a read receipt for it is due.
+fn receipt_due(messages: &[Message], me: &str, last_read: Option<&str>, window_active: bool) -> Option<Message> {
+    let newest = messages.iter().rev().find(|m| !m.message_type.starts_with("Control/"))?;
+    let due = window_active && !newest.sender_mri().ends_with(me) && last_read != Some(newest.id.as_str());
+    due.then(|| newest.clone())
+}
+
 fn find_message<'a>(messages: &'a [Message], id: &str) -> Option<&'a Message> {
     messages.iter().rev().find(|m| m.id == id)
 }
@@ -1020,6 +1034,16 @@ impl Render for ConversationView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_receipt_waits_for_the_window() {
+        let m = |id: &str, from: &str| Message { id: id.into(), from: format!("https://x/contacts/{from}"), ..Default::default() };
+        let messages = [m("1", "8:orgid:me"), m("2", "8:orgid:jane")];
+        assert!(receipt_due(&messages, "me", None, false).is_none(), "window in the back: stays unread");
+        assert_eq!(receipt_due(&messages, "me", None, true).map(|m| m.id), Some("2".into()));
+        assert!(receipt_due(&messages, "me", Some("2"), true).is_none(), "sent once");
+        assert!(receipt_due(&messages[..1], "me", None, true).is_none(), "our own message");
+    }
 
     /// A menu opened on "b"; a new message arrives and the window keeps the newest 3.
     #[test]
