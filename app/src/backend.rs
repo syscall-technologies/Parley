@@ -710,9 +710,95 @@ pub struct ImageCache {
     session: Arc<Session>,
     rt: tokio::runtime::Handle,
     ready: mpsc::UnboundedSender<()>,
-    /// `None` = download in flight or failed.
-    images: Mutex<HashMap<String, Option<Arc<Image>>>>,
+    images: Mutex<Images>,
     placeholder: Arc<Image>,
+}
+
+/// Memory budgets: message images can be large (GIFs, screenshots), avatars are small.
+const IMAGES_BUDGET: usize = 200 * 1024 * 1024;
+const AVATARS_BUDGET: usize = 50 * 1024 * 1024;
+/// A failed download is tried again after this long (e.g. after a network drop).
+const RETRY_FAILED_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+/// Avatar downloads running at once (scrolling a long chat list asks for hundreds).
+const AVATAR_DOWNLOADS: usize = 6;
+
+enum Slot {
+    Loading,
+    Failed(std::time::Instant),
+    /// No picture (avatars), or not a format we can show.
+    Missing,
+    Ready(Arc<Image>, usize),
+}
+
+/// In-memory images by key: failed downloads are retried after [`RETRY_FAILED_AFTER`], and
+/// the least recently used images are dropped once their bytes exceed the budget.
+struct Images {
+    slots: HashMap<String, (Slot, u64)>,
+    bytes: usize,
+    budget: usize,
+    clock: u64,
+}
+
+impl Images {
+    fn new(budget: usize) -> Self {
+        Self { slots: HashMap::new(), bytes: 0, budget, clock: 0 }
+    }
+
+    /// The image for `key` if loaded, and whether the caller should (re)start its download
+    /// (the key is then marked loading).
+    fn get(&mut self, key: &str, now: std::time::Instant) -> (Option<Arc<Image>>, bool) {
+        self.clock += 1;
+        match self.slots.get_mut(key) {
+            Some((Slot::Ready(img, _), used)) => {
+                *used = self.clock;
+                (Some(img.clone()), false)
+            }
+            Some((Slot::Failed(at), _)) if now.duration_since(*at) >= RETRY_FAILED_AFTER => {
+                self.slots.insert(key.to_string(), (Slot::Loading, self.clock));
+                (None, true)
+            }
+            Some(_) => (None, false),
+            None => {
+                self.slots.insert(key.to_string(), (Slot::Loading, self.clock));
+                (None, true)
+            }
+        }
+    }
+
+    fn ready(&mut self, key: &str, img: Arc<Image>, size: usize) {
+        self.clock += 1;
+        if let Some((Slot::Ready(_, old), _)) = self.slots.insert(key.to_string(), (Slot::Ready(img, size), self.clock)) {
+            self.bytes -= old;
+        }
+        self.bytes += size;
+        while self.bytes > self.budget {
+            let Some(oldest) = self
+                .slots
+                .iter()
+                .filter(|(k, (slot, _))| matches!(slot, Slot::Ready(..)) && k.as_str() != key)
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((Slot::Ready(_, size), _)) = self.slots.remove(&oldest) {
+                self.bytes -= size;
+            }
+        }
+    }
+
+    /// Keeps an image already shown (e.g. a stale avatar whose refresh failed).
+    fn failed(&mut self, key: &str, now: std::time::Instant) {
+        if !matches!(self.slots.get(key), Some((Slot::Ready(..), _))) {
+            self.slots.insert(key.to_string(), (Slot::Failed(now), self.clock));
+        }
+    }
+
+    fn missing(&mut self, key: &str) {
+        if let Some((Slot::Ready(_, size), _)) = self.slots.insert(key.to_string(), (Slot::Missing, self.clock)) {
+            self.bytes -= size;
+        }
+    }
 }
 
 /// 1×1 transparent PNG shown while an image downloads.
@@ -729,7 +815,7 @@ impl ImageCache {
             session,
             rt,
             ready,
-            images: Mutex::default(),
+            images: Mutex::new(Images::new(IMAGES_BUDGET)),
             placeholder: Arc::new(Image::from_bytes(ImageFormat::Png, PLACEHOLDER_PNG.to_vec())),
         }
     }
@@ -740,31 +826,33 @@ impl ImageCache {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return ImageSource::from(url.to_string());
         }
-        let mut images = self.images.lock().unwrap();
-        match images.get(url) {
-            Some(Some(img)) => return ImageSource::Image(img.clone()),
-            Some(None) => {}
-            None => {
-                images.insert(url.to_string(), None);
-                let (this, url) = (self.clone(), url.to_string());
-                self.rt.spawn(async move {
-                    let bytes = if ams::is_ams_url(&url) {
-                        ams::fetch(&this.session, &url).await
-                    } else {
-                        ams::fetch_public(this.session.http(), &url, MAX_IMAGE_BYTES).await
-                    };
-                    match bytes {
-                        Ok(bytes) => {
-                            if let Some(format) = sniff_format(&bytes) {
-                                let img = Arc::new(Image::from_bytes(format, bytes));
-                                this.images.lock().unwrap().insert(url, Some(img));
-                                let _ = this.ready.send(());
-                            }
-                        }
-                        Err(e) => log::warn!("image download failed: {e}"),
+        let (img, download) = self.images.lock().unwrap().get(url, std::time::Instant::now());
+        if let Some(img) = img {
+            return ImageSource::Image(img);
+        }
+        if download {
+            let (this, url) = (self.clone(), url.to_string());
+            self.rt.spawn(async move {
+                let bytes = if ams::is_ams_url(&url) {
+                    ams::fetch(&this.session, &url).await
+                } else {
+                    ams::fetch_public(this.session.http(), &url, MAX_IMAGE_BYTES).await
+                };
+                let mut images = this.images.lock().unwrap();
+                match bytes.map(|b| (sniff_format(&b), b)) {
+                    Ok((Some(format), bytes)) => {
+                        let size = bytes.len();
+                        images.ready(&url, Arc::new(Image::from_bytes(format, bytes)), size);
+                        let _ = this.ready.send(());
                     }
-                });
-            }
+                    // Not an image format we can show: don't download it again.
+                    Ok((None, _)) => images.missing(&url),
+                    Err(e) => {
+                        log::warn!("image download failed: {e}");
+                        images.failed(&url, std::time::Instant::now());
+                    }
+                }
+            });
         }
         ImageSource::Image(self.placeholder.clone())
     }
@@ -788,8 +876,8 @@ pub struct AvatarCache {
     rt: tokio::runtime::Handle,
     ready: mpsc::UnboundedSender<()>,
     me: String,
-    /// `None` = loading, or the person has no picture.
-    images: Mutex<HashMap<String, Option<Arc<Image>>>>,
+    images: Mutex<Images>,
+    downloads: Arc<tokio::sync::Semaphore>,
     dir: Option<std::path::PathBuf>,
 }
 
@@ -802,7 +890,8 @@ impl AvatarCache {
         if let Some(d) = &dir {
             let _ = std::fs::create_dir_all(d);
         }
-        Self { session, rt, ready, me, images: Mutex::default(), dir }
+        let downloads = Arc::new(tokio::sync::Semaphore::new(AVATAR_DOWNLOADS));
+        Self { session, rt, ready, me, images: Mutex::new(Images::new(AVATARS_BUDGET)), downloads, dir }
     }
 
     fn path(&self, mri: &str) -> Option<std::path::PathBuf> {
@@ -812,40 +901,52 @@ impl AvatarCache {
 
     fn get(self: &Arc<Self>, mri: &str, which: teams_core::mt::Picture) -> Option<Arc<Image>> {
         let mut images = self.images.lock().unwrap();
-        if let Some(entry) = images.get(mri) {
-            return entry.clone();
+        let (img, load) = images.get(mri, std::time::Instant::now());
+        if !load {
+            return img;
         }
-        images.insert(mri.to_string(), None);
         // Disk first; an empty file records "no picture".
         let path = self.path(mri);
         let cached = path.as_ref().and_then(|p| Some((std::fs::metadata(p).ok()?, std::fs::read(p).ok()?)));
         let fresh = cached.as_ref().is_some_and(|(meta, _)| meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age < AVATAR_MAX_AGE));
-        if let Some((_, bytes)) = &cached
-            && !bytes.is_empty()
-            && let Some(format) = sniff_format(bytes)
-        {
-            let img = Arc::new(Image::from_bytes(format, bytes.clone()));
-            images.insert(mri.to_string(), Some(img));
+        match &cached {
+            Some((_, bytes)) if bytes.is_empty() && fresh => images.missing(mri),
+            Some((_, bytes)) => {
+                if let Some(format) = sniff_format(bytes) {
+                    images.ready(mri, Arc::new(Image::from_bytes(format, bytes.clone())), bytes.len());
+                }
+            }
+            None => {}
         }
         if !fresh {
             let (this, mri) = (self.clone(), mri.to_string());
             self.rt.spawn(async move {
-                match teams_core::mt::picture(&this.session, &this.me, &which, AVATAR_SIZE).await {
+                let Ok(_permit) = this.downloads.acquire().await else { return };
+                let result = teams_core::mt::picture(&this.session, &this.me, &which, AVATAR_SIZE).await;
+                let mut images = this.images.lock().unwrap();
+                match result {
                     Ok(bytes) => {
                         let bytes = bytes.unwrap_or_default();
                         if let Some(p) = this.path(&mri) {
                             let _ = std::fs::write(p, &bytes);
                         }
-                        if let Some(format) = sniff_format(&bytes) {
-                            this.images.lock().unwrap().insert(mri, Some(Arc::new(Image::from_bytes(format, bytes))));
-                            let _ = this.ready.send(());
+                        match sniff_format(&bytes) {
+                            Some(format) => {
+                                let size = bytes.len();
+                                images.ready(&mri, Arc::new(Image::from_bytes(format, bytes)), size);
+                                let _ = this.ready.send(());
+                            }
+                            None => images.missing(&mri),
                         }
                     }
-                    Err(e) => log::debug!("avatar {mri}: {e}"),
+                    Err(e) => {
+                        log::debug!("avatar {mri}: {e}");
+                        images.failed(&mri, std::time::Instant::now());
+                    }
                 }
             });
         }
-        images.get(mri).cloned().flatten()
+        images.get(mri, std::time::Instant::now()).0
     }
 }
 
@@ -871,6 +972,25 @@ mod tests {
         save_read_before(&store, 200);
         save_read_before(&store, 100);
         assert_eq!(read_before(&store), 200);
+    }
+
+    #[test]
+    fn image_cache_retries_failures_and_drops_least_used() {
+        let img = || Arc::new(Image::from_bytes(ImageFormat::Png, PLACEHOLDER_PNG.to_vec()));
+        let t0 = std::time::Instant::now();
+        let mut images = Images::new(100);
+        assert!(images.get("a", t0).1, "starts a download");
+        assert!(!images.get("a", t0).1, "already loading");
+        images.failed("a", t0);
+        assert!(!images.get("a", t0 + std::time::Duration::from_secs(5)).1);
+        assert!(images.get("a", t0 + RETRY_FAILED_AFTER).1, "retried after a while");
+        images.ready("a", img(), 60);
+        images.ready("b", img(), 30);
+        assert!(images.get("a", t0).0.is_some()); // "a" used more recently than "b"
+        images.ready("c", img(), 30);
+        assert_eq!(images.bytes, 90);
+        assert!(images.get("b", t0).0.is_none(), "least recently used dropped");
+        assert!(images.get("a", t0).0.is_some() && images.get("c", t0).0.is_some());
     }
 
     /// Official Teams added X to Favorites meanwhile; our drag used the old items.
