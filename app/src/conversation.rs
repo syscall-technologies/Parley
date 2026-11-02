@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local};
 use gpui::{
     AnyElement, Context, ElementId, Entity, EventEmitter, FontWeight, ListAlignment, ListOffset, ListState, SharedString,
-    Window, div, list, prelude::*, px,
+    Window, div, img, list, prelude::*, px,
 };
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::text::{TextView, TextViewStyle};
@@ -15,10 +15,11 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Icon, IconName, Sizable};
 use teams_core::chat::{self, Horizon, Message, QUICK_REACTIONS, Reaction, reaction_emoji};
 use teams_core::mt::Profile;
-use teams_core::richtext::{self, Display};
+use teams_core::richtext::{self, Display, ImagePreview};
 
 use crate::backend::{Action, Backend, VISIBLE_MESSAGES};
 use crate::composer::{Composer, Sent};
+use crate::settings::MessageLayout;
 use crate::theme;
 
 /// Consecutive messages from the same sender within this window share one header (like Teams).
@@ -29,6 +30,11 @@ const TYPING_TIMEOUT: Duration = Duration::from_secs(6);
 const REPLY_INDENT: f32 = 40.;
 /// Inner side padding of a channel thread card.
 const CARD_PADDING: f32 = 16.;
+/// Chat message text size in the Teams layout (bubbles use the default).
+const TEAMS_TEXT_SIZE: f32 = 15.;
+/// Width of the accent bar marking our messages in the Teams layout.
+const ACCENT_BAR: f32 = 3.;
+
 /// Teams only shows read receipts in chats up to this many members.
 const READ_RECEIPT_MAX_MEMBERS: usize = 20;
 /// There is no push for other people's reads: while a chat is open and the window is in
@@ -70,6 +76,8 @@ struct Row {
     display: Display,
     edited: bool,
     reactions: Vec<Reaction>,
+    /// Image attachments, shown as thumbnails under the body.
+    images: Vec<ImagePreview>,
     /// Channel reply (indented under its post).
     thread_reply: bool,
     /// Channel post (the first message of its thread card).
@@ -93,22 +101,23 @@ struct CardPart {
 }
 
 /// Parsed message bodies by message id, so rebuilding rows after a push doesn't
-/// re-parse the whole window: (version, content, display).
+/// re-parse the whole window: (version, content, display, image attachments).
 #[derive(Default)]
-struct Displays(HashMap<String, (Option<String>, String, Display)>);
+struct Displays(HashMap<String, (Option<String>, String, Display, Vec<ImagePreview>)>);
 
 impl Displays {
-    fn get(&mut self, m: &Message) -> Display {
-        if let Some((version, content, display)) = self.0.get(&m.id)
+    fn get(&mut self, m: &Message) -> (Display, Vec<ImagePreview>) {
+        if let Some((version, content, display, images)) = self.0.get(&m.id)
             && *version == m.version
             && *content == m.content
             && !m.is_deleted()
         {
-            return display.clone();
+            return (display.clone(), images.clone());
         }
         let display = richtext::display(m);
-        self.0.insert(m.id.clone(), (m.version.clone(), m.content.clone(), display.clone()));
-        display
+        let images: Vec<_> = richtext::attachments(m).into_iter().filter_map(|a| a.image).collect();
+        self.0.insert(m.id.clone(), (m.version.clone(), m.content.clone(), display.clone(), images.clone()));
+        (display, images)
     }
 }
 
@@ -150,6 +159,12 @@ pub struct ConversationView {
     highlight: Option<(String, Option<Instant>)>,
     /// Search terms marked in a message opened from search: (message id, query).
     marked: Option<(String, String)>,
+    /// Full-size image shown over the conversation (an image attachment's URL).
+    viewer: Option<String>,
+    /// Message whose "add reaction" choices are open.
+    reacting: Option<String>,
+    /// Layout the rows were last drawn with; a change re-measures them.
+    layout: MessageLayout,
 }
 
 impl EventEmitter<OpenChatWith> for ConversationView {}
@@ -203,6 +218,9 @@ impl ConversationView {
             anchor: None,
             highlight: None,
             marked: None,
+            viewer: None,
+            reacting: None,
+            layout: MessageLayout::default(),
         };
         view.set_messages(backend.cached_messages(&conv));
         view.refresh(cx);
@@ -712,14 +730,21 @@ impl ConversationView {
         let toolbar = (self.hovered == Some(ix) && !deleted && !matches!(row.display, Display::Notice(_)))
             .then(|| self.render_toolbar(self.messages[row.msg].id.clone().into(), cx).into_any_element());
         let receipt = if row.mine { self.render_receipt(row.msg, cx) } else { None };
+        let thumbnails = self.rows.get(ix).map(|r| r.images.clone()).and_then(|images| self.render_thumbnails(&images, cx));
         let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
         let Some(message) = self.messages.get(row.msg) else { return div().into_any_element() };
         let palette = theme::palette(cx);
         let theme = cx.theme();
-        let top = if row.show_header { px(14.) } else { px(2.) };
+        let card = row.card;
+        // Teams layout (chats): everyone on the left without bubbles, ours marked by an accent bar.
+        let teams = card.is_none() && MessageLayout::current(cx) == MessageLayout::Teams;
+        let top = match (row.show_header, teams) {
+            (true, true) => px(16.),
+            (true, false) => px(14.),
+            (false, _) => px(2.),
+        };
         let indent = if row.thread_reply { px(REPLY_INDENT) } else { px(0.) };
         let id: SharedString = message.id.clone().into();
-        let card = row.card;
         let side = if card.is_some() { px(CARD_PADDING) } else { px(24.) };
 
         let body = match &row.display {
@@ -741,6 +766,8 @@ impl ConversationView {
                 .text_color(theme.muted_foreground)
                 .child("This message has been deleted.")
                 .into_any_element(),
+            // Only image attachments: the thumbnails are the body.
+            Display::Html(html) if html.is_empty() => div().into_any_element(),
             Display::Html(html) => {
                 let images = self.backend.images();
                 let (id, html) = match &self.marked {
@@ -748,6 +775,7 @@ impl ConversationView {
                     _ => (message.id.clone(), html.clone()),
                 };
                 TextView::html(ElementId::Name(id.into()), html)
+                    .when(teams, |t| t.text_size(px(TEAMS_TEXT_SIZE)))
                     .style(TextViewStyle { paragraph_gap: gpui::rems(0.25), ..Default::default() })
                     .selectable(true)
                     .image_source(move |uri| images.resolve(uri))
@@ -780,12 +808,16 @@ impl ConversationView {
         };
         let bubble = div()
             .relative()
-            .max_w(px(720.))
-            .when(card.is_none(), |d| d.px_3().py_2())
-            .when(card.is_some(), |d| d.py(px(2.)))
-            .rounded(px(6.))
-            .bg(tint.map_or(bubble_bg, |a| bubble_bg.blend(theme.primary.opacity(a))))
+            .when(!teams, |d| {
+                d.max_w(px(720.))
+                    .when(card.is_none(), |d| d.px_3().py_2())
+                    .when(card.is_some(), |d| d.py(px(2.)))
+                    .rounded(px(6.))
+                    .bg(tint.map_or(bubble_bg, |a| bubble_bg.blend(theme.primary.opacity(a))))
+            })
+            .when(teams, |d| d.w_full().py(px(1.)))
             .child(body)
+            .children(thumbnails)
             .children(edited)
             .children(toolbar);
         let bubble = if !can_act {
@@ -820,34 +852,92 @@ impl ConversationView {
         };
 
         let reactions = (!row.reactions.is_empty()).then(|| {
-            div().flex().gap_1().children(row.reactions.iter().map(|r| {
-                let key = r.key.clone();
-                div()
-                    .id(SharedString::from(format!("rx-{}-{}", message.id, r.key)))
-                    .px_2()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(if r.mine { theme.primary } else { theme.border })
-                    .bg(theme.background)
-                    .text_xs()
-                    .cursor_pointer()
-                    .child(format!("{} {}", reaction_emoji(&r.key), r.count))
-                    .on_click(cx.listener({
-                        let id = id.clone();
-                        move |view, _, _, cx| view.toggle_reaction(&id, &key, cx)
-                    }))
-            }))
+            let picking = teams && self.reacting.as_deref() == Some(message.id.as_str());
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .when(teams, |d| d.pt_1())
+                .children(row.reactions.iter().map(|r| {
+                    let key = r.key.clone();
+                    let emoji = reaction_emoji(&r.key);
+                    div()
+                        .id(SharedString::from(format!("rx-{}-{}", message.id, r.key)))
+                        .px_2()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(if r.mine { theme.primary } else { theme.border })
+                        .bg(theme.background)
+                        .cursor_pointer()
+                        .when(!teams, |d| d.text_xs().child(format!("{emoji} {}", r.count)))
+                        // Like Teams: bigger pills, the count only when someone else joined in.
+                        .when(teams, |d| {
+                            d.h(px(28.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(14.))
+                                .text_size(px(16.))
+                                .when(r.mine, |d| d.bg(theme.primary.opacity(0.12)))
+                                .child(if r.count > 1 { format!("{emoji} {}", r.count) } else { emoji })
+                        })
+                        .on_click(cx.listener({
+                            let id = id.clone();
+                            move |view, _, _, cx| view.toggle_reaction(&id, &key, cx)
+                        }))
+                }))
+                .when(teams, |d| {
+                    let toggle = id.clone();
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("rx-add-{}", message.id)))
+                            .size(px(28.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .text_color(theme.muted_foreground)
+                            .cursor_pointer()
+                            .hover(|d| d.bg(theme.list_hover))
+                            .tooltip(|window, cx| Tooltip::new("Add reaction").build(window, cx))
+                            .child(Icon::new(IconName::Plus).size_4())
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.reacting = (view.reacting.as_deref() != Some(&*toggle)).then(|| toggle.to_string());
+                                cx.notify();
+                            })),
+                    )
+                    .when(picking, |d| {
+                        d.children(QUICK_REACTIONS.iter().map(|&(key, emoji)| {
+                            let id = id.clone();
+                            div()
+                                .id(SharedString::from(format!("rx-pick-{key}")))
+                                .px_1()
+                                .rounded(px(4.))
+                                .text_size(px(16.))
+                                .cursor_pointer()
+                                .hover(|d| d.bg(theme.list_hover))
+                                .child(emoji)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.reacting = None;
+                                    view.toggle_reaction(&id, key, cx);
+                                }))
+                        }))
+                    })
+                })
         });
         // The thread's "Reply" sits at the bottom of its card (any message there replies to its post).
         let reply_to = card.filter(|c| c.bottom).map(|_| id.clone());
 
+        let accent = teams && row.mine;
         let row_el = div()
             .id(SharedString::from(format!("row-{}", message.id)))
             .w_full()
+            .when(teams && self.hovered == Some(ix), |d| d.bg(theme.list_hover))
             .when_some(tint, |d, a| d.bg(theme.primary.opacity(a)))
             .pt(top)
             .pr(side)
-            .pl(side + indent)
+            .pl(side + indent - if accent { px(ACCENT_BAR) } else { px(0.) })
+            .when(accent, |d| d.border_l(px(ACCENT_BAR)).border_color(theme.primary))
             .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                 if *hovered {
                     view.hovered = Some(ix);
@@ -857,7 +947,7 @@ impl ConversationView {
                 cx.notify();
             }));
 
-        if row.mine && card.is_none() {
+        if row.mine && card.is_none() && !teams {
             return row_el
                 .flex()
                 .flex_col()
@@ -871,9 +961,9 @@ impl ConversationView {
         }
 
         // Thread cards: a full-size avatar on the post, smaller ones on replies (as in Teams).
-        let avatar = if row.thread_root { px(32.) } else { px(24.) };
+        let avatar = if row.thread_root || teams { px(32.) } else { px(24.) };
         let (avatar_w, avatar_size) =
-            if card.is_some() { (avatar, gpui_component::Size::Size(avatar)) } else { (px(32.), gpui_component::Size::Small) };
+            if card.is_some() || teams { (avatar, gpui_component::Size::Size(avatar)) } else { (px(32.), gpui_component::Size::Small) };
         let avatar_col = div()
             .id(SharedString::from(format!("avatar-{}", message.id)))
             .w(avatar_w)
@@ -890,7 +980,8 @@ impl ConversationView {
             div()
                 .flex()
                 .gap_2()
-                .text_xs()
+                .when(teams, |d| d.items_baseline().text_sm())
+                .when(!teams, |d| d.text_xs())
                 .child(
                     div()
                         .id(SharedString::from(format!("sender-{}", message.id)))
@@ -900,14 +991,26 @@ impl ConversationView {
                         .child(row.sender.clone())
                         .on_click(cx.listener(move |view, _, _, cx| view.show_profile(&id, cx))),
                 )
-                .child(div().text_color(theme.muted_foreground).child(row.time.clone()))
+                .child(div().when(teams, |d| d.text_xs()).text_color(theme.muted_foreground).child(row.time.clone()))
         });
         let row_el = row_el
             .flex()
             .gap_2()
             .when(card.is_some_and(|c| c.bottom), |d| d.pb_2())
             .child(avatar_col)
-            .child(div().flex().flex_col().gap_1().min_w_0().children(header).child(bubble).children(reactions))
+            .when(teams, |d| d.gap_3())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .when(!teams, |d| d.gap_1())
+                    .when(teams, |d| d.flex_1())
+                    .min_w_0()
+                    .children(header)
+                    .child(bubble)
+                    .children(reactions)
+                    .children(receipt.map(|r| div().flex().justify_end().child(r))),
+            )
             .into_any_element();
         self.card_frame(row_el, card, reply_to, cx)
     }
@@ -952,6 +1055,57 @@ impl ConversationView {
             .into_any_element()
     }
 
+    /// Image attachments as a row of thumbnails (wrapping); a click opens the full image.
+    fn render_thumbnails(&self, images: &[ImagePreview], cx: &mut Context<Self>) -> Option<AnyElement> {
+        if images.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let cache = self.backend.images();
+        let thumbs = images.iter().enumerate().map(|(i, image)| {
+            let (w, h) = thumbnail_size(image.width, image.height);
+            let full = image.full_url.clone();
+            div()
+                .id(SharedString::from(format!("thumb-{i}-{}", image.thumb_url)))
+                .w(px(w))
+                .h(px(h))
+                .rounded(px(4.))
+                .overflow_hidden()
+                .border_1()
+                .border_color(theme.border)
+                .cursor_pointer()
+                .child(img(cache.resolve(&image.thumb_url)).size_full())
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.viewer = Some(full.clone());
+                    cx.notify();
+                }))
+        });
+        Some(div().pt_1().flex().flex_wrap().gap_2().children(thumbs).into_any_element())
+    }
+
+    /// The full-size image over the conversation; a click anywhere closes it.
+    fn render_viewer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let url = self.viewer.as_ref()?;
+        Some(
+            div()
+                .id("image-viewer")
+                .absolute()
+                .inset_0()
+                .p_8()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::black().opacity(0.85))
+                .cursor_pointer()
+                .child(img(self.backend.images().resolve(url)).size_full().object_fit(gpui::ObjectFit::Contain))
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.viewer = None;
+                    cx.notify();
+                }))
+                .into_any_element(),
+        )
+    }
+
     /// Hover toolbar: quick reactions (other actions are in the right-click menu).
     fn render_toolbar(&self, id: SharedString, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -985,6 +1139,15 @@ impl ConversationView {
     }
 }
 
+/// Thumbnail size for an image of `w`×`h`: scaled to fit 360×240 (never up), like Teams.
+fn thumbnail_size(w: u32, h: u32) -> (f32, f32) {
+    if w == 0 || h == 0 {
+        return (240., 160.);
+    }
+    let scale = (360. / w as f32).min(240. / h as f32).min(1.);
+    ((w as f32 * scale).round(), (h as f32 * scale).round())
+}
+
 /// "Seen" is shown in 1:1 and group chats up to [`READ_RECEIPT_MAX_MEMBERS`], not channels.
 fn shows_receipts(is_channel: bool, members: usize) -> bool {
     !is_channel && members <= READ_RECEIPT_MAX_MEMBERS
@@ -1006,6 +1169,7 @@ fn receipt_due(messages: &[Message], me: &str, last_read: Option<&str>, window_a
 fn same_row(a: &Row, b: &Row) -> bool {
     (&a.sender, &a.sender_mri, a.mine, &a.time, a.show_header, &a.display, a.edited, &a.reactions, a.thread_reply, a.thread_root, &a.expand, a.card)
         == (&b.sender, &b.sender_mri, b.mine, &b.time, b.show_header, &b.display, b.edited, &b.reactions, b.thread_reply, b.thread_root, &b.expand, b.card)
+        && a.images == b.images
 }
 
 /// The smallest list splice turning `old_len` rows into `new_len`: the old range to
@@ -1022,7 +1186,7 @@ fn find_message<'a>(messages: &'a [Message], id: &str) -> Option<&'a Message> {
 }
 
 fn row_for(m: &Message, msg: usize, me: &str, show_header: bool, displays: &mut Displays) -> Row {
-    let display = displays.get(m);
+    let (display, images) = displays.get(m);
     Row {
         msg,
         sender: m.display_name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "Unknown".into()).into(),
@@ -1032,6 +1196,7 @@ fn row_for(m: &Message, msg: usize, me: &str, show_header: bool, displays: &mut 
         show_header,
         edited: m.is_edited() && !m.is_deleted(),
         reactions: if m.is_deleted() { Vec::new() } else { m.reactions(me) },
+        images: if m.is_deleted() { Vec::new() } else { images },
         display,
         thread_reply: false,
         thread_root: false,
@@ -1152,6 +1317,11 @@ pub fn format_time(ms: i64) -> String {
 impl Render for ConversationView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let composer = self.ensure_composer(window, cx);
+        let layout = MessageLayout::current(cx);
+        if layout != self.layout {
+            self.layout = layout;
+            self.list.reset(self.rows.len());
+        }
         let profile_card = self.render_profile_card(cx);
         let theme = cx.theme();
         let header = div()
@@ -1185,6 +1355,7 @@ impl Render for ConversationView {
             .child(list(self.list.clone(), cx.processor(Self::render_row)).flex_1().pb_4())
             .child(composer)
             .children(profile_card)
+            .children(self.render_viewer(cx))
     }
 }
 
@@ -1288,6 +1459,14 @@ mod tests {
         let m = |id: &str| Message { id: id.into(), message_type: "Text".into(), ..Default::default() };
         let rows = chat_rows(&[m("1"), m("2")], "me", &mut Displays::default());
         assert!(rows.iter().all(|r| r.card.is_none()));
+    }
+
+    #[test]
+    fn thumbnails_fit_without_upscaling() {
+        assert_eq!(thumbnail_size(5084, 2592), (360., 184.));
+        assert_eq!(thumbnail_size(1000, 2000), (120., 240.));
+        assert_eq!(thumbnail_size(100, 50), (100., 50.));
+        assert_eq!(thumbnail_size(0, 0), (240., 160.));
     }
 
     #[test]

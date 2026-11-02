@@ -77,6 +77,13 @@ The response is `201 {"OriginalArrivalTime":<ms>}`. **That timestamp is the mess
 3. Send a message whose content is `<p><img src=".../v1/objects/{id}/views/imgo" itemtype="http://schema.skype.com/AMSImage" itemscope="png" width=.. height=.. id="{id}" itemid="{id}" ...></p>`, with `amsreferences: ["{id}"]` and `properties.blurHash`.
 4. Viewing: `GET .../v1/objects/{id}/views/imgo` with `Authorization: skype_token <token>`; verified in M3. The web client uses a cookie set by `POST .../v1/skypetokenauth` instead. `Authentication: skypetoken=` returns 401 here.
 
+## Image file attachments (verified 2026-11-02)
+- Pasted or attached images are uploaded to the sender's OneDrive and listed in `properties.files` (a JSON string), like any file: `fileName`, `fileType` (`png`…), `objectUrl` (SharePoint), `fileInfo.shareUrl`, `sharepointIds`.
+- Images also carry `filePreview: {previewUrl, previewWidth, previewHeight}`. `previewUrl` is an AMS URL, `https://{region}-prod.asyncgw.teams.microsoft.com/v1/objects/{id}/views/imgo`, and the width/height are the original image's.
+- The web client draws the thumbnails from that AMS object, not from SharePoint (`teams3.har`: `GET …/views/imgo?v=1` then `…/views/img_thumb_small?v=1`, cookie auth). Fetching with `Authorization: skype_token <token>` works (live).
+- `GET …/v1/objects/{id}/` (no view) lists the object's views with their sizes. For a 5084×2592 screenshot: `imgo` is a downscaled JPEG (~42 KB), `img_small` ~26 KB, `imgpsh_fullsize` is the original PNG (~950 KB).
+- The app shows image attachments with an AMS preview as thumbnails (`imgo`) and opens `imgpsh_fullsize` full size on click (`richtext::attachments`). Other files stay links.
+
 ## Presence
 **Set:** `PUT /ups/{geo}/v1/me/forceavailability/` with `{"availability":"DoNotDisturb"}`.
 
@@ -148,6 +155,7 @@ Activity read state (`captures/teams5.har`, checked live):
   - Add: `PUT …/messages/{id}/properties?name=emotions` with `{"emotions":{"key":"like","value":<ms>}}`.
   - Remove: `DELETE` the same URL with `{"emotions":{"key":"like"}}`. Afterwards the key stays in `emotions` with an empty `users` list.
   - `properties.emotions` is an array of `{key, users:[{mri, time, value}]}`. It is sometimes a JSON string instead.
+  - Keys (also used as inline emoji `itemid`s), seen in the HARs and Boss's chats (2026-11-02): classic names (`like`, `heart`, `launch` = 🚀, `cwl` = 😂, `yes` = 👍…, about 95 seen); code points in hex plus a name (`1f389_partypopper`, `1f469_200d_1f4bb_womantechnologist`); a `-toneN` skin-tone suffix on either (`yes-tone2` = 👍🏼, tone N is U+1F3FA+N); and `name;{ams object id}` for the organisation's custom emoji (`korial;0-nde-d4-…`). No name→emoji catalogue is fetched by the web client (it loads per-key images from `statics.teams.cdn.office.net/evergreen-assets/personal-expressions/v2/assets/emoticons/{key}/default/…png`), so `chat::reaction_emoji` keeps a table built from inline emoji `alt` texts.
 - **Read:** `PUT …/conversations/{conv}/properties?name=consumptionhorizon` with `{"consumptionhorizon":"{msgId};{now_ms};{clientmessageid}"}`.
 - **Channel reply:** `POST …/conversations/{urlencoded "conv;messageid=root"}/messages`. Replies carry `rootMessageId`.
 - **Mentions:** in the content, `<span itemtype="http://schema.skype.com/Mention" itemscope itemid="{i}">Name</span>`. In the properties, `"mentions"` is a JSON string of `[{"@type":"http://schema.skype.com/Mention","itemid":i,"mri":…,"mentionType":"person"|"channel","displayName":…}]`.

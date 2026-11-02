@@ -14,11 +14,12 @@ pub struct Settings {
     pub notifications: bool,
     /// Banners only for @mentions and 1:1 chats.
     pub notify_mentions_only: bool,
+    pub message_layout: MessageLayout,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { show_hidden_chats: false, theme: ThemePref::default(), show_resource_bar: true, notifications: true, notify_mentions_only: false }
+        Self { show_hidden_chats: false, theme: ThemePref::default(), show_resource_bar: true, notifications: true, notify_mentions_only: false, message_layout: MessageLayout::default() }
     }
 }
 
@@ -28,4 +29,33 @@ pub enum ThemePref {
     System,
     Light,
     Dark,
+}
+
+/// How chat messages are laid out (channel threads are always cards).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum MessageLayout {
+    /// Like Teams: everyone left-aligned, no bubbles, ours marked by an accent bar.
+    #[default]
+    Teams,
+    /// Ours right-aligned, everyone in bubbles.
+    Bubbles,
+}
+
+impl gpui::Global for MessageLayout {}
+
+impl MessageLayout {
+    /// Makes `layout` the one conversations use. `MSTEAMS_DEBUG_LAYOUT=teams|bubbles`
+    /// overrides it (screenshots, without touching saved settings).
+    pub fn apply(self, cx: &mut gpui::App) {
+        let layout = match std::env::var("MSTEAMS_DEBUG_LAYOUT").as_deref() {
+            Ok("teams") => Self::Teams,
+            Ok("bubbles") => Self::Bubbles,
+            _ => self,
+        };
+        cx.set_global(layout);
+    }
+
+    pub fn current(cx: &gpui::App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or_default()
+    }
 }
