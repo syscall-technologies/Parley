@@ -44,6 +44,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
 - Dev aids:
   - `MSTEAMS_DEBUG_OPEN=<n | conv id | tab:activity|teams|calendar|settings | search:<q> | jump:<q> | activity:<n> | filter:<name>>`
   - `MSTEAMS_DEBUG_NOTIFY=1`
+  - `MSTEAMS_DEBUG_THEME=light|dark` (overrides the saved theme, for screenshots)
   - `RUST_LOG=…`
   - Screenshots: `target/tmp/shot.sh` runs a private instance and closes only its own PID.
 - Requirements:
@@ -92,6 +93,25 @@ These are listed in `plan.md` under "Deferred checks":
 - `docs/protocol.md`: every endpoint we use, as observed and verified.
 - `captures/`: HAR files (gitignored, never committed).
 
+---
+
+## 2026-11-02: Channel threads as cards (Boss report)
+
+- Bug (Boss): in channels, replies looked like chat messages floating between posts (ours right-aligned in a lavender bubble), so you couldn't tell which post they belonged to.
+- Now, as in Teams, each thread is one card (white, or `#292929` in dark, with a thin border and rounded corners):
+  - The post on top (32 px avatar, name, time, subject, body), then a divider.
+  - Then the replies, indented, with 24 px avatars, all left-aligned and without bubbles (ours too).
+  - "Show N earlier replies" sits inside the card above the replies, and "↩ Reply" is in a footer at the bottom of the card.
+  - There's 16 px between cards. 1:1 and group chats are unchanged.
+- How: rows stay one per message (`thread_rows` sets each row's `CardPart`: top, bottom, divider), and `card_frame` draws that row's slice of the card. This keeps the variable-height list's measured heights, splicing and jump-to-message per message, which a whole thread per row would lose (a jump to a reply in a long thread could only reach the thread's top).
+- Gotcha: the list measures a row without its margins, so the space between cards is padding on an outer wrapper. A margin pushed the post's last line under the next row and put jumps 16 px off.
+- `theme::Palette` gains `card` and `card_border`. Dev aid: `MSTEAMS_DEBUG_THEME=light|dark`.
+- Tests: `channel_threads_are_cards` (post, divider, footer, collapsed link, replies without their post, notice-only threads stay plain) and `chats_have_no_cards`. 84 tests pass.
+- Verified (private-instance screenshots, light and dark):
+  - CI/CD Infrastructure › AWS Alarms (`jump:` to Boss's reply): post → divider → replies → Reply, and the jump tint inside the card.
+  - ADNOC Private Cloud: a collapsed thread with "Show 3 earlier replies".
+  - A 1:1 chat (Dorian Scholz) and a group chat, unchanged.
+- Not verified by click: the hover toolbar, the right-click menu, and the "Reply" and "Show earlier" clicks inside cards. The code paths are unchanged, only re-parented.
 ---
 
 ## 2026-11-02: Search suggestions dropdown floats above the results page

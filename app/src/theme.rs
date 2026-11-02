@@ -15,6 +15,9 @@ pub struct Palette {
     pub chat_bg: Hsla,
     pub own_bubble: Hsla,
     pub other_bubble: Hsla,
+    /// Channel thread cards (a post and its replies) and their border and dividers.
+    pub card: Hsla,
+    pub card_border: Hsla,
 }
 
 pub fn color(hex: u32) -> Hsla {
@@ -23,14 +26,32 @@ pub fn color(hex: u32) -> Hsla {
 
 pub fn palette(cx: &App) -> Palette {
     if Theme::global(cx).is_dark() {
-        Palette { chat_bg: color(0x1f1f1f), own_bubble: color(0x2f2f4a), other_bubble: color(0x2d2d2d) }
+        Palette {
+            chat_bg: color(0x1f1f1f),
+            own_bubble: color(0x2f2f4a),
+            other_bubble: color(0x2d2d2d),
+            card: color(0x292929),
+            card_border: color(0x3d3d3d),
+        }
     } else {
-        Palette { chat_bg: color(0xf5f5f5), own_bubble: color(0xe8ebfa), other_bubble: color(0xffffff) }
+        Palette {
+            chat_bg: color(0xf5f5f5),
+            own_bubble: color(0xe8ebfa),
+            other_bubble: color(0xffffff),
+            card: color(0xffffff),
+            card_border: color(0xe0e0e0),
+        }
     }
 }
 
 /// Applies the user's theme choice (`System` follows the window's appearance).
+/// `MSTEAMS_DEBUG_THEME=light|dark` overrides it (screenshots, without touching saved settings).
 pub fn apply(pref: ThemePref, window: Option<&mut Window>, cx: &mut App) {
+    let pref = match std::env::var("MSTEAMS_DEBUG_THEME").as_deref() {
+        Ok("light") => ThemePref::Light,
+        Ok("dark") => ThemePref::Dark,
+        _ => pref,
+    };
     let dark = match pref {
         ThemePref::Light => false,
         ThemePref::Dark => true,

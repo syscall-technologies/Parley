@@ -25,8 +25,10 @@ use crate::theme;
 const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
 /// Teams re-sends Control/Typing every few seconds while someone types.
 const TYPING_TIMEOUT: Duration = Duration::from_secs(6);
-/// Extra indent for replies in channel threads.
+/// Extra indent for replies in channel threads (the post's avatar column and gap).
 const REPLY_INDENT: f32 = 40.;
+/// Inner side padding of a channel thread card.
+const CARD_PADDING: f32 = 16.;
 /// Teams only shows read receipts in chats up to this many members.
 const READ_RECEIPT_MAX_MEMBERS: usize = 20;
 /// There is no push for other people's reads: while a chat is open and the window is in
@@ -70,10 +72,24 @@ struct Row {
     reactions: Vec<Reaction>,
     /// Channel reply (indented under its post).
     thread_reply: bool,
-    /// Channel post: offer "Reply".
+    /// Channel post (the first message of its thread card).
     thread_root: bool,
     /// "Show N earlier replies" for a collapsed thread: (post id, hidden count).
     expand: Option<(String, usize)>,
+    /// Channels: this row's slice of its thread card. One row per message keeps the list's
+    /// measured heights, splicing and jump-to-message per message; the card is drawn by edges.
+    card: Option<CardPart>,
+}
+
+/// Where a row sits in its channel thread card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CardPart {
+    /// First row: top border and corners.
+    top: bool,
+    /// Last row: bottom border and corners, and the "Reply" footer.
+    bottom: bool,
+    /// First row under the post: a divider above it.
+    divider: bool,
 }
 
 /// Parsed message bodies by message id, so rebuilding rows after a push doesn't
@@ -670,10 +686,11 @@ impl ConversationView {
     fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
         if let Some((root, hidden)) = row.expand.clone() {
+            let card = row.card;
             let theme = cx.theme();
-            return div()
-                .pl(px(24. + 40. + REPLY_INDENT))
-                .pt_1()
+            let link = div()
+                .pl(px(CARD_PADDING + REPLY_INDENT))
+                .pt_2()
                 .child(
                     div()
                         .id(SharedString::from(format!("expand-{root}")))
@@ -689,6 +706,7 @@ impl ConversationView {
                         })),
                 )
                 .into_any_element();
+            return self.card_frame(link, card, None, cx);
         }
         let deleted = matches!(row.display, Display::Deleted);
         let toolbar = (self.hovered == Some(ix) && !deleted && !matches!(row.display, Display::Notice(_)))
@@ -701,10 +719,12 @@ impl ConversationView {
         let top = if row.show_header { px(14.) } else { px(2.) };
         let indent = if row.thread_reply { px(REPLY_INDENT) } else { px(0.) };
         let id: SharedString = message.id.clone().into();
+        let card = row.card;
+        let side = if card.is_some() { px(CARD_PADDING) } else { px(24.) };
 
         let body = match &row.display {
             Display::Notice(text) => {
-                return div()
+                let notice = div()
                     .w_full()
                     .pt(px(10.))
                     .pb(px(4.))
@@ -714,6 +734,7 @@ impl ConversationView {
                     .text_color(theme.muted_foreground)
                     .child(format!("{text} · {}", row.time))
                     .into_any_element();
+                return self.card_frame(notice, card, None, cx);
             }
             Display::Deleted => div()
                 .italic()
@@ -749,12 +770,19 @@ impl ConversationView {
         if tint.is_some() {
             window.request_animation_frame();
         }
-        let bubble_bg = if row.mine { palette.own_bubble } else { palette.other_bubble };
+        // In a card, messages sit on the card itself (no bubble), ours like everyone else's.
+        let bubble_bg = if card.is_some() {
+            palette.card
+        } else if row.mine {
+            palette.own_bubble
+        } else {
+            palette.other_bubble
+        };
         let bubble = div()
             .relative()
             .max_w(px(720.))
-            .px_3()
-            .py_2()
+            .when(card.is_none(), |d| d.px_3().py_2())
+            .when(card.is_some(), |d| d.py(px(2.)))
             .rounded(px(6.))
             .bg(tint.map_or(bubble_bg, |a| bubble_bg.blend(theme.primary.opacity(a))))
             .child(body)
@@ -810,26 +838,16 @@ impl ConversationView {
                     }))
             }))
         });
-        let reply = (row.thread_root && !deleted).then(|| {
-            div()
-                .id(SharedString::from(format!("reply-{}", message.id)))
-                .text_xs()
-                .text_color(theme.primary)
-                .cursor_pointer()
-                .child("↩ Reply")
-                .on_click(cx.listener({
-                    let id = id.clone();
-                    move |view, _, window, cx| view.reply(&id, window, cx)
-                }))
-        });
+        // The thread's "Reply" sits at the bottom of its card (any message there replies to its post).
+        let reply_to = card.filter(|c| c.bottom).map(|_| id.clone());
 
         let row_el = div()
             .id(SharedString::from(format!("row-{}", message.id)))
             .w_full()
             .when_some(tint, |d, a| d.bg(theme.primary.opacity(a)))
             .pt(top)
-            .pr_6()
-            .pl(px(24.) + indent)
+            .pr(side)
+            .pl(side + indent)
             .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                 if *hovered {
                     view.hovered = Some(ix);
@@ -839,7 +857,7 @@ impl ConversationView {
                 cx.notify();
             }));
 
-        if row.mine {
+        if row.mine && card.is_none() {
             return row_el
                 .flex()
                 .flex_col()
@@ -848,18 +866,21 @@ impl ConversationView {
                 .when(row.show_header, |d| d.child(div().text_xs().text_color(theme.muted_foreground).child(row.time.clone())))
                 .child(bubble)
                 .children(reactions)
-                .children(reply)
                 .children(receipt)
                 .into_any_element();
         }
 
+        // Thread cards: a full-size avatar on the post, smaller ones on replies (as in Teams).
+        let avatar = if row.thread_root { px(32.) } else { px(24.) };
+        let (avatar_w, avatar_size) =
+            if card.is_some() { (avatar, gpui_component::Size::Size(avatar)) } else { (px(32.), gpui_component::Size::Small) };
         let avatar_col = div()
             .id(SharedString::from(format!("avatar-{}", message.id)))
-            .w(px(32.))
+            .w(avatar_w)
             .flex_none()
             .cursor_pointer()
             .when(row.show_header, |d| {
-                d.child(crate::avatar::person(&self.backend, Some(&row.sender_mri), &row.sender).with_size(gpui_component::Size::Small))
+                d.child(crate::avatar::person(&self.backend, Some(&row.sender_mri), &row.sender).with_size(avatar_size))
             })
             .on_click(cx.listener({
                 let id = id.clone();
@@ -881,20 +902,52 @@ impl ConversationView {
                 )
                 .child(div().text_color(theme.muted_foreground).child(row.time.clone()))
         });
-        row_el
+        let row_el = row_el
             .flex()
             .gap_2()
+            .when(card.is_some_and(|c| c.bottom), |d| d.pb_2())
             .child(avatar_col)
+            .child(div().flex().flex_col().gap_1().min_w_0().children(header).child(bubble).children(reactions))
+            .into_any_element();
+        self.card_frame(row_el, card, reply_to, cx)
+    }
+
+    /// Draws `content`'s slice of its thread card: sides always, top or bottom edge and
+    /// corners at the ends, a divider under the post, and the "Reply" footer at the bottom.
+    fn card_frame(&self, content: AnyElement, card: Option<CardPart>, reply_to: Option<SharedString>, cx: &mut Context<Self>) -> AnyElement {
+        let Some(card) = card else { return content };
+        let palette = theme::palette(cx);
+        let primary = cx.theme().primary;
+        let radius = px(8.);
+        let footer = reply_to.map(|id| {
+            div()
+                .border_t_1()
+                .border_color(palette.card_border)
+                .px(px(CARD_PADDING))
+                .py_2()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("reply-{id}")))
+                        .text_xs()
+                        .text_color(primary)
+                        .cursor_pointer()
+                        .child("↩ Reply")
+                        .on_click(cx.listener(move |view, _, window, cx| view.reply(&id, window, cx))),
+                )
+        });
+        // Padding, not margins, around the card: the list measures rows without their margins.
+        div()
+            .px_6()
+            .when(card.top, |d| d.pt_4())
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .min_w_0()
-                    .children(header)
-                    .child(bubble)
-                    .children(reactions)
-                    .children(reply),
+                    .bg(palette.card)
+                    .border_x_1()
+                    .border_color(palette.card_border)
+                    .when(card.top, |d| d.border_t_1().rounded_t(radius))
+                    .when(card.bottom, |d| d.border_b_1().rounded_b(radius))
+                    .child(div().when(card.divider, |d| d.border_t_1().border_color(palette.card_border)).child(content))
+                    .children(footer),
             )
             .into_any_element()
     }
@@ -951,8 +1004,8 @@ fn receipt_due(messages: &[Message], me: &str, last_read: Option<&str>, window_a
 
 /// Rows equal except for their index into the message window (which shifts as it slides).
 fn same_row(a: &Row, b: &Row) -> bool {
-    (&a.sender, &a.sender_mri, a.mine, &a.time, a.show_header, &a.display, a.edited, &a.reactions, a.thread_reply, a.thread_root, &a.expand)
-        == (&b.sender, &b.sender_mri, b.mine, &b.time, b.show_header, &b.display, b.edited, &b.reactions, b.thread_reply, b.thread_root, &b.expand)
+    (&a.sender, &a.sender_mri, a.mine, &a.time, a.show_header, &a.display, a.edited, &a.reactions, a.thread_reply, a.thread_root, &a.expand, a.card)
+        == (&b.sender, &b.sender_mri, b.mine, &b.time, b.show_header, &b.display, b.edited, &b.reactions, b.thread_reply, b.thread_root, &b.expand, b.card)
 }
 
 /// The smallest list splice turning `old_len` rows into `new_len`: the old range to
@@ -983,6 +1036,7 @@ fn row_for(m: &Message, msg: usize, me: &str, show_header: bool, displays: &mut 
         thread_reply: false,
         thread_root: false,
         expand: None,
+        card: None,
     }
 }
 
@@ -1003,8 +1057,9 @@ fn chat_rows(messages: &[Message], me: &str, displays: &mut Displays) -> Vec<Row
     out
 }
 
-/// Channels: each post followed by its replies (indented), threads ordered by the post's time.
-/// Threads not in `expanded` show only their latest replies, behind a "Show N earlier" link.
+/// Channels: each post followed by its replies (indented), threads ordered by the post's time,
+/// each thread one card. Threads not in `expanded` show only their latest replies, behind a
+/// "Show N earlier" link.
 fn thread_rows(messages: &[Message], me: &str, expanded: &std::collections::HashSet<String>, displays: &mut Displays) -> Vec<Row> {
     let mut threads: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut order: Vec<&str> = Vec::new();
@@ -1020,6 +1075,7 @@ fn thread_rows(messages: &[Message], me: &str, expanded: &std::collections::Hash
     order.sort_by_key(|root| root.parse::<i64>().unwrap_or(i64::MAX));
     let mut out = Vec::with_capacity(messages.len());
     for root in order {
+        let start = out.len();
         let mut prev: Option<&str> = None;
         let members = &threads[root];
         let replies = members.iter().filter(|&&i| messages[i].id != root).count();
@@ -1046,8 +1102,20 @@ fn thread_rows(messages: &[Message], me: &str, expanded: &std::collections::Hash
             prev = Some(m.sender_mri());
             out.push(row);
         }
+        set_card(&mut out[start..]);
     }
     out
+}
+
+/// Marks a thread's rows as one card. Threads of only notices ("X joined") stay plain.
+fn set_card(rows: &mut [Row]) {
+    if rows.iter().all(|r| matches!(r.display, Display::Notice(_)) && r.expand.is_none()) {
+        return;
+    }
+    let (last, has_post) = (rows.len() - 1, rows[0].thread_root);
+    for (k, row) in rows.iter_mut().enumerate() {
+        row.card = Some(CardPart { top: k == 0, bottom: k == last, divider: has_post && k == 1 });
+    }
 }
 
 /// Read receipt text for our message, given how many of the `others` members have read it.
@@ -1169,6 +1237,57 @@ mod tests {
         assert_eq!(receipt_label(1, 1).as_deref(), Some("Seen"));
         assert_eq!(receipt_label(2, 5).as_deref(), Some("Seen by 2"));
         assert_eq!(receipt_label(5, 5).as_deref(), Some("Seen by everyone"));
+    }
+
+    /// Each thread is one card: the post on top, a divider under it, the "Reply" footer on its last row.
+    #[test]
+    fn channel_threads_are_cards() {
+        let m = |id: &str, root: &str, kind: &str| Message {
+            id: id.into(),
+            root_message_id: Some(root.into()),
+            message_type: kind.into(),
+            from: "https://x/contacts/8:orgid:jane".into(),
+            ..Default::default()
+        };
+        let text = |id: &str, root: &str| m(id, root, "Text");
+        let messages = [
+            text("100", "100"),
+            text("101", "100"),
+            text("200", "200"),
+            m("250", "250", "ThreadActivity/MemberJoined"),
+            text("301", "300"), // post older than the window
+            text("302", "300"),
+            text("400", "400"),
+            text("401", "400"),
+            text("402", "400"),
+            text("403", "400"),
+        ];
+        let rows = thread_rows(&messages, "me", &Default::default(), &mut Displays::default());
+        let card = |top, bottom, divider| Some(CardPart { top, bottom, divider });
+        let got: Vec<_> = rows.iter().map(|r| r.card).collect();
+        assert_eq!(
+            got,
+            [
+                card(true, false, false), // post 100
+                card(false, true, true),  // its reply
+                card(true, true, false),  // post 200, no replies
+                None,                     // a notice stays plain
+                card(true, false, false), // replies without their post: no divider
+                card(false, true, false),
+                card(true, false, false),  // post 400
+                card(false, false, true),  // "Show 1 earlier reply", under the divider
+                card(false, false, false), // 402
+                card(false, true, false),  // 403
+            ]
+        );
+        assert_eq!(rows[7].expand, Some(("400".into(), 1)));
+    }
+
+    #[test]
+    fn chats_have_no_cards() {
+        let m = |id: &str| Message { id: id.into(), message_type: "Text".into(), ..Default::default() };
+        let rows = chat_rows(&[m("1"), m("2")], "me", &mut Displays::default());
+        assert!(rows.iter().all(|r| r.card.is_none()));
     }
 
     #[test]
