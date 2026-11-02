@@ -744,7 +744,7 @@ impl ConversationView {
             Display::Html(html) => {
                 let images = self.backend.images();
                 let (id, html) = match &self.marked {
-                    Some((id, query)) if *id == message.id => (format!("{id}-marked"), crate::search::mark_terms(html, query)),
+                    Some((id, query)) if *id == message.id => (format!("{id}-marked"), crate::search::mark_terms(html, query, palette.mark)),
                     _ => (message.id.clone(), html.clone()),
                 };
                 TextView::html(ElementId::Name(id.into()), html)

@@ -54,8 +54,9 @@ pub fn term_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
 }
 
 /// Wraps the query's words in `<mark>` inside the text of a message's HTML
-/// (never inside tags or entities), for the message opened from a search hit.
-pub fn mark_terms(html: &str, query: &str) -> String {
+/// (never inside tags or entities), for the message opened from a search hit;
+/// `color` is the mark's background.
+pub fn mark_terms(html: &str, query: &str, color: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
     while !rest.is_empty() {
@@ -71,7 +72,7 @@ pub fn mark_terms(html: &str, query: &str) -> String {
                 continue;
             }
             out.push_str(&text[at..r.start]);
-            out.push_str("<mark>");
+            out.push_str(&format!("<mark style=\"background-color: {color}\">"));
             out.push_str(&text[r.clone()]);
             out.push_str("</mark>");
             at = r.end;
@@ -110,12 +111,13 @@ mod tests {
 
     #[test]
     fn terms_marked_in_html_text_only() {
+        let mark = |h: &str, q: &str| super::mark_terms(h, q, "#ff0").replace(r#"<mark style="background-color: #ff0">"#, "<mark>");
         assert_eq!(
-            super::mark_terms(r#"<p>The <a href="https://build.x">build</a> is red &amp; Build again</p>"#, "build amp"),
+            mark(r#"<p>The <a href="https://build.x">build</a> is red &amp; Build again</p>"#, "build amp"),
             r#"<p>The <a href="https://build.x"><mark>build</mark></a> is red &amp; <mark>Build</mark> again</p>"#
         );
-        assert_eq!(super::mark_terms("netbird", "net netbird"), "<mark>netbird</mark>");
-        assert_eq!(super::mark_terms("<p>x</p>", ""), "<p>x</p>");
+        assert_eq!(mark("netbird", "net netbird"), "<mark>netbird</mark>");
+        assert_eq!(mark("<p>x</p>", ""), "<p>x</p>");
     }
 
     #[test]

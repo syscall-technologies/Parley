@@ -95,6 +95,13 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-02: Search-term marks readable in dark theme
+
+- Bug: after jumping to a message from search, the `<mark>`ed terms had gpui-base's fixed light-yellow background (`#fef08a`) under the white dark-theme text, so they were unreadable.
+- gpui-base's HTML `<mark>` only sets a background (no text colour), so `search::mark_terms` now takes the colour and emits `<mark style="background-color: …">`. The colour comes from the new `Palette::mark`: `#fef08a` in light (unchanged), muted amber `#8a6400` in dark (about 5:1 contrast with the light text).
+- The results page and suggestions only bold the hits (`shell::highlighted`), with no background, so they were not affected and are unchanged.
+- Verified: private-instance screenshots (`MSTEAMS_DEBUG_THEME=dark|light`, `MSTEAMS_DEBUG_OPEN=jump:`/`search:PlatformTerraformDeployRole deleting secret`). The jumped-to message is readable in both themes, and the results page is unchanged. `cargo test --workspace` and `cargo build -p msteams` are clean.
+
 ## 2026-11-02: Channel threads as cards (Boss report)
 
 - Bug (Boss): in channels, replies looked like chat messages floating between posts (ours right-aligned in a lavender bubble), so you couldn't tell which post they belonged to.

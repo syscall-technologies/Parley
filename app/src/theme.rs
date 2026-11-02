@@ -18,6 +18,9 @@ pub struct Palette {
     /// Channel thread cards (a post and its replies) and their border and dividers.
     pub card: Hsla,
     pub card_border: Hsla,
+    /// Search-term `<mark>` background (a CSS colour for message HTML). The HTML
+    /// view can't recolour marked text, so dark uses a muted amber under the light text.
+    pub mark: &'static str,
 }
 
 pub fn color(hex: u32) -> Hsla {
@@ -32,6 +35,7 @@ pub fn palette(cx: &App) -> Palette {
             other_bubble: color(0x2d2d2d),
             card: color(0x292929),
             card_border: color(0x3d3d3d),
+            mark: "#8a6400",
         }
     } else {
         Palette {
@@ -40,6 +44,7 @@ pub fn palette(cx: &App) -> Palette {
             other_bubble: color(0xffffff),
             card: color(0xffffff),
             card_border: color(0xe0e0e0),
+            mark: "#fef08a",
         }
     }
 }
