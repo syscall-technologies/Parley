@@ -29,6 +29,9 @@ const TYPING_TIMEOUT: Duration = Duration::from_secs(6);
 const REPLY_INDENT: f32 = 40.;
 /// Teams only shows read receipts in chats up to this many members.
 const READ_RECEIPT_MAX_MEMBERS: usize = 20;
+/// There is no push for other people's reads: while a chat is open and the window is in
+/// front, "Seen" is re-read this often.
+const HORIZON_REFRESH: Duration = Duration::from_secs(20);
 /// Jumping to an old message pages back at most this many times (~50 messages each) before giving up.
 const MAX_JUMP_PAGES: u32 = 60;
 /// The jumped-to message stays tinted this long, then fades out over `HIGHLIGHT_FADE`.
@@ -187,6 +190,21 @@ impl ConversationView {
         };
         view.set_messages(backend.cached_messages(&conv));
         view.refresh(cx);
+        // Ends when the chat closes (the view is dropped).
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(HORIZON_REFRESH).await;
+                let alive = this.update(cx, |view, cx| {
+                    if horizon_refresh_due(view.is_channel, view.members.len(), view.window_active) {
+                        view.load_horizons(cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         view
     }
 
@@ -222,7 +240,7 @@ impl ConversationView {
 
     /// Re-fetches who has read what (on open, resync and new messages; there is no push for it).
     fn load_horizons(&mut self, cx: &mut Context<Self>) {
-        if self.is_channel || self.members.len() > READ_RECEIPT_MAX_MEMBERS {
+        if !shows_receipts(self.is_channel, self.members.len()) {
             return;
         }
         let task = self.backend.read_horizons(self.conv.clone());
@@ -914,6 +932,16 @@ impl ConversationView {
     }
 }
 
+/// "Seen" is shown in 1:1 and group chats up to [`READ_RECEIPT_MAX_MEMBERS`], not channels.
+fn shows_receipts(is_channel: bool, members: usize) -> bool {
+    !is_channel && members <= READ_RECEIPT_MAX_MEMBERS
+}
+
+/// Periodic "Seen" refresh: only for chats that show it, and only while the window is in front.
+fn horizon_refresh_due(is_channel: bool, members: usize, window_active: bool) -> bool {
+    window_active && shows_receipts(is_channel, members)
+}
+
 /// The newest message from someone else, if a read receipt for it is due.
 fn receipt_due(messages: &[Message], me: &str, last_read: Option<&str>, window_active: bool) -> Option<Message> {
     let newest = messages.iter().rev().find(|m| !m.message_type.starts_with("Control/"))?;
@@ -1095,6 +1123,14 @@ impl Render for ConversationView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seen_refresh_only_for_open_chats_in_front() {
+        assert!(horizon_refresh_due(false, 2, true));
+        assert!(!horizon_refresh_due(false, 2, false), "window in the back");
+        assert!(!horizon_refresh_due(true, 2, true), "channel");
+        assert!(!horizon_refresh_due(false, READ_RECEIPT_MAX_MEMBERS + 1, true), "large group");
+    }
 
     #[test]
     fn read_receipt_waits_for_the_window() {
