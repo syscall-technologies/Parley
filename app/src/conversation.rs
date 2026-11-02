@@ -11,8 +11,9 @@ use gpui::{
 };
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::text::{TextView, TextViewStyle};
-use gpui_component::{ActiveTheme, Sizable};
-use teams_core::chat::{Message, QUICK_REACTIONS, Reaction, reaction_emoji};
+use gpui_component::tooltip::Tooltip;
+use gpui_component::{ActiveTheme, Icon, IconName, Sizable};
+use teams_core::chat::{self, Horizon, Message, QUICK_REACTIONS, Reaction, reaction_emoji};
 use teams_core::mt::Profile;
 use teams_core::richtext::{self, Display};
 
@@ -26,6 +27,8 @@ const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
 const TYPING_TIMEOUT: Duration = Duration::from_secs(6);
 /// Extra indent for replies in channel threads.
 const REPLY_INDENT: f32 = 40.;
+/// Teams only shows read receipts in chats up to this many members.
+const READ_RECEIPT_MAX_MEMBERS: usize = 20;
 
 /// Asks the shell to open the 1:1 chat with someone (from a profile card).
 pub struct OpenChatWith(pub String);
@@ -81,6 +84,8 @@ pub struct ConversationView {
     profile_card: Option<ProfileCard>,
     /// Channel threads the user expanded.
     expanded: std::collections::HashSet<String>,
+    /// Members' read positions, for "Seen" under our latest message (chats only).
+    horizons: Vec<Horizon>,
     error: Option<SharedString>,
 }
 
@@ -121,6 +126,7 @@ impl ConversationView {
             last_read: None,
             profile_card: None,
             expanded: Default::default(),
+            horizons: Vec::new(),
             error: None,
         };
         view.set_messages(backend.cached_messages(&conv));
@@ -134,6 +140,7 @@ impl ConversationView {
 
     /// Pulls new messages from the server.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.load_horizons(cx);
         let task = self.backend.sync_messages(self.conv.clone(), self.limit);
         cx.spawn(async move |this, cx| {
             let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
@@ -151,9 +158,64 @@ impl ConversationView {
     /// Re-reads the visible window from the cache (after a push, send or action).
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let messages = self.backend.cached_window(&self.conv, self.limit);
+        self.load_horizons(cx);
         self.typing = None;
         self.set_messages(messages);
         cx.notify();
+    }
+
+    /// Re-fetches who has read what (on open, resync and new messages; there is no push for it).
+    fn load_horizons(&mut self, cx: &mut Context<Self>) {
+        if self.is_channel || self.members.len() > READ_RECEIPT_MAX_MEMBERS {
+            return;
+        }
+        let task = self.backend.read_horizons(self.conv.clone());
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |view, cx| match result {
+                Ok(horizons) => {
+                    view.horizons = horizons;
+                    cx.notify();
+                }
+                Err(e) => log::debug!("read horizons: {e}"),
+            })
+        })
+        .detach();
+    }
+
+    /// "Seen" / "Seen by N" under our newest message, with who in a tooltip.
+    fn render_receipt(&self, msg: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let me = self.backend.me.as_str();
+        let newest_mine = self.rows.iter().rev().find(|r| r.mine && matches!(r.display, Display::Html(_)))?;
+        if newest_mine.msg != msg {
+            return None;
+        }
+        let message = self.messages.get(msg)?;
+        // `members` only lists people with known names; the horizons are the full roster.
+        if self.horizons.len() > READ_RECEIPT_MAX_MEMBERS {
+            return None;
+        }
+        let others = self.horizons.iter().filter(|h| !h.mri.ends_with(me)).count();
+        let seen = chat::seen_by(&self.horizons, &message.id, me);
+        let label = receipt_label(seen.len(), others)?;
+        let names: Vec<String> = seen
+            .iter()
+            .map(|mri| self.members.iter().find(|(m, _)| m == mri).map_or("Unknown".into(), |(_, n)| n.clone()))
+            .collect();
+        let tip = format!("Seen by {}", names.join(", "));
+        Some(
+            div()
+                .id(SharedString::from(format!("seen-{}", message.id)))
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(Icon::new(IconName::Eye).size_3())
+                .child(label)
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .into_any_element(),
+        )
     }
 
     pub fn set_typing(&mut self, who: Option<String>, cx: &mut Context<Self>) {
@@ -459,6 +521,7 @@ impl ConversationView {
         let deleted = matches!(row.display, Display::Deleted);
         let toolbar = (self.hovered == Some(ix) && !deleted && !matches!(row.display, Display::Notice(_)))
             .then(|| self.render_toolbar(row.msg, cx).into_any_element());
+        let receipt = if row.mine { self.render_receipt(row.msg, cx) } else { None };
         let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
         let Some(message) = self.messages.get(row.msg) else { return div().into_any_element() };
         let palette = theme::palette(cx);
@@ -594,6 +657,7 @@ impl ConversationView {
                 .child(bubble)
                 .children(reactions)
                 .children(reply)
+                .children(receipt)
                 .into_any_element();
         }
 
@@ -752,6 +816,16 @@ fn thread_rows(messages: &[Message], me: &str, expanded: &std::collections::Hash
     out
 }
 
+/// Read receipt text for our message, given how many of the `others` members have read it.
+fn receipt_label(seen: usize, others: usize) -> Option<String> {
+    match (seen, others) {
+        (0, _) => None,
+        (_, 1) => Some("Seen".into()),
+        (s, o) if s >= o => Some("Seen by everyone".into()),
+        (s, _) => Some(format!("Seen by {s}")),
+    }
+}
+
 /// "14:05" today, "Mon 14:05" this week, "29/10/2026 14:05" otherwise (local time).
 pub fn format_time(ms: i64) -> String {
     let Some(t) = DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(&Local)) else {
@@ -798,5 +872,18 @@ impl Render for ConversationView {
             .child(list(self.list.clone(), cx.processor(Self::render_row)).flex_1().pb_4())
             .child(composer)
             .children(profile_card)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receipt_labels() {
+        assert_eq!(receipt_label(0, 1), None);
+        assert_eq!(receipt_label(1, 1).as_deref(), Some("Seen"));
+        assert_eq!(receipt_label(2, 5).as_deref(), Some("Seen by 2"));
+        assert_eq!(receipt_label(5, 5).as_deref(), Some("Seen by everyone"));
     }
 }

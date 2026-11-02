@@ -474,6 +474,48 @@ pub async fn conversation_properties(session: &Session, conversation_id: &str) -
     Ok(conv["properties"].take())
 }
 
+/// A member's read position in a chat: they have read up to message `read_up_to`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Horizon {
+    pub mri: String,
+    pub read_up_to: i64,
+}
+
+/// Every member's consumption horizon (read receipts), as the web client fetches them.
+pub async fn consumption_horizons(session: &Session, conversation_id: &str) -> Result<Vec<Horizon>> {
+    let (base, token) = chat_base(session).await?;
+    let resp = session
+        .http()
+        .get(format!("{base}/v1/threads/{}/consumptionhorizons", encode(conversation_id)))
+        .header("Authentication", format!("skypetoken={token}"))
+        .header("behavioroverride", "redirectAs404")
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(Error::Status("chatsvc consumption horizons", status.as_u16(), resp.text().await?));
+    }
+    Ok(parse_horizons(&resp.json().await?))
+}
+
+/// `{"consumptionhorizons":[{"id": mri, "consumptionhorizon": "{msgId};{readAtMs};{clientMsgId}"}]}`.
+pub fn parse_horizons(body: &serde_json::Value) -> Vec<Horizon> {
+    let Some(list) = body["consumptionhorizons"].as_array() else { return Vec::new() };
+    list.iter()
+        .filter_map(|h| {
+            let mri = h["id"].as_str()?.to_string();
+            let read_up_to = h["consumptionhorizon"].as_str()?.split(';').next()?.parse().ok()?;
+            Some(Horizon { mri, read_up_to })
+        })
+        .collect()
+}
+
+/// Members other than `me` who have read message `message_id`.
+pub fn seen_by<'a>(horizons: &'a [Horizon], message_id: &str, me: &str) -> Vec<&'a str> {
+    let Ok(id) = message_id.parse::<i64>() else { return Vec::new() };
+    horizons.iter().filter(|h| !h.mri.ends_with(me) && h.read_up_to >= id).map(|h| h.mri.as_str()).collect()
+}
+
 /// "Mark all as read": one consumption horizon per (conversation, newest message).
 pub async fn mark_all_read(session: &Session, newest: &[(String, Message)]) -> Result<()> {
     let (base, token) = chat_base(session).await?;
@@ -601,5 +643,24 @@ mod tests {
         let t = super::chrono_like_now();
         assert_eq!(t.len(), 24, "{t}");
         assert!(t.starts_with("20") && t.ends_with('Z') && &t[10..11] == "T");
+    }
+
+    #[test]
+    fn horizons_parsed_and_seen_by() {
+        // Shape from a live 1:1 GET .../threads/{id}/consumptionhorizons (ids shortened).
+        let body = serde_json::json!({"id": "19:a_b@unq.gbl.spaces", "version": "1", "consumptionhorizons": [
+            {"id": "8:orgid:me", "consumptionhorizon": "1793636454682;1793636454930;692602697406832413", "messageVisibilityTime": 1},
+            {"id": "8:orgid:bob", "consumptionhorizon": "1793636000000;1793637696305;1", "messageVisibilityTime": 1},
+            {"id": "8:orgid:eve", "consumptionhorizon": "garbage"}]});
+        let h = parse_horizons(&body);
+        assert_eq!(h, vec![
+            Horizon { mri: "8:orgid:me".into(), read_up_to: 1793636454682 },
+            Horizon { mri: "8:orgid:bob".into(), read_up_to: 1793636000000 },
+        ]);
+        assert_eq!(seen_by(&h, "1793636000000", "me"), vec!["8:orgid:bob"]);
+        assert_eq!(seen_by(&h, "1793635999999", "me"), vec!["8:orgid:bob"]);
+        assert!(seen_by(&h, "1793636454682", "me").is_empty(), "never counts ourselves");
+        assert!(seen_by(&h, "not-an-id", "me").is_empty());
+        assert!(parse_horizons(&serde_json::json!({})).is_empty());
     }
 }

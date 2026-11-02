@@ -238,3 +238,9 @@ Activity read state (`captures/teams5.har`, checked live):
 | Channels | `TeamsChannel` |
 | Group chats | `Chat` |
 | Images | `Message` + `File` with image filters |
+
+## Read receipts of other members (verified 2026-11-02)
+- `GET {chatService}/v1/threads/{urlencoded conv}/consumptionhorizons` (skypetoken, `behavioroverride: redirectAs404`) returns `{"id", "version", "consumptionhorizons":[{"id": mri, "consumptionhorizon": "{msgId};{readAtMs};{clientmessageid}", "messageVisibilityTime"}]}`, one entry per member, ourselves included.
+- A member has seen message X when the first field (a message id, i.e. its arrival ms) is `>= X`.
+- Works for 1:1 and group chats. The web client only asks for 1:1 chats and group chats up to `maxRosterSizeInGroupChatChatServiceLimit` members (Teams: 20). It does not ask for channels.
+- No push seen: in `teams2.har` and `teams3.har` the web client re-fetches this endpoint about every 10 s while a 1:1 chat is open. Live, our own horizon PUT on `48:notes` produced no Trouter push either. Whether another member's read is pushed is **not verified**, because no one read a message during the listen window.

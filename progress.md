@@ -73,7 +73,6 @@ These are listed in `plan.md` under "Deferred checks":
    - Signed `.app`, and an idle benchmark against official Teams.
 2. **Polish:**
    - Jump to the exact message from search or Activity results.
-   - "Seen by" read receipts.
    - Emoji, GIF and sticker pickers; formatting toolbar.
    - Pausing gpui's display link while idle.
 3. **Phase 2** (M8–M13): meeting recon captures, NGC signaling, media transport (ICE/SRTP), audio/video in, **screenshare out with ScreenCaptureKit + VideoToolbox (the original goal)**, then full meeting/calling parity.
@@ -95,6 +94,23 @@ These are listed in `plan.md` under "Deferred checks":
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-02: "Seen" / "Seen by" read receipts
+
+- The HARs show the web client reading members' read positions from `GET /v1/threads/{conv}/consumptionhorizons`; written up in `docs/protocol.md`.
+- `teams-core::chat`: `consumption_horizons`, `parse_horizons` and `seen_by`, with tests.
+- `ConversationView`:
+  - Under our newest message, an eye icon with "Seen" (1:1), "Seen by N" or "Seen by everyone" (group chats). Hovering shows who has seen it.
+  - Not shown for channels or chats with more than 20 members (as in Teams).
+  - Horizons are re-fetched on open, on resync and on every new message in the open chat. There's no polling: no read push was found.
+- Our own receipts: no gap. `send_read_receipt` already runs on open and on every new message from someone else in the open chat.
+- Verified live:
+  - The endpoint answers for both 1:1 and group chats.
+  - Screenshots from a private instance show "Seen" in a 1:1 chat and "Seen by everyone" in a group chat.
+  - Our own horizon PUT works (`probe act 48:notes read …`).
+- Not verified:
+  - Whether Trouter pushes another member's read. A 25-minute listen saw no horizon change, and our own PUT on `48:notes` produced no push.
+  - Until that's known, "Seen" updates only when the chat reopens, a resync happens or a new message arrives (no 10 s polling like the web client).
 
 ## 2026-11-02: Activity read state persists
 

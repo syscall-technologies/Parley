@@ -245,6 +245,12 @@ impl Backend {
         });
     }
 
+    /// Members' read positions in a chat (for "Seen" / "Seen by").
+    pub fn read_horizons(&self, conv: String) -> JoinHandle<Result<Vec<chat::Horizon>>> {
+        let session = self.session.clone();
+        self.spawn(async move { chat::consumption_horizons(&session, &conv).await.map_err(|e| e.to_string()) })
+    }
+
     /// Starts the Trouter push channel; events arrive after the cache is updated.
     pub fn start_realtime(&self) -> mpsc::UnboundedReceiver<UiEvent> {
         let (ui_tx, ui_rx) = mpsc::unbounded_channel();
