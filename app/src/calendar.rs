@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Datelike, Duration as Days, Local, NaiveDate, TimeZone, Timelike};
+use chrono::{DateTime, Datelike, Duration as Days, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Timelike};
 use gpui::{
     AnyElement, Context, EventEmitter, FontWeight, Hsla, ScrollHandle, SharedString, Window, div, point, prelude::*,
     px,
@@ -74,10 +74,9 @@ impl CalendarView {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
-        let to_utc = |d: NaiveDate| {
-            Local.from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap()).earliest().map(|t| t.to_utc())
-        };
+        let to_utc = |d: NaiveDate| day_start(d).map(|t| t.to_utc());
         let (Some(from), Some(to)) = (to_utc(self.start), to_utc(self.start + Days::days(self.span.days()))) else { return };
+        let shown = (self.start, self.span);
         let fmt = |t: DateTime<chrono::Utc>| t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         self.loading = true;
         self.selected = None;
@@ -85,6 +84,10 @@ impl CalendarView {
         cx.spawn(async move |this, cx| {
             let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
             this.update(cx, |view, cx| {
+                // Clicking "›" twice quickly: only the answer for the week now shown counts.
+                if (view.start, view.span) != shown {
+                    return;
+                }
                 view.loading = false;
                 match result {
                     Ok(events) => {
@@ -231,9 +234,9 @@ impl CalendarView {
         let e = &self.events[ix];
         let (Some(start), Some(end)) = (parse(&e.start_time), parse(&e.end_time)) else { return div().into_any_element() };
         // Clip multi-day events to this day.
-        let day_start = Local.from_local_datetime(&day.and_hms_opt(0, 0, 0).unwrap()).earliest().unwrap();
+        let (Some(day_start), Some(day_end)) = (day_start(day), day_start(day + Days::days(1))) else { return div().into_any_element() };
         let from = start.max(day_start);
-        let to = end.min(day_start + Days::days(1));
+        let to = end.min(day_end);
         let minutes = |t: DateTime<Local>| (t - day_start).num_minutes() as f32;
         let top = minutes(from) / 60. * HOUR_HEIGHT;
         let height = ((minutes(to) - minutes(from)) / 60. * HOUR_HEIGHT).max(18.);
@@ -367,6 +370,16 @@ fn monday(d: NaiveDate) -> NaiveDate {
     d - Days::days(d.weekday().num_days_from_monday() as i64)
 }
 
+/// First instant of `day` in local time. Where midnight doesn't exist (DST starting at 00:00,
+/// e.g. America/Santiago), the day starts at the first hour that does.
+fn day_start(day: NaiveDate) -> Option<DateTime<Local>> {
+    first_valid_hour(day, |t| Local.from_local_datetime(&t))
+}
+
+fn first_valid_hour<T>(day: NaiveDate, local: impl Fn(NaiveDateTime) -> LocalResult<T>) -> Option<T> {
+    (0..3).find_map(|h| local(day.and_hms_opt(h, 0, 0)?).earliest())
+}
+
 fn parse(s: &str) -> Option<DateTime<Local>> {
     DateTime::parse_from_rfc3339(s).ok().map(|t| t.with_timezone(&Local))
 }
@@ -379,8 +392,11 @@ fn layout_day(events: &[Event], day: NaiveDate) -> Vec<(usize, usize, usize)> {
         .enumerate()
         .filter(|(_, e)| !e.is_all_day_event)
         .filter_map(|(i, e)| Some((i, parse(&e.start_time)?, parse(&e.end_time)?)))
-        .filter(|(_, s, e)| s.date_naive() <= day && e.date_naive() >= day && *e > *s)
+        .filter(|(_, s, e)| *e > *s)
         .collect();
+    // Overlap with the day, so a meeting ending at midnight doesn't show on the next day.
+    let (Some(day_start), Some(day_end)) = (day_start(day), day_start(day + Days::days(1))) else { return Vec::new() };
+    items.retain(|(_, s, e)| *e > day_start && *s < day_end);
     items.sort_by_key(|(_, s, _)| *s);
     let mut out = Vec::new();
     let mut group: Vec<(usize, usize, DateTime<Local>)> = Vec::new(); // (event, lane, end)
@@ -436,6 +452,24 @@ mod tests {
         let mut laid = layout_day(&events, day);
         laid.sort();
         assert_eq!(laid, vec![(0, 0, 2), (1, 1, 2), (2, 0, 1)]);
+    }
+
+    #[test]
+    fn meeting_ending_at_midnight_stays_on_its_day() {
+        let day = NaiveDate::from_ymd_opt(2026, 10, 29).unwrap();
+        let next = day + Days::days(1);
+        let at = |d: NaiveDate, h: u32| Local.from_local_datetime(&d.and_hms_opt(h, 0, 0).unwrap()).unwrap().to_rfc3339();
+        let events = vec![ev(&at(day, 23), &at(next, 0)), ev(&at(day, 23), &at(next, 1))];
+        assert_eq!(layout_day(&events, day).len(), 2);
+        assert_eq!(layout_day(&events, next).iter().map(|(i, _, _)| *i).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn day_without_midnight_starts_at_first_valid_hour() {
+        let day = NaiveDate::from_ymd_opt(2026, 9, 6).unwrap();
+        // Like America/Santiago on the day DST starts: 00:00-00:59 doesn't exist.
+        let gap = |t: NaiveDateTime| if t.hour() == 0 { LocalResult::None } else { LocalResult::Single(t) };
+        assert_eq!(first_valid_hour(day, gap), day.and_hms_opt(1, 0, 0));
     }
 
     #[test]
