@@ -83,6 +83,9 @@ The response is `201 {"OriginalArrivalTime":<ms>}`. **That timestamp is the mess
 - The web client draws the thumbnails from that AMS object, not from SharePoint (`teams3.har`: `GET …/views/imgo?v=1` then `…/views/img_thumb_small?v=1`, cookie auth). Fetching with `Authorization: skype_token <token>` works (live).
 - `GET …/v1/objects/{id}/` (no view) lists the object's views with their sizes. For a 5084×2592 screenshot: `imgo` is a downscaled JPEG (~42 KB), `img_small` ~26 KB, `imgpsh_fullsize` is the original PNG (~950 KB).
 - The app shows image attachments with an AMS preview as thumbnails (`imgo`) and opens `imgpsh_fullsize` full size on click (`richtext::attachments`). Other files stay links.
+- Copy image and Download fetch `imgpsh_fullsize` (the original file, same skype-token GET) and save it under the file's `fileName`; checked live (read-only): the saved file is the original 5084×2592 PNG.
+- "Open in browser" and "Copy link" use `fileInfo.shareUrl` (a OneDrive sharing link, `https://{tenant}-my.sharepoint.com/:i:/g/personal/…`), falling back to `objectUrl`.
+- **Not captured yet:** forwarding/sharing a message or file ("Share"), and "Favorite" on a file. `teams2`–`teams5.har` only have chat-list favorites (`conversationFolders` `AddItem`/`RemoveItem` on the `~Favorites` folder), no message forward and no OneDrive/SharePoint favorite or follow call. Both menu items are disabled.
 
 ## Presence
 **Set:** `PUT /ups/{geo}/v1/me/forceavailability/` with `{"availability":"DoNotDisturb"}`.

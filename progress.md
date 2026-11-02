@@ -10,7 +10,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - **M5** (compose) is implemented, with its API verified live; the UI click-through is deferred.
   - **M7** (non-call features) is about two-thirds done.
 - **Phases 2 and 3** (meetings and screenshare, then Linux and Windows) haven't started.
-- 87 tests pass (`cargo test --workspace`). The ponytail quality review's must/should findings are all fixed (`ponytail-review-2026-11-02.md` and `review-fixes-report-2026-11-02.md` sit next to the repo, in `/Users/seb/orca/workspaces/msteams-rework/`). The working tree is committed. The full history is in `git log` and the dated entries below.
+- 94 tests pass (`cargo test --workspace`). The ponytail quality review's must/should findings are all fixed (`ponytail-review-2026-11-02.md` and `review-fixes-report-2026-11-02.md` sit next to the repo, in `/Users/seb/orca/workspaces/msteams-rework/`). The working tree is committed. The full history is in `git log` and the dated entries below.
 
 ### What works today, against Boss's real tenant
 - **Sign-in and session:**
@@ -52,6 +52,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - `MSTEAMS_DEBUG_THEME=light|dark` (overrides the saved theme, for screenshots)
   - `RUST_LOG=…`
   - Screenshots: `target/tmp/shot.sh` runs a private instance and closes only its own PID.
+  - `MSTEAMS_DEBUG_CLICKS="wait:20;move:x,y;left:x,y;right:x,y;key:escape"`: real mouse and key input through gpui (`Window::dispatch_event`), for click tests without Accessibility access. Points are from the content's top-left, 28 pt under the window's title bar; steps are 1.5 s apart, counted from sign-in.
 - Requirements:
   - Rust 1.99.1 (pinned in `rust-toolchain.toml`) and Xcode's Metal toolchain.
   - Santa: `AllowedPathRegex` for this repo's `target/` (edited profile `~/Downloads/santa_standalone.msteams-rework.mobileconfig`).
@@ -86,8 +87,8 @@ These are listed in `plan.md` under "Deferred checks":
    - Edit still drops bold, list and code formatting (mentions, emoji, images and quotes are kept).
    - Deleting the newest message doesn't update the chat preview until the next resync.
    - **In progress (Boss, 2026-11-02, reference screenshots in `target/tmp/specs/shots/teams-ref-1..4.png`):**
-     1. Full-size image viewer: right-click → Copy image / Download; Esc closes; Teams viewer header (sender, file name, time, Show message, zoom, download) and ‹ › through the chat's images.
-     2. Hovering an image in the chat: Share (forward) button and a "…" menu with Open in browser, Download, Share, Copy link, Favorite.
+     1. ~~Full-size image viewer~~ (done 2026-11-02, see log).
+     2. ~~Image hover actions~~ (done 2026-11-02, except Share and Favorite, which need a capture).
      3. Message hover bar like Teams: 👍 ❤️ 😆 🤔 👀, "More reactions" (emoji picker), Quote (99), and "…" more actions.
      4. Emoji picker popover: "Find something fun" search, Recent, category tabs; reacting with any emoji.
      5. The same emoji picker in the compose box, inserting the emoji at the cursor.
@@ -112,6 +113,23 @@ These are listed in `plan.md` under "Deferred checks":
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-02: Image viewer and image actions like Teams (Boss request)
+
+Reference: `target/tmp/specs/shots/teams-ref-3.png` (viewer) and `teams-ref-4.png` (hover actions) in the dev workspace. One commit per item:
+
+1. **Viewer.** Header bar with ←, sender, file name, time and **Show message** (closes the viewer and jumps to the message), zoom out/in (×1.25, 25–400 %, scrollable when larger than the pane), and download. ‹ › and Left/Right go through the conversation's images, with no wrap-around; there's a thumbnail strip at the bottom; Esc or ← closes the viewer and gives the composer focus back. Right-click on the image: **Copy image** (the original PNG/JPEG on the macOS clipboard through gpui's `ClipboardItem::new_image`) and **Download** (to `~/Downloads` under the file's name, `name (1).png`… if taken; a "Saved to …" notice). A click beside the image no longer closes the viewer (Teams doesn't either). `ImagePreview` now carries the file name.
+2. **Hover actions on inline images.** A Share icon and "…" at the image's top-right. The menu has Open in browser, Download, Share, Copy link and Favorite. Open in browser and Copy link use the file's OneDrive sharing link (`fileInfo.shareUrl`, else `objectUrl`). **Share and Favorite are disabled** (tooltip "Needs a capture"): the HARs have neither a message/file forward nor a file favorite (see `docs/protocol.md`).
+
+- Dev aid `MSTEAMS_DEBUG_CLICKS` (real gpui input events, see How to run): no Accessibility permission was available for Orca Computer Use, and this drives the real handlers.
+- Tests: `downloads_never_overwrite`, `viewer_steps_without_wrapping`, `image_file_url_without_share_link_is_the_file`, plus the share link in `image_attachments_are_previews`. 94 tests pass after rebasing on dev (with the emoji work); `cargo build -p msteams` adds no warnings.
+- **Click-tested** (private instance, the Dorian Scholz chat, `MSTEAMS_DEBUG_CLICKS`; screenshots `target/tmp/specs/shots/images-*.png` in the dev workspace):
+  - Opening the viewer from a thumbnail; Right ×2 to the last image (› hidden); zoom in; viewer download twice (`… .png`, then `… (1).png`, both 746 KB PNGs, then deleted).
+  - Right-click → menu → Copy image (the clipboard held a 949 KB PNG; Boss's clipboard text was restored afterwards).
+  - Show message; Esc.
+  - Hovering shows the overlay; "…" opens the menu; Copy link (copied the `:i:/g/` link); Download from the menu (notice shown, file deleted after).
+- **Only built:** Open in browser (it calls `cx.open_url` with the same URL as Copy link), zoom out, clicking strip thumbnails, the ‹ button (the › and Left/Right paths were tested), and the Share/Favorite tooltips.
+- Known: when an image is the first thing in a message, the message hover bar (reactions) overlaps the top of the image overlay; that bar is being reworked separately.
 
 ## 2026-11-02: Teams hover bar, emoji picker for reactions and compose (Boss request, items 3–5)
 
