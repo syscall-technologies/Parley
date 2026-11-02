@@ -95,6 +95,8 @@ pub struct Attachment {
 /// for a thumbnail; `imgpsh_fullsize` is the original.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImagePreview {
+    /// The file's name, e.g. `Screenshot 2026-11-02 at 17.19.07.png`.
+    pub name: String,
     pub thumb_url: String,
     pub full_url: String,
     pub width: u32,
@@ -133,7 +135,7 @@ fn image_preview(file: &serde_json::Value, name: &str) -> Option<ImagePreview> {
         Some(object) => format!("{object}/views/imgpsh_fullsize"),
         None => thumb_url.clone(),
     };
-    Some(ImagePreview { full_url, width: dim("previewWidth"), height: dim("previewHeight"), thumb_url })
+    Some(ImagePreview { name: name.to_string(), full_url, width: dim("previewWidth"), height: dim("previewHeight"), thumb_url })
 }
 
 re!(MD_BOLD, r"\*\*([^*\n]+)\*\*");
@@ -384,6 +386,7 @@ mod tests {
         assert_eq!(
             a[0].image,
             Some(ImagePreview {
+                name: "Screenshot 1.png".into(),
                 thumb_url: format!("{ams}/views/imgo"),
                 full_url: format!("{ams}/views/imgpsh_fullsize"),
                 width: 5084,

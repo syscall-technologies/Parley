@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 use gpui::{
-    Anchor, AnyElement, Context, ElementId, Entity, EventEmitter, FontWeight, ListAlignment, ListOffset, ListState,
-    SharedString, WeakEntity, Window, div, img, list, prelude::*, px,
+    Anchor, AnyElement, Context, ElementId, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, ListAlignment,
+    ListOffset, ListState, SharedString, WeakEntity, Window, div, img, list, prelude::*, px, relative, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
@@ -15,6 +15,7 @@ use gpui_component::popover::Popover;
 use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Icon, IconName, Sizable};
+use gpui_kit_assets::IconName as Lucide;
 use teams_core::chat::{self, Horizon, Message, QUICK_REACTIONS, Reaction, reaction_emoji};
 use teams_core::mt::Profile;
 use teams_core::richtext::{self, Display, ImagePreview};
@@ -48,6 +49,11 @@ const MAX_JUMP_PAGES: u32 = 60;
 /// The jumped-to message stays tinted this long, then fades out over `HIGHLIGHT_FADE`.
 const HIGHLIGHT_HOLD: Duration = Duration::from_millis(1500);
 const HIGHLIGHT_FADE: Duration = Duration::from_millis(1000);
+/// Status notices ("Saved to …") disappear after this long.
+const NOTICE_TIMEOUT: Duration = Duration::from_secs(6);
+/// Image viewer zoom: each click multiplies or divides by this, within the limits.
+const ZOOM_STEP: f32 = 1.25;
+const ZOOM_LIMITS: (f32, f32) = (0.25, 4.);
 
 /// Asks the shell to open the 1:1 chat with someone (from a profile card).
 pub struct OpenChatWith(pub String);
@@ -59,6 +65,13 @@ pub struct JumpMissed;
 struct Jump {
     id: String,
     pages: u32,
+}
+
+/// Full-size image viewer: the image (its message and original's URL) and the zoom.
+struct Viewer {
+    msg: String,
+    url: String,
+    zoom: f32,
 }
 
 /// Profile card state: who, and their profile once loaded.
@@ -162,8 +175,12 @@ pub struct ConversationView {
     highlight: Option<(String, Option<Instant>)>,
     /// Search terms marked in a message opened from search: (message id, query).
     marked: Option<(String, String)>,
-    /// Full-size image shown over the conversation (an image attachment's URL).
-    viewer: Option<String>,
+    /// Full-size image shown over the conversation.
+    viewer: Option<Viewer>,
+    /// Takes the viewer's keys (Esc, Left, Right).
+    viewer_focus: FocusHandle,
+    /// Short status line, e.g. where an image was saved.
+    notice: Option<SharedString>,
     /// Message whose "add reaction" choices are open.
     reacting: Option<String>,
     /// Hover bar's "More reactions" picker: (message id, picker).
@@ -229,6 +246,8 @@ impl ConversationView {
             highlight: None,
             marked: None,
             viewer: None,
+            viewer_focus: cx.focus_handle(),
+            notice: None,
             reacting: None,
             emoji_picker: None,
             bar_menu: None,
@@ -741,7 +760,11 @@ impl ConversationView {
         }
         let deleted = matches!(row.display, Display::Deleted);
         let receipt = if row.mine { self.render_receipt(row.msg, cx) } else { None };
-        let thumbnails = self.rows.get(ix).map(|r| r.images.clone()).and_then(|images| self.render_thumbnails(&images, cx));
+        let thumbnails = self
+            .rows
+            .get(ix)
+            .map(|r| (self.messages[r.msg].id.clone(), r.images.clone()))
+            .and_then(|(msg, images)| self.render_thumbnails(&msg, &images, cx));
         let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
         let Some(message) = self.messages.get(row.msg) else { return div().into_any_element() };
         let id: SharedString = message.id.clone().into();
@@ -1046,7 +1069,7 @@ impl ConversationView {
     }
 
     /// Image attachments as a row of thumbnails (wrapping); a click opens the full image.
-    fn render_thumbnails(&self, images: &[ImagePreview], cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_thumbnails(&self, msg: &str, images: &[ImagePreview], cx: &mut Context<Self>) -> Option<AnyElement> {
         if images.is_empty() {
             return None;
         }
@@ -1054,7 +1077,7 @@ impl ConversationView {
         let cache = self.backend.images();
         let thumbs = images.iter().enumerate().map(|(i, image)| {
             let (w, h) = thumbnail_size(image.width, image.height);
-            let full = image.full_url.clone();
+            let (msg, full) = (msg.to_string(), image.full_url.clone());
             div()
                 .id(SharedString::from(format!("thumb-{i}-{}", image.thumb_url)))
                 .w(px(w))
@@ -1065,33 +1088,265 @@ impl ConversationView {
                 .border_color(theme.border)
                 .cursor_pointer()
                 .child(img(cache.resolve(&image.thumb_url)).size_full())
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.viewer = Some(full.clone());
-                    cx.notify();
-                }))
+                .on_click(cx.listener(move |view, _, window, cx| view.open_image(msg.clone(), full.clone(), window, cx)))
         });
         Some(div().pt_1().flex().flex_wrap().gap_2().children(thumbs).into_any_element())
     }
 
-    /// The full-size image over the conversation; a click anywhere closes it.
+    /// The conversation's image attachments in display order: (row, image).
+    fn gallery(&self) -> Vec<(usize, &ImagePreview)> {
+        self.rows.iter().enumerate().flat_map(|(ix, r)| r.images.iter().map(move |i| (ix, i))).collect()
+    }
+
+    fn open_image(&mut self, msg: String, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.viewer = Some(Viewer { msg, url, zoom: 1. });
+        window.focus(&self.viewer_focus, cx);
+        cx.notify();
+    }
+
+    fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.viewer = None;
+        if let Some(composer) = &self.composer {
+            composer.update(cx, |c, cx| c.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Moves the viewer `delta` images through the conversation's images.
+    fn step_image(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(viewer) = &self.viewer else { return };
+        let gallery = self.gallery();
+        let current = gallery.iter().position(|(ix, i)| self.messages[self.rows[*ix].msg].id == viewer.msg && i.full_url == viewer.url);
+        let Some((ix, image)) = current.and_then(|c| step(c, gallery.len(), delta)).map(|n| gallery[n]) else { return };
+        self.viewer = Some(Viewer { msg: self.messages[self.rows[ix].msg].id.clone(), url: image.full_url.clone(), zoom: 1. });
+        cx.notify();
+    }
+
+    fn zoom(&mut self, zoom_in: bool, cx: &mut Context<Self>) {
+        if let Some(viewer) = &mut self.viewer {
+            let zoom = if zoom_in { viewer.zoom * ZOOM_STEP } else { viewer.zoom / ZOOM_STEP };
+            viewer.zoom = zoom.clamp(ZOOM_LIMITS.0, ZOOM_LIMITS.1);
+            cx.notify();
+        }
+    }
+
+    /// Puts an image attachment's original on the clipboard.
+    fn copy_image(&mut self, url: String, cx: &mut Context<Self>) {
+        let task = self.backend.fetch_image(url);
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |view, cx| match result {
+                Ok(image) => {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
+                    view.set_notice("Image copied".into(), cx);
+                }
+                Err(e) => view.set_notice(format!("Couldn't copy the image: {e}").into(), cx),
+            })
+        })
+        .detach();
+    }
+
+    /// Saves an image attachment's original to ~/Downloads.
+    fn download_image(&mut self, url: String, name: String, cx: &mut Context<Self>) {
+        let task = self.backend.save_image(url, name);
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |view, cx| match result {
+                Ok(path) => view.set_notice(format!("Saved to {}", path.display()).into(), cx),
+                Err(e) => view.set_notice(format!("Couldn't download the image: {e}").into(), cx),
+            })
+        })
+        .detach();
+    }
+
+    fn set_notice(&mut self, notice: SharedString, cx: &mut Context<Self>) {
+        self.notice = Some(notice.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_TIMEOUT).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.notice.as_ref() == Some(&notice) {
+                    view.notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The full-size image over the conversation, like Teams: a header (sender, file, time,
+    /// Show message, zoom, download), ‹ › through the conversation's images and a strip of them.
     fn render_viewer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let url = self.viewer.as_ref()?;
+        let viewer = self.viewer.as_ref()?;
+        let gallery = self.gallery();
+        let current = gallery.iter().position(|(ix, i)| self.messages[self.rows[*ix].msg].id == viewer.msg && i.full_url == viewer.url);
+        let (row, name) = match current.map(|c| gallery[c]) {
+            Some((ix, image)) => (self.rows.get(ix), image.name.clone()),
+            None => (None, String::new()),
+        };
+        let cache = self.backend.images();
+        let (url, msg, zoom) = (viewer.url.clone(), viewer.msg.clone(), viewer.zoom);
+        let accent = cx.theme().primary;
+        let button = |id: &'static str, icon: Icon| {
+            div().id(id).p_2().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(gpui::white().opacity(0.1))).child(icon.size_5())
+        };
+        let header = div()
+            .h(px(64.))
+            .flex_none()
+            .px_4()
+            .flex()
+            .items_center()
+            .gap_3()
+            .bg(rgb(0x1f1f1f))
+            .child(button("viewer-back", Icon::new(IconName::ArrowLeft)).on_click(cx.listener(|view, _, window, cx| view.close_viewer(window, cx))))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).truncate().children(row.map(|r| r.sender.clone())))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(gpui::white().opacity(0.8))
+                            .child(div().min_w_0().truncate().child(name.clone()))
+                            .children(row.map(|r| div().flex_none().child(format!("| {} |", r.time))))
+                            .child(
+                                div()
+                                    .id("viewer-show-message")
+                                    .flex_none()
+                                    .text_color(accent)
+                                    .cursor_pointer()
+                                    .child("Show message")
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.close_viewer(window, cx);
+                                        view.jump_to(msg.clone(), None, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(button("viewer-zoom-out", Icon::new(Lucide::ZoomOut)).on_click(cx.listener(|view, _, _, cx| view.zoom(false, cx))))
+            .child(button("viewer-zoom-in", Icon::new(Lucide::ZoomIn)).on_click(cx.listener(|view, _, _, cx| view.zoom(true, cx))))
+            .child(div().w(px(1.)).h(px(24.)).bg(gpui::white().opacity(0.3)))
+            .child(button("viewer-download", Icon::new(Lucide::Download)).on_click(cx.listener({
+                let (url, name) = (url.clone(), name.clone());
+                move |view, _, _, cx| view.download_image(url.clone(), name.clone(), cx)
+            })));
+
+        let view = cx.entity().downgrade();
+        let image = div()
+            .id("viewer-scroll")
+            .size_full()
+            .overflow_scroll()
+            .flex()
+            .child(
+                // Auto margins center the image, and keep all of it scrollable once zoomed past the pane.
+                div()
+                    .id("viewer-image")
+                    .flex_none()
+                    .m_auto()
+                    .w(relative(zoom))
+                    .h(relative(zoom))
+                    .child(img(cache.resolve(&url)).size_full().object_fit(gpui::ObjectFit::Contain))
+                    .context_menu(move |menu, _window, _cx| {
+                        let (v1, v2, u1, u2, name) = (view.clone(), view.clone(), url.clone(), url.clone(), name.clone());
+                        menu.item(PopupMenuItem::new("Copy image").on_click(move |_, _, cx| {
+                            if let Some(v) = v1.upgrade() {
+                                v.update(cx, |v, cx| v.copy_image(u1.clone(), cx));
+                            }
+                        }))
+                        .item(PopupMenuItem::new("Download").on_click(move |_, _, cx| {
+                            if let Some(v) = v2.upgrade() {
+                                v.update(cx, |v, cx| v.download_image(u2.clone(), name.clone(), cx));
+                            }
+                        }))
+                    }),
+            );
+        let arrow = |id: &'static str, icon: IconName, delta: isize| {
+            current.and_then(|c| step(c, gallery.len(), delta)).map(|_| {
+                div()
+                    .id(id)
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .when(delta < 0, |d| d.left_2())
+                    .when(delta > 0, |d| d.right_2())
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .p_2()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(|d| d.bg(gpui::white().opacity(0.1)))
+                            .child(Icon::new(icon).size_8()),
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| view.step_image(delta, cx)))
+            })
+        };
+        let body = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .px(px(64.))
+            .py_6()
+            .child(image)
+            .children(arrow("viewer-prev", IconName::ChevronLeft, -1))
+            .children(arrow("viewer-next", IconName::ChevronRight, 1))
+            .children(self.notice.clone().map(|n| {
+                div().absolute().bottom_2().left_0().right_0().flex().justify_center().child(
+                    div().px_3().py_1().rounded(px(6.)).bg(rgb(0x1f1f1f)).text_sm().child(n),
+                )
+            }));
+        // The conversation's images, the current one framed.
+        let strip = (gallery.len() > 1).then(|| {
+            div().id("viewer-strip").flex_none().flex().justify_center().gap_2().pb_3().overflow_x_scroll().children(
+                gallery.iter().enumerate().map(|(n, (ix, image))| {
+                    let (msg, full) = (self.messages[self.rows[*ix].msg].id.clone(), image.full_url.clone());
+                    div()
+                        .id(("viewer-thumb", n))
+                        .flex_none()
+                        .w(px(96.))
+                        .h(px(64.))
+                        .rounded(px(4.))
+                        .overflow_hidden()
+                        .border_2()
+                        .border_color(if Some(n) == current { gpui::white() } else { gpui::transparent_black() })
+                        .when(Some(n) != current, |d| d.opacity(0.6))
+                        .cursor_pointer()
+                        .child(img(cache.resolve(&image.thumb_url)).size_full().object_fit(gpui::ObjectFit::Cover))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.viewer = Some(Viewer { msg: msg.clone(), url: full.clone(), zoom: 1. });
+                            cx.notify();
+                        }))
+                }),
+            )
+        });
         Some(
             div()
                 .id("image-viewer")
                 .absolute()
                 .inset_0()
-                .p_8()
                 .flex()
-                .items_center()
-                .justify_center()
-                .bg(gpui::black().opacity(0.85))
-                .cursor_pointer()
-                .child(img(self.backend.images().resolve(url)).size_full().object_fit(gpui::ObjectFit::Contain))
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.viewer = None;
-                    cx.notify();
+                .flex_col()
+                .bg(gpui::black().opacity(0.9))
+                .text_color(gpui::white())
+                .track_focus(&self.viewer_focus)
+                .on_key_down(cx.listener(|view, e: &KeyDownEvent, window, cx| {
+                    match e.keystroke.key.as_str() {
+                        "escape" => view.close_viewer(window, cx),
+                        "left" => view.step_image(-1, cx),
+                        "right" => view.step_image(1, cx),
+                        _ => return,
+                    }
+                    cx.stop_propagation();
                 }))
+                .child(header)
+                .child(body)
+                .children(strip)
                 .into_any_element(),
         )
     }
@@ -1265,6 +1520,11 @@ fn thumbnail_size(w: u32, h: u32) -> (f32, f32) {
 }
 
 /// "Seen" is shown in 1:1 and group chats up to [`READ_RECEIPT_MAX_MEMBERS`], not channels.
+/// The image `delta` steps from `current` among `len`, if any (no wrap-around, like Teams).
+fn step(current: usize, len: usize, delta: isize) -> Option<usize> {
+    current.checked_add_signed(delta).filter(|&n| n < len)
+}
+
 fn shows_receipts(is_channel: bool, members: usize) -> bool {
     !is_channel && members <= READ_RECEIPT_MAX_MEMBERS
 }
@@ -1461,6 +1721,7 @@ impl Render for ConversationView {
                 div().text_xs().italic().text_color(theme.muted_foreground).child(t.clone())
             }));
         let error = self.error.clone().map(|e| div().px_6().py_1().text_xs().text_color(theme.danger).child(e));
+        let notice = self.notice.clone().map(|n| div().px_6().py_1().text_xs().text_color(theme.muted_foreground).child(n));
         let seeking = self.jump.as_ref().filter(|j| j.pages > 0).map(|_| {
             div().px_6().py_1().text_xs().text_color(theme.muted_foreground).child("Finding the message in older history…")
         });
@@ -1472,6 +1733,7 @@ impl Render for ConversationView {
             .bg(theme::palette(cx).chat_bg)
             .child(header)
             .children(error)
+            .children(notice)
             .children(seeking)
             .child(list(self.list.clone(), cx.processor(Self::render_row)).flex_1().pb_4())
             .child(composer)
@@ -1580,6 +1842,15 @@ mod tests {
         let m = |id: &str| Message { id: id.into(), message_type: "Text".into(), ..Default::default() };
         let rows = chat_rows(&[m("1"), m("2")], "me", &mut Displays::default());
         assert!(rows.iter().all(|r| r.card.is_none()));
+    }
+
+    #[test]
+    fn viewer_steps_without_wrapping() {
+        assert_eq!(step(0, 3, 1), Some(1));
+        assert_eq!(step(2, 3, 1), None);
+        assert_eq!(step(0, 3, -1), None);
+        assert_eq!(step(2, 3, -1), Some(1));
+        assert_eq!(step(0, 0, 1), None);
     }
 
     #[test]

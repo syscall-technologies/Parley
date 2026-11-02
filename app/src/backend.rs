@@ -294,6 +294,31 @@ impl Backend {
         self.spawn(async move { chat::consumption_horizons(&session, &conv).await.map_err(|e| e.to_string()) })
     }
 
+    /// Downloads an image attachment's original (AMS `imgpsh_fullsize`), e.g. for the clipboard.
+    pub fn fetch_image(&self, url: String) -> JoinHandle<Result<Image>> {
+        let session = self.session.clone();
+        self.spawn(async move {
+            let bytes = ams::fetch(&session, &url).await.map_err(|e| e.to_string())?;
+            let format = sniff_format(&bytes).ok_or("not an image")?;
+            Ok(Image::from_bytes(format, bytes))
+        })
+    }
+
+    /// Saves an image attachment's original to ~/Downloads as `name`, or `name (1)`… if taken.
+    pub fn save_image(&self, url: String, name: String) -> JoinHandle<Result<std::path::PathBuf>> {
+        let session = self.session.clone();
+        self.spawn(async move {
+            let bytes = ams::fetch(&session, &url).await.map_err(|e| e.to_string())?;
+            let dir = dirs::download_dir().ok_or("no Downloads folder")?;
+            let path = (0..)
+                .map(|n| dir.join(numbered_name(&name, n)))
+                .find(|p| !p.exists())
+                .expect("unbounded range");
+            std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(path)
+        })
+    }
+
     /// Starts the Trouter push channel; events arrive after the cache is updated.
     pub fn start_realtime(&self) -> mpsc::UnboundedReceiver<UiEvent> {
         let (ui_tx, ui_rx) = mpsc::unbounded_channel();
@@ -883,6 +908,20 @@ impl ImageCache {
     }
 }
 
+/// `name` for n = 0, then `stem (n).ext` like Finder and browsers. Path separators in a
+/// sender-chosen name are replaced so the file stays in the target folder.
+fn numbered_name(name: &str, n: u32) -> String {
+    let name = name.replace(['/', '\\'], "_");
+    let name = if name.is_empty() || name.starts_with('.') { format!("image{name}") } else { name };
+    if n == 0 {
+        return name;
+    }
+    match name.rsplit_once('.') {
+        Some((stem, ext)) => format!("{stem} ({n}).{ext}"),
+        None => format!("{name} ({n})"),
+    }
+}
+
 fn sniff_format(bytes: &[u8]) -> Option<ImageFormat> {
     match bytes {
         [0x89, b'P', b'N', b'G', ..] => Some(ImageFormat::Png),
@@ -1057,5 +1096,15 @@ mod tests {
         assert_eq!(FolderOp::Add("Ops".into()).rebase(&fresh), None);
         assert_eq!(FolderOp::Expand { folder: "fav".into(), expanded: true }.rebase(&fresh), None);
         assert_eq!(FolderOp::Delete("gone".into()).rebase(&fresh), None);
+    }
+
+    #[test]
+    fn downloads_never_overwrite() {
+        assert_eq!(numbered_name("Screenshot 1.png", 0), "Screenshot 1.png");
+        assert_eq!(numbered_name("Screenshot 1.png", 1), "Screenshot 1 (1).png");
+        assert_eq!(numbered_name("archive.tar.gz", 2), "archive.tar (2).gz");
+        assert_eq!(numbered_name("README", 3), "README (3)");
+        assert_eq!(numbered_name("../../etc/x.png", 0), "image.._.._etc_x.png");
+        assert_eq!(numbered_name("", 0), "image");
     }
 }
