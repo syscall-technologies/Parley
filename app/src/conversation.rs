@@ -655,7 +655,7 @@ impl ConversationView {
                     .selectable(true)
                     .image_source(move |uri| images.resolve(uri))
                     .on_link_click(|url, _, _, cx| {
-                        if !url.starts_with("mention:") {
+                        if richtext::is_safe_link(url) {
                             cx.open_url(url);
                         }
                     })

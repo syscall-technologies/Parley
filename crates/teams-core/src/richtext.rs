@@ -94,7 +94,8 @@ fn attachments(m: &Message) -> Vec<(String, String)> {
 re!(MD_BOLD, r"\*\*([^*\n]+)\*\*");
 re!(MD_ITALIC, r"(^|[\s(])_([^_\n]+)_");
 re!(MD_INLINE_CODE, r"`([^`\n]+)`");
-re!(URL, r#"https?://[^\s<>"]+[^\s<>".,;:!?)\]]"#);
+// Runs on escaped text: `&amp;` may be part of a URL, `&quot;` (an escaped `"`) ends it.
+re!(URL, r#"https?://(?:[^\s<>"&]|&amp;)+[^\s<>".,;:!?)\]&]"#);
 
 /// Composer text → Teams message HTML. Supports a small markdown subset:
 /// paragraphs (blank line), line breaks, ```code blocks```, `inline code`,
@@ -197,7 +198,13 @@ fn format_duration(d: &str) -> String {
 }
 
 fn escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// Whether a link from message content may be opened: web and mail links only,
+/// never `file:`, `smb:` or app URL schemes from untrusted senders.
+pub fn is_safe_link(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "mailto"))
 }
 
 #[cfg(test)]
@@ -284,6 +291,25 @@ mod tests {
         assert_eq!(compose_html("see https://a.b/c?d=1."), r#"<p>see <a href="https://a.b/c?d=1">https://a.b/c?d=1</a>.</p>"#);
         assert_eq!(compose_html("x\n```sh\nls -la\n```\ny"), "<p>x</p><pre><code>ls -la</code></pre><p>y</p>");
         assert_eq!(compose_html("snake_case_name stays"), "<p>snake_case_name stays</p>");
+    }
+
+    #[test]
+    fn quotes_escaped_and_end_urls() {
+        let mut m = msg("RichText/Html", "");
+        m.properties = serde_json::json!({"files": r#"[{"fileName":"a","objectUrl":"https://x/\" onclick=\"y"}]"#});
+        assert_eq!(display(&m), Display::Html(r#"<p>📎 <a href="https://x/&quot; onclick=&quot;y">a</a></p>"#.into()));
+        assert_eq!(compose_html(r#"see "https://a.b/c?d=1&e=2""#), r#"<p>see &quot;<a href="https://a.b/c?d=1&amp;e=2">https://a.b/c?d=1&amp;e=2</a>&quot;</p>"#);
+    }
+
+    #[test]
+    fn only_web_and_mail_links_open() {
+        assert!(is_safe_link("https://teams.microsoft.com/l/chat/x"));
+        assert!(is_safe_link("http://example.com"));
+        assert!(is_safe_link("mailto:a@b.c"));
+        assert!(!is_safe_link("file:///System/Applications/Calculator.app"));
+        assert!(!is_safe_link("smb://attacker/share"));
+        assert!(!is_safe_link("vscode://x"));
+        assert!(!is_safe_link("javascript:alert(1)"));
     }
 
     #[test]
