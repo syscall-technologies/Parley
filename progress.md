@@ -85,7 +85,13 @@ These are listed in `plan.md` under "Deferred checks":
 2. **Polish:**
    - Edit still drops bold, list and code formatting (mentions, emoji, images and quotes are kept).
    - Deleting the newest message doesn't update the chat preview until the next resync.
-   - Emoji, GIF and sticker pickers; formatting toolbar.
+   - **In progress (Boss, 2026-11-02, reference screenshots in `target/tmp/specs/shots/teams-ref-1..4.png`):**
+     1. Full-size image viewer: right-click → Copy image / Download; Esc closes; Teams viewer header (sender, file name, time, Show message, zoom, download) and ‹ › through the chat's images.
+     2. Hovering an image in the chat: Share (forward) button and a "…" menu with Open in browser, Download, Share, Copy link, Favorite.
+     3. Message hover bar like Teams: 👍 ❤️ 😆 🤔 👀, "More reactions" (emoji picker), Quote (99), and "…" more actions.
+     4. Emoji picker popover: "Find something fun" search, Recent, category tabs; reacting with any emoji.
+     5. The same emoji picker in the compose box, inserting the emoji at the cursor.
+   - GIF and sticker pickers; formatting toolbar.
    - Pausing gpui's display link while idle.
 3. **Phase 2** (M8–M13): meeting recon captures, NGC signaling, media transport (ICE/SRTP), audio/video in, **screenshare out with ScreenCaptureKit + VideoToolbox (the original goal)**, then full meeting/calling parity.
 4. **Phase 3:** Linux (M14), then Windows (M15).
