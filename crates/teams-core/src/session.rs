@@ -99,7 +99,11 @@ impl Session {
         let grant = auth::refresh(&self.http, &account.tenant, &account.refresh_token, scope).await?;
         if let Some(rt) = grant.refresh_token.filter(|rt| *rt != account.refresh_token) {
             account.refresh_token = rt;
-            save_account(&account)?;
+            // A locked Keychain or a denied prompt must not throw away a valid token;
+            // the old refresh token stays usable for a while, and the next refresh retries.
+            if let Err(e) = save_account(&account) {
+                log::warn!("could not save the rotated refresh token: {e}");
+            }
         }
         let token = grant.access.token.clone();
         access.insert(scope, grant.access);
