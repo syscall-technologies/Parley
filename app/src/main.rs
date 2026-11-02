@@ -3,6 +3,7 @@ mod backend;
 mod calendar;
 mod chat_list;
 mod composer;
+mod emoji_picker;
 mod platform;
 mod search;
 mod settings;

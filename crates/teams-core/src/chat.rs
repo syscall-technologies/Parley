@@ -48,29 +48,30 @@ pub struct Reaction {
     pub mine: bool,
 }
 
-/// Reaction keys offered in the quick bar, in Teams' order.
-pub const QUICK_REACTIONS: [(&str, &str); 6] =
-    [("like", "👍"), ("heart", "❤️"), ("laugh", "😆"), ("surprised", "😮"), ("sad", "😢"), ("angry", "😡")];
+/// Reaction keys offered in the message hover bar, in Teams' order.
+pub const QUICK_REACTIONS: [(&str, &str); 5] =
+    [("like", "👍"), ("heart", "❤️"), ("laugh", "😆"), ("think", "🤔"), ("1f440_eyes", "👀")];
 
 /// Teams' named emoji keys (reactions and inline `itemid`s) without a code-point prefix.
-/// Taken from inline emoji `alt` texts and reaction keys seen in captures and live chats.
+/// Taken from inline emoji `alt` texts and reaction keys seen in captures and live chats;
+/// Teams' picker catalog (`emoji::by_key`) is checked first.
 const NAMED_EMOJI: &[(&str, &str)] = &[
-    ("angry", "😡"), ("bee", "🐝"), ("beer", "🍺"), ("bike", "🚲"), ("blankface", "😶"), ("bomb", "💣"),
-    ("bottlefeeding", "🍼"), ("cake", "🎂"), ("cat", "🐱"), ("chai", "🍵"), ("cheers", "🥂"), ("cheese", "🧀"),
+    ("bee", "🐝"), ("beer", "🍺"), ("blankface", "😶"), ("bomb", "💣"),
+    ("cake", "🎂"), ("chai", "🍵"), ("cheers", "🥂"), ("cheese", "🧀"),
     ("clappinghands", "👏"), ("confused", "😕"), ("cool", "😎"), ("crossedfingers", "🤞"), ("cry", "😢"),
     ("cwl", "😂"), ("doh", "😫"), ("dropthemic", "🎤"), ("dull", "🙄"), ("emo", "😑"), ("expressionless", "😑"),
     ("facepalm", "🤦"), ("faceholdingbacktears", "🥹"), ("facewithspiraleyes", "😵‍💫"), ("fearful", "😨"),
     ("fire", "🔥"), ("fistbump", "👊"), ("follow", "👉"), ("games", "🎮"), ("gift", "🎁"), ("giggle", "🤭"),
     ("grinningfacewithsmilingeyes", "😄"), ("handsinair", "🙌"), ("heart", "❤️"), ("hi", "👋"), ("highfive", "✋"),
-    ("holdon", "⌛"), ("holidayspirit", "🎄"), ("hut", "🛖"), ("idea", "💡"), ("inlove", "🥰"), ("laugh", "😆"),
-    ("laughrobot", "🤖"), ("launch", "🚀"), ("lemon", "🍋"), ("like", "👍"), ("loudlycrying", "😭"),
+    ("holdon", "⌛"), ("hut", "🛖"), ("idea", "💡"), ("inlove", "🥰"), ("laugh", "😆"),
+    ("launch", "🚀"), ("lemon", "🍋"), ("like", "👍"), ("loudlycrying", "😭"),
     ("magicwand", "🪄"), ("manshrug", "🤷‍♂️"), ("meltingface", "🫠"), ("mmm", "☺️"), ("muscle", "💪"),
     ("nerdy", "🤓"), ("ok", "👌"), ("party", "🥳"), ("peekingeye", "🫣"), ("penguin", "🐧"), ("pensive", "😔"),
-    ("person_in_bed", "🛌"), ("pointupindex", "☝️"), ("praying", "🙏"), ("puke", "🤮"), ("rainbowsmile", "🌈"),
-    ("relieved", "😌"), ("rock", "🤘"), ("rofl", "🤣"), ("running", "🏃"), ("sad", "🙁"), ("screamingfear", "😱"),
+    ("person_in_bed", "🛌"), ("pointupindex", "☝️"), ("praying", "🙏"), ("puke", "🤮"),
+    ("relieved", "😌"), ("rock", "🤘"), ("rofl", "🤣"), ("sad", "🙁"), ("screamingfear", "😱"),
     ("seenoevil", "🙈"), ("shrug", "🤷"), ("smile", "🙂"), ("smilebaby", "👶"), ("smileeyes", "😊"),
     ("smilerobot", "🤖"), ("smilingfacewithtear", "🥲"), ("smirk", "😏"), ("soccerball", "⚽"), ("stareyes", "🤩"),
-    ("stone", "🗿"), ("sun", "🌞"), ("surprised", "😮"), ("swear", "🤬"), ("sweatgrinning", "😅"), ("teapot", "🫖"),
+    ("sun", "🌞"), ("surprised", "😮"), ("swear", "🤬"), ("sweatgrinning", "😅"), ("teapot", "🫖"),
     ("think", "🤔"), ("tmi", "🤫"), ("tongueout", "😋"), ("upsidedownface", "🙃"), ("wink", "😉"),
     ("woman_climbing", "🧗‍♀️"), ("yes", "👍"),
 ];
@@ -90,6 +91,9 @@ pub fn reaction_emoji(key: &str) -> String {
         None => (name, None),
     };
     let tone = tone.and_then(|n| char::from_u32(0x1f3fa + n)).map(String::from).unwrap_or_default();
+    if let Some(e) = crate::emoji::by_key(base) {
+        return format!("{}{tone}", e.emoji);
+    }
     if let Some((_, e)) = NAMED_EMOJI.iter().find(|(k, _)| *k == base) {
         return format!("{e}{tone}");
     }

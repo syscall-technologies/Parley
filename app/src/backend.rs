@@ -527,6 +527,20 @@ impl Backend {
         }
     }
 
+    /// The emoji picker's Recent list, newest first (kept apart from `settings`, which the
+    /// shell saves from its own copy).
+    pub fn recent_emoji(&self) -> Vec<String> {
+        let json = self.store.lock().unwrap().get_kv("recent_emoji").ok().flatten();
+        json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
+    }
+
+    pub fn save_recent_emoji(&self, recent: &[String]) {
+        let json = serde_json::to_string(recent).unwrap_or_default();
+        if let Err(e) = self.store.lock().unwrap().set_kv("recent_emoji", &json) {
+            log::warn!("save recent emoji: {e}");
+        }
+    }
+
     /// Profile picture for `mri`, if downloaded; starts the download otherwise.
     pub fn avatar(&self, mri: &str, name: &str) -> Option<Arc<Image>> {
         if !mri.starts_with("8:") {

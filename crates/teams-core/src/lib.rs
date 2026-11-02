@@ -8,6 +8,7 @@ pub mod calendar;
 pub mod chat;
 pub mod csa;
 mod de;
+pub mod emoji;
 pub mod error;
 pub mod mt;
 pub mod notifications;
