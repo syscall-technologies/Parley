@@ -2,7 +2,7 @@
 
 Newest first. Every session ends with an entry here. Milestone checkboxes are in `plan.md`.
 
-## Current status (snapshot, 2026-10-30 night)
+## Current status (snapshot, 2026-11-02 evening)
 
 ### Where we are
 - **Phase 1, chat (macOS):**
@@ -10,7 +10,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - **M5** (compose) is implemented, with its API verified live; the UI click-through is deferred.
   - **M7** (non-call features) is about two-thirds done.
 - **Phases 2 and 3** (meetings and screenshare, then Linux and Windows) haven't started.
-- 82 tests pass (`cargo test --workspace`). The working tree is committed. The full history is in `git log` and the dated entries below.
+- 84 tests pass (`cargo test --workspace`). The ponytail quality review's must/should findings are all fixed (`ponytail-review-2026-11-02.md` and `review-fixes-report-2026-11-02.md` sit next to the repo, in `/Users/seb/orca/workspaces/msteams-rework/`). The working tree is committed. The full history is in `git log` and the dated entries below.
 
 ### What works today, against Boss's real tenant
 - **Sign-in and session:**
@@ -26,15 +26,20 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - Presence dots, profile, group-chat and team pictures, unread state, and a dock badge.
 - **Conversations:**
   - Rich text (mentions, emoji, code, quotes, lists, tables), inline images and GIFs (authenticated AMS), file attachments as links, post subjects.
-  - Reactions; edit, delete, reply and quote; channel threads (collapsed, "Show N earlier replies").
-  - Typing indicator, read receipts, history paging, and live updates over Trouter.
+  - Reactions; edit, delete, reply and quote (edits keep mentions, emoji, images and quotes).
+  - Channel threads drawn as Teams-style cards: post, divider, indented replies, "Show N earlier replies", Reply footer.
+  - Typing indicator, history paging, and live updates over Trouter. New messages keep the scroll position.
+  - Read receipts: ours are sent only while the window is in front; others' show as "Seen" / "Seen by N" / "Seen by everyone" (chats up to 20 members), refreshed every 20 s while the chat is open.
 - **Compose:** Enter to send, Shift+Enter for a new line, markdown subset, @mentions, image paste and upload, edit/reply/quote modes. The right-click message menu has Reply, Copy text, Edit and Delete.
 - **Search:**
   - The list search box filters people, chats and channels.
-  - The top search bar (⌘E) shows suggestions and opens a results page with All, Messages, Files and People tabs.
-- **Activity:** feed with filters (Unread, @Mentions, Tag mentions), a text filter, Mark all as read, type badges, and opening the source chat or channel.
+  - The top search bar (⌘E) shows suggestions (floating above everything) and opens a results page with All, Messages, Files and People tabs.
+  - Clicking a message hit or an Activity item opens the conversation at that exact message (paging older history if needed), tinted briefly, with the search terms marked.
+- **Activity:** feed with filters (Unread, @Mentions, Tag mentions), a text filter, Mark all as read, type badges, and opening the source chat or channel. Read state is stored on the server like Teams (per-item `isread` plus the mark-all bookmark), so it survives restarts.
 - **Calendar:** Day, Work week and Week grids; event details; Open meeting chat; Join (browser for now).
 - **Presence and notifications:** status menu, auto-Away after 5 minutes idle, native macOS notifications (needs the `.app` bundle), notification settings.
+- **Startup:** a pulsing splash until the first chat list is ready (with a timeout fallback).
+- **Security and robustness:** auth tokens only go to real AMS hosts over https; message links open only http/https/mailto; token expiry survives sleep; a revoked sign-in shows the login screen; HTTP and websocket timeouts.
 - **Settings:** Show hidden chats, Desktop notifications, Mentions/1:1 only, Resource bar, Theme (System, Light, Dark).
 - **Resources:** about 90–130 MB RAM and about 2–3 % idle CPU (release), against about 1.6 GB and 50 %+ for official Teams on the same Mac. A proper benchmark is still to do (M7).
 
@@ -62,6 +67,11 @@ These are listed in `plan.md` under "Deferred checks":
 - M3 in-app sign-in
 - M5 compose UI (8 steps)
 - "M7 so far" (16 items: Activity, profile cards, threads, theme, calendar, right-click menus, pictures, sections, drag and drop, notifications, both search boxes, status messages)
+- From 2026-11-02 (Boss checked jump-to-message from search; these are still to do):
+  - Scroll position stays put when a message arrives in a busy chat.
+  - A chat stays unread while the window is in the background.
+  - "Seen" appears within ~20 s after someone reads (needs colleagues online).
+  - Inside channel cards: hover toolbar, right-click menu, Reply, Show earlier replies.
 
 ### Known gaps and next steps
 1. **Rest of M7:**
@@ -73,6 +83,8 @@ These are listed in `plan.md` under "Deferred checks":
    - Multiple accounts and guest tenants.
    - Signed `.app`, and an idle benchmark against official Teams.
 2. **Polish:**
+   - Edit still drops bold, list and code formatting (mentions, emoji, images and quotes are kept).
+   - Deleting the newest message doesn't update the chat preview until the next resync.
    - Emoji, GIF and sticker pickers; formatting toolbar.
    - Pausing gpui's display link while idle.
 3. **Phase 2** (M8–M13): meeting recon captures, NGC signaling, media transport (ICE/SRTP), audio/video in, **screenshare out with ScreenCaptureKit + VideoToolbox (the original goal)**, then full meeting/calling parity.
