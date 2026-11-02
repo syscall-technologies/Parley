@@ -10,7 +10,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - **M5** (compose) is implemented, with its API verified live; the UI click-through is deferred.
   - **M7** (non-call features) is about two-thirds done.
 - **Phases 2 and 3** (meetings and screenshare, then Linux and Windows) haven't started.
-- 53 tests pass (`cargo test`). The working tree is committed. The full history is in `git log` and the dated entries below.
+- 82 tests pass (`cargo test --workspace`). The working tree is committed. The full history is in `git log` and the dated entries below.
 
 ### What works today, against Boss's real tenant
 - **Sign-in and session:**
@@ -93,6 +93,48 @@ These are listed in `plan.md` under "Deferred checks":
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-02: Ponytail review fixes (Must fix + Should fix)
+
+All "Must fix" and "Should fix" findings of `ponytail-review-2026-11-02.md` (Part 1 #1–#20, Part 2 #2–#5), one commit each (`Fix #N: …`), plus a 20 s "Seen" refresh. Tests: 55 → 82.
+
+- **Fixed, with a regression test:**
+  - #1 AMS token leak (`ams::is_ams_url` parses the URL: https plus an AMS host only).
+  - #8 Link schemes (http, https and mailto only) and `"` escaping.
+  - #2 Token expiry uses `SystemTime`.
+  - #3 A revoked sign-in (`invalid_grant`, `interaction_required`) shows the sign-in screen.
+  - #9 HTTP timeouts (30 s, connect 10 s) and a 20 s websocket handshake limit; P2#3 the splash gives way after 15 s.
+  - #4 Edit keeps mentions, emoji, inline images and the quote (`richtext::edit_parts`, `chat::edited`).
+  - #6 The section retry is recomputed from fresh folders (`FolderOp::rebase`), and only after a server rejection.
+  - #14 No history gap after more than 1,000 new messages (per-conversation gaps filled by scroll-back).
+  - #17 Profile fetch is best effort, with placeholder rows for unreturned users.
+  - #18 The presence subscription continues past a failed batch.
+  - P2#4 and P2#5 Activity: `isread` is cached before the server call; the mark-all bookmark is saved.
+  - #15 Images: retried after 60 s, LRU byte budgets, and 6 avatar downloads at a time.
+  - #19 Calendar: no crash when midnight doesn't exist (DST), day overlap test, stale week responses dropped.
+  - #7 Message actions look the message up by id.
+  - #10 Only `NewMessage` notifies, reorders or marks unread.
+  - #11 Read receipts only while the window is active.
+  - #12 Rows are spliced instead of reset, and parsed bodies are memoized.
+  - #13 Out-of-order sidebar results are dropped; collapse merges the folder response instead of resyncing.
+  - P2#2 Drag down one place or to the end (drop on the section header).
+  - #20 `Sidebar::is_channel`.
+  - Seen: horizons re-read every 20 s while a chat is open and the window is active.
+- **Fixed without a unit test** (needs gpui, the network or the Keychain; checked by build):
+  - #16 Keychain save is non-fatal.
+  - #5 Draft kept on a failed send; the post-send sync is no longer an error.
+  - The UI wiring of #9 (splash), #11 (window activation), #12 (scroll) and the Seen timer.
+- **Verified live (Boss's tenant; writes only in `48:notes`, cleaned up):**
+  - An edited image message kept its image and `amsreferences`.
+  - Reaction, edit and delete arrive as `MessageUpdate`, a new message as `NewMessage` (`probe listen`).
+  - `backwardLink` keeps `startTime`.
+  - Screenshots of a private instance: chat with image, reactions and "Seen"; calendar; channels filter.
+- **Partially fixed or not verified:**
+  - Edit still drops other formatting (bold, lists, code), as before.
+  - The exact stale-folder-version error body wasn't seen, because probing it would write to real sections. Any server rejection is retried once.
+  - `@thread.skype` channel ids weren't seen on this tenant.
+  - A deleted latest message no longer updates the chat preview: the preview waits for the next resync.
+  - Scroll keeping (#12) and the window-activation behaviour (#11) still need a click-through by Boss.
 
 ## 2026-11-02: "Seen" / "Seen by" read receipts
 
