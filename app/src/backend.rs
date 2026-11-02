@@ -504,6 +504,12 @@ impl Backend {
         self.store.lock().unwrap().messages(conv, limit).unwrap_or_default()
     }
 
+    /// Window size (at least `limit`) that reaches back to message `ms`, from the cache.
+    pub fn window_reaching(&self, conv: &str, ms: i64, limit: u32) -> u32 {
+        let n = self.store.lock().unwrap().count_since(conv, ms).unwrap_or(0);
+        limit.max(n)
+    }
+
     /// Fetches new messages, then returns the updated window (oldest first).
     pub fn sync_messages(&self, conv: String, limit: u32) -> JoinHandle<Result<Vec<Message>>> {
         let (session, store) = (self.session.clone(), self.store.clone());

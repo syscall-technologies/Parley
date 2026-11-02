@@ -194,6 +194,8 @@ Activity read state (`captures/teams5.har`, checked live):
   - Results are at `EntitySets[].ResultSets[].Results[]`:
     - `HitHighlightedSummary` (hits wrapped in `<c0>`)
     - `Source.ClientThreadId` (conversation), `Source.InternetMessageId` (message id)
+      - `InternetMessageId` **is the chatsvc message id** (the 13-digit arrival ms), so a hit can be located in `/messages` history directly. Checked in `teams4.har` (all hits) and live (2026-11-02: opening hits found them in the paged history).
+      - Channel replies: `Extensions.SkypeSpaces_ConversationPost_Extension_ParentMessageId` is the thread root (equal to `InternetMessageId` for posts and chat messages), and `ClientConversationId` is `{thread};messageid={root}`.
     - `Source.From.EmailAddress.Name`, `Source.DateTimeSent`
     - `Source.TeamName` / `ChannelName` / `ConversationTopic` / `DisplayTo`
 - **People:** `POST https://substrate.office.com/search/api/v1/suggestions?scenario=peoplepicker.newChat`
