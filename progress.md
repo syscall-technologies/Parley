@@ -94,6 +94,13 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-02: Search suggestions dropdown floats above the results page
+
+The top-search dropdown was an absolute child of the top bar, so the search results page (painted after the top bar) drew over it and its cards caught hovers through it. It is now wrapped in `deferred(..).with_priority(1)` and `.occlude()`d (`shell.rs` `render_top_bar`). New dev aid `MSTEAMS_DEBUG_OPEN=suggest:<q>` opens the results page with the dropdown over it.
+
+- **Verified:** private-instance screenshot with `suggest:netbird` shows the dropdown opaque and fully above the results cards (`target/tmp/specs/shots/search-dropdown-fixed.png`). The grey "tint" in Boss's shot was the results cards' `theme.secondary` background bleeding through, not the jump highlight. `cargo test --workspace` and `cargo build -p msteams` clean.
+- **Not click-tested:** Esc / click outside to close and Enter to open results (handlers unchanged).
+
 ## 2026-11-02: Ponytail review fixes (Must fix + Should fix)
 
 All "Must fix" and "Should fix" findings of `ponytail-review-2026-11-02.md` (Part 1 #1–#20, Part 2 #2–#5), one commit each (`Fix #N: …`), plus a 20 s "Seen" refresh. Tests: 55 → 82.

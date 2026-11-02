@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Context, Div, Entity, FontWeight, Hsla, ListAlignment, ListState,
-    SharedString, SystemNotification, Window, div, list, prelude::*, pulsating_between, px, rgb,
+    SharedString, SystemNotification, Window, deferred, div, list, prelude::*, pulsating_between, px, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::menu::DropdownMenu;
@@ -417,7 +417,7 @@ impl Shell {
         }
         self.state = State::Ready(backend);
         // Dev aid for screenshots/tests: open the n-th chat, a conversation id, `tab:<name>`,
-        // `jump:<query>` (first message hit) or `activity:<n>`.
+        // `jump:<query>` (first message hit), `suggest:<query>` (results + dropdown) or `activity:<n>`.
         if let Ok(target) = std::env::var("MSTEAMS_DEBUG_OPEN") {
             let tab = match target.as_str() {
                 "tab:activity" => Some(Tab::Activity),
@@ -443,6 +443,21 @@ impl Shell {
                 self.rebuild_list();
             } else if let Some(q) = target.strip_prefix("search:") {
                 self.run_search(q.to_string(), cx);
+            } else if let Some(q) = target.strip_prefix("suggest:") {
+                // Results page with the suggestions dropdown open over it (z-order check).
+                self.run_search(q.to_string(), cx);
+                if let Some(b) = self.backend() {
+                    let task = b.suggest(q.to_string());
+                    cx.spawn(async move |this, cx| {
+                        let hits = task.await.ok().and_then(|r| r.ok()).unwrap_or_default();
+                        let _ = this.update(cx, |shell, cx| {
+                            shell.suggestions_open = !hits.is_empty();
+                            shell.suggestions = hits;
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
             } else if let Some(q) = target.strip_prefix("jump:") {
                 self.debug_jump = true;
                 self.run_search(q.to_string(), cx);
@@ -1007,71 +1022,77 @@ impl Shell {
 
     fn render_top_bar(&self, input: Entity<InputState>, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        // Deferred so it paints above the panes laid out after the top bar (search page,
+        // conversation); occlude so they get no hover or clicks through it.
         let dropdown = (self.suggestions_open && !self.suggestions.is_empty()).then(|| {
-            div()
-                .id("suggestions")
-                .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
-                    shell.suggestions_open = false;
-                    cx.notify();
-                }))
-                .absolute()
-                .top(px(40.))
-                .left(px(-60.))
-                .right(px(-60.))
-                .py_2()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.background)
-                .shadow_lg()
-                .flex()
-                .flex_col()
-                .child(div().px_4().pt_1().pb_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child("Recent messages"))
-                .children(self.suggestions.iter().enumerate().map(|(i, m)| {
-                    let (conv, fallback, id) = (m.conversation_id.clone(), m.location.clone(), m.message_id.clone());
-                    let when = chrono::DateTime::parse_from_rfc3339(&m.sent).map(|t| format_time(t.timestamp_millis())).unwrap_or_default();
-                    let location = self.chats.iter().find(|x| x.id == m.conversation_id).map(|x| x.title.to_string()).unwrap_or(m.location.clone());
-                    let text = format!("{}: {}", m.sender.split_whitespace().next().unwrap_or(""), m.preview);
-                    let offset = text.len() - m.preview.len();
-                    let query = self.top_search.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
-                    let base = if m.highlights.is_empty() { crate::search::term_ranges(&m.preview, &query) } else { m.highlights.clone() };
-                    let ranges: Vec<_> = base.iter().map(|r| r.start + offset..r.end + offset).collect();
-                    div()
-                        .id(("suggestion", i))
-                        .px_4()
-                        .py_2()
-                        .flex()
-                        .gap_3()
-                        .cursor_pointer()
-                        .hover(|d| d.bg(theme.list_hover))
-                        .child(self.avatar_for(m.sender_mri.as_deref(), &m.sender))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(div().w_full().text_sm().line_clamp(2).child(highlighted(&text, &ranges)))
-                                .child(div().w_full().text_xs().truncate().text_color(theme.muted_foreground).child(location)),
-                        )
-                        .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(when))
-                        .on_click(cx.listener(move |shell, _, _, cx| {
-                            shell.open_message_hit(conv.clone(), fallback.clone(), id.clone(), query.clone(), cx)
-                        }))
-                }))
-                .child(
-                    div()
-                        .mt_1()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .flex()
-                        .justify_center()
-                        .text_sm()
-                        .text_color(theme.primary)
-                        .child("Press Enter to view all results"),
-                )
+            deferred(
+                div()
+                    .id("suggestions")
+                    .occlude()
+                    .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
+                        shell.suggestions_open = false;
+                        cx.notify();
+                    }))
+                    .absolute()
+                    .top(px(40.))
+                    .left(px(-60.))
+                    .right(px(-60.))
+                    .py_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .child(div().px_4().pt_1().pb_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child("Recent messages"))
+                    .children(self.suggestions.iter().enumerate().map(|(i, m)| {
+                        let (conv, fallback, id) = (m.conversation_id.clone(), m.location.clone(), m.message_id.clone());
+                        let when = chrono::DateTime::parse_from_rfc3339(&m.sent).map(|t| format_time(t.timestamp_millis())).unwrap_or_default();
+                        let location = self.chats.iter().find(|x| x.id == m.conversation_id).map(|x| x.title.to_string()).unwrap_or(m.location.clone());
+                        let text = format!("{}: {}", m.sender.split_whitespace().next().unwrap_or(""), m.preview);
+                        let offset = text.len() - m.preview.len();
+                        let query = self.top_search.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
+                        let base = if m.highlights.is_empty() { crate::search::term_ranges(&m.preview, &query) } else { m.highlights.clone() };
+                        let ranges: Vec<_> = base.iter().map(|r| r.start + offset..r.end + offset).collect();
+                        div()
+                            .id(("suggestion", i))
+                            .px_4()
+                            .py_2()
+                            .flex()
+                            .gap_3()
+                            .cursor_pointer()
+                            .hover(|d| d.bg(theme.list_hover))
+                            .child(self.avatar_for(m.sender_mri.as_deref(), &m.sender))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(div().w_full().text_sm().line_clamp(2).child(highlighted(&text, &ranges)))
+                                    .child(div().w_full().text_xs().truncate().text_color(theme.muted_foreground).child(location)),
+                            )
+                            .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(when))
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                shell.open_message_hit(conv.clone(), fallback.clone(), id.clone(), query.clone(), cx)
+                            }))
+                    }))
+                    .child(
+                        div()
+                            .mt_1()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .justify_center()
+                            .text_sm()
+                            .text_color(theme.primary)
+                            .child("Press Enter to view all results"),
+                    )
+            )
+            .with_priority(1)
         });
         div()
             .h(px(48.))
