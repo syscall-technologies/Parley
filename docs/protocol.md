@@ -77,6 +77,13 @@ The response is `201 {"OriginalArrivalTime":<ms>}`. **That timestamp is the mess
 3. Send a message whose content is `<p><img src=".../v1/objects/{id}/views/imgo" itemtype="http://schema.skype.com/AMSImage" itemscope="png" width=.. height=.. id="{id}" itemid="{id}" ...></p>`, with `amsreferences: ["{id}"]` and `properties.blurHash`.
 4. Viewing: `GET .../v1/objects/{id}/views/imgo` with `Authorization: skype_token <token>`; verified in M3. The web client uses a cookie set by `POST .../v1/skypetokenauth` instead. `Authentication: skypetoken=` returns 401 here.
 
+## Image file attachments (verified 2026-11-02)
+- Pasted or attached images are uploaded to the sender's OneDrive and listed in `properties.files` (a JSON string), like any file: `fileName`, `fileType` (`png`…), `objectUrl` (SharePoint), `fileInfo.shareUrl`, `sharepointIds`.
+- Images also carry `filePreview: {previewUrl, previewWidth, previewHeight}`. `previewUrl` is an AMS URL, `https://{region}-prod.asyncgw.teams.microsoft.com/v1/objects/{id}/views/imgo`, and the width/height are the original image's.
+- The web client draws the thumbnails from that AMS object, not from SharePoint (`teams3.har`: `GET …/views/imgo?v=1` then `…/views/img_thumb_small?v=1`, cookie auth). Fetching with `Authorization: skype_token <token>` works (live).
+- `GET …/v1/objects/{id}/` (no view) lists the object's views with their sizes. For a 5084×2592 screenshot: `imgo` is a downscaled JPEG (~42 KB), `img_small` ~26 KB, `imgpsh_fullsize` is the original PNG (~950 KB).
+- The app shows image attachments with an AMS preview as thumbnails (`imgo`) and opens `imgpsh_fullsize` full size on click (`richtext::attachments`). Other files stay links.
+
 ## Presence
 **Set:** `PUT /ups/{geo}/v1/me/forceavailability/` with `{"availability":"DoNotDisturb"}`.
 

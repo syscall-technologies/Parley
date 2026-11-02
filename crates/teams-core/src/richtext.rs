@@ -45,7 +45,7 @@ pub fn display(m: &Message) -> Display {
                 html.push_str(&format!("<h3>{}</h3>", escape(subject)));
             }
             html.push_str(&to_display_html(&m.content));
-            for (name, url) in attachments(m) {
+            for Attachment { name, url, .. } in attachments(m).into_iter().filter(|a| a.image.is_none()) {
                 html.push_str(&format!(r#"<p>📎 <a href="{}">{}</a></p>"#, escape(&url), escape(&name)));
             }
             Display::Html(html)
@@ -77,8 +77,29 @@ pub fn to_display_html(html: &str) -> String {
     EDGE_BLANK_PARAS.replace_all(html.trim(), "").trim().to_string()
 }
 
-/// File attachments as (name, url). `properties.files` is a JSON string.
-fn attachments(m: &Message) -> Vec<(String, String)> {
+/// A file attached to a message (`properties.files`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attachment {
+    pub name: String,
+    pub url: String,
+    /// Images with an AMS preview are shown inline as thumbnails, other files as links.
+    pub image: Option<ImagePreview>,
+}
+
+/// An image attachment's AMS preview (`filePreview`): `imgo` is a downscaled JPEG, enough
+/// for a thumbnail; `imgpsh_fullsize` is the original.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImagePreview {
+    pub thumb_url: String,
+    pub full_url: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+const IMAGE_TYPES: [&str; 8] = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "heic", "tiff"];
+
+/// `properties.files` is a JSON string.
+pub fn attachments(m: &Message) -> Vec<Attachment> {
     let Some(files) = m.properties.get("files").and_then(|f| f.as_str()) else { return Vec::new() };
     let Ok(serde_json::Value::Array(files)) = serde_json::from_str(files) else { return Vec::new() };
     files
@@ -86,9 +107,28 @@ fn attachments(m: &Message) -> Vec<(String, String)> {
         .filter_map(|f| {
             let name = f.get("fileName").or_else(|| f.get("title"))?.as_str()?.to_string();
             let url = f.get("objectUrl").or_else(|| f.get("baseUrl"))?.as_str()?.to_string();
-            Some((name, url))
+            Some(Attachment { image: image_preview(f, &name), name, url })
         })
         .collect()
+}
+
+fn image_preview(file: &serde_json::Value, name: &str) -> Option<ImagePreview> {
+    let ext = file.get("fileType").and_then(|t| t.as_str()).map(str::to_string);
+    let ext = ext.or_else(|| name.rsplit_once('.').map(|(_, e)| e.to_string()))?.to_ascii_lowercase();
+    if !IMAGE_TYPES.contains(&ext.as_str()) {
+        return None;
+    }
+    let preview = file.get("filePreview")?;
+    let thumb_url = preview.get("previewUrl")?.as_str()?.to_string();
+    if !crate::ams::is_ams_url(&thumb_url) {
+        return None;
+    }
+    let dim = |k| preview.get(k).and_then(|v| v.as_u64()).map_or(0, |v| v as u32);
+    let full_url = match thumb_url.strip_suffix("/views/imgo") {
+        Some(object) => format!("{object}/views/imgpsh_fullsize"),
+        None => thumb_url.clone(),
+    };
+    Some(ImagePreview { full_url, width: dim("previewWidth"), height: dim("previewHeight"), thumb_url })
 }
 
 re!(MD_BOLD, r"\*\*([^*\n]+)\*\*");
@@ -315,6 +355,36 @@ mod tests {
             display(&m),
             Display::Html(r#"<h3>Big &lt;news&gt;</h3><p>📎 <a href="https://x.sharepoint.com/plan.pdf">plan.pdf</a></p>"#.into())
         );
+    }
+
+    #[test]
+    fn image_attachments_are_previews() {
+        let mut m = msg("RichText/Html", "<p>look</p>");
+        let ams = "https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-nde-d4-abc";
+        let files = serde_json::json!([
+            {"fileName": "Screenshot 1.png", "fileType": "png", "objectUrl": "https://x.sharepoint.com/s1.png",
+             "filePreview": {"previewUrl": format!("{ams}/views/imgo"), "previewWidth": 5084, "previewHeight": 2592}},
+            {"fileName": "photo.JPG", "objectUrl": "https://x.sharepoint.com/p.jpg"},
+            {"fileName": "plan.pdf", "fileType": "pdf", "objectUrl": "https://x.sharepoint.com/plan.pdf",
+             "filePreview": {"previewUrl": format!("{ams}/views/imgo")}},
+            {"fileName": "evil.png", "objectUrl": "https://x.sharepoint.com/e.png",
+             "filePreview": {"previewUrl": "https://evil.example/views/imgo"}}
+        ]);
+        m.properties = serde_json::json!({ "files": files.to_string() });
+        let a = attachments(&m);
+        assert_eq!(
+            a[0].image,
+            Some(ImagePreview {
+                thumb_url: format!("{ams}/views/imgo"),
+                full_url: format!("{ams}/views/imgpsh_fullsize"),
+                width: 5084,
+                height: 2592
+            })
+        );
+        // No preview, not an image, or a preview off AMS: shown as a link.
+        assert!(a[1..].iter().all(|f| f.image.is_none()), "{a:?}");
+        let Display::Html(html) = display(&m) else { panic!() };
+        assert!(!html.contains("Screenshot 1.png") && html.contains("photo.JPG") && html.contains("plan.pdf"), "{html}");
     }
 
     #[test]

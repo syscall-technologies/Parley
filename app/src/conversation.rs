@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local};
 use gpui::{
     AnyElement, Context, ElementId, Entity, EventEmitter, FontWeight, ListAlignment, ListOffset, ListState, SharedString,
-    Window, div, list, prelude::*, px,
+    Window, div, img, list, prelude::*, px,
 };
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::text::{TextView, TextViewStyle};
@@ -15,7 +15,7 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Icon, IconName, Sizable};
 use teams_core::chat::{self, Horizon, Message, QUICK_REACTIONS, Reaction, reaction_emoji};
 use teams_core::mt::Profile;
-use teams_core::richtext::{self, Display};
+use teams_core::richtext::{self, Display, ImagePreview};
 
 use crate::backend::{Action, Backend, VISIBLE_MESSAGES};
 use crate::composer::{Composer, Sent};
@@ -70,6 +70,8 @@ struct Row {
     display: Display,
     edited: bool,
     reactions: Vec<Reaction>,
+    /// Image attachments, shown as thumbnails under the body.
+    images: Vec<ImagePreview>,
     /// Channel reply (indented under its post).
     thread_reply: bool,
     /// Channel post (the first message of its thread card).
@@ -93,22 +95,23 @@ struct CardPart {
 }
 
 /// Parsed message bodies by message id, so rebuilding rows after a push doesn't
-/// re-parse the whole window: (version, content, display).
+/// re-parse the whole window: (version, content, display, image attachments).
 #[derive(Default)]
-struct Displays(HashMap<String, (Option<String>, String, Display)>);
+struct Displays(HashMap<String, (Option<String>, String, Display, Vec<ImagePreview>)>);
 
 impl Displays {
-    fn get(&mut self, m: &Message) -> Display {
-        if let Some((version, content, display)) = self.0.get(&m.id)
+    fn get(&mut self, m: &Message) -> (Display, Vec<ImagePreview>) {
+        if let Some((version, content, display, images)) = self.0.get(&m.id)
             && *version == m.version
             && *content == m.content
             && !m.is_deleted()
         {
-            return display.clone();
+            return (display.clone(), images.clone());
         }
         let display = richtext::display(m);
-        self.0.insert(m.id.clone(), (m.version.clone(), m.content.clone(), display.clone()));
-        display
+        let images: Vec<_> = richtext::attachments(m).into_iter().filter_map(|a| a.image).collect();
+        self.0.insert(m.id.clone(), (m.version.clone(), m.content.clone(), display.clone(), images.clone()));
+        (display, images)
     }
 }
 
@@ -150,6 +153,8 @@ pub struct ConversationView {
     highlight: Option<(String, Option<Instant>)>,
     /// Search terms marked in a message opened from search: (message id, query).
     marked: Option<(String, String)>,
+    /// Full-size image shown over the conversation (an image attachment's URL).
+    viewer: Option<String>,
 }
 
 impl EventEmitter<OpenChatWith> for ConversationView {}
@@ -203,6 +208,7 @@ impl ConversationView {
             anchor: None,
             highlight: None,
             marked: None,
+            viewer: None,
         };
         view.set_messages(backend.cached_messages(&conv));
         view.refresh(cx);
@@ -712,6 +718,7 @@ impl ConversationView {
         let toolbar = (self.hovered == Some(ix) && !deleted && !matches!(row.display, Display::Notice(_)))
             .then(|| self.render_toolbar(self.messages[row.msg].id.clone().into(), cx).into_any_element());
         let receipt = if row.mine { self.render_receipt(row.msg, cx) } else { None };
+        let thumbnails = self.rows.get(ix).map(|r| r.images.clone()).and_then(|images| self.render_thumbnails(&images, cx));
         let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
         let Some(message) = self.messages.get(row.msg) else { return div().into_any_element() };
         let palette = theme::palette(cx);
@@ -741,6 +748,8 @@ impl ConversationView {
                 .text_color(theme.muted_foreground)
                 .child("This message has been deleted.")
                 .into_any_element(),
+            // Only image attachments: the thumbnails are the body.
+            Display::Html(html) if html.is_empty() => div().into_any_element(),
             Display::Html(html) => {
                 let images = self.backend.images();
                 let (id, html) = match &self.marked {
@@ -786,6 +795,7 @@ impl ConversationView {
             .rounded(px(6.))
             .bg(tint.map_or(bubble_bg, |a| bubble_bg.blend(theme.primary.opacity(a))))
             .child(body)
+            .children(thumbnails)
             .children(edited)
             .children(toolbar);
         let bubble = if !can_act {
@@ -952,6 +962,57 @@ impl ConversationView {
             .into_any_element()
     }
 
+    /// Image attachments as a row of thumbnails (wrapping); a click opens the full image.
+    fn render_thumbnails(&self, images: &[ImagePreview], cx: &mut Context<Self>) -> Option<AnyElement> {
+        if images.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let cache = self.backend.images();
+        let thumbs = images.iter().enumerate().map(|(i, image)| {
+            let (w, h) = thumbnail_size(image.width, image.height);
+            let full = image.full_url.clone();
+            div()
+                .id(SharedString::from(format!("thumb-{i}-{}", image.thumb_url)))
+                .w(px(w))
+                .h(px(h))
+                .rounded(px(4.))
+                .overflow_hidden()
+                .border_1()
+                .border_color(theme.border)
+                .cursor_pointer()
+                .child(img(cache.resolve(&image.thumb_url)).size_full())
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.viewer = Some(full.clone());
+                    cx.notify();
+                }))
+        });
+        Some(div().pt_1().flex().flex_wrap().gap_2().children(thumbs).into_any_element())
+    }
+
+    /// The full-size image over the conversation; a click anywhere closes it.
+    fn render_viewer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let url = self.viewer.as_ref()?;
+        Some(
+            div()
+                .id("image-viewer")
+                .absolute()
+                .inset_0()
+                .p_8()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::black().opacity(0.85))
+                .cursor_pointer()
+                .child(img(self.backend.images().resolve(url)).size_full().object_fit(gpui::ObjectFit::Contain))
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.viewer = None;
+                    cx.notify();
+                }))
+                .into_any_element(),
+        )
+    }
+
     /// Hover toolbar: quick reactions (other actions are in the right-click menu).
     fn render_toolbar(&self, id: SharedString, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -985,6 +1046,15 @@ impl ConversationView {
     }
 }
 
+/// Thumbnail size for an image of `w`×`h`: scaled to fit 360×240 (never up), like Teams.
+fn thumbnail_size(w: u32, h: u32) -> (f32, f32) {
+    if w == 0 || h == 0 {
+        return (240., 160.);
+    }
+    let scale = (360. / w as f32).min(240. / h as f32).min(1.);
+    ((w as f32 * scale).round(), (h as f32 * scale).round())
+}
+
 /// "Seen" is shown in 1:1 and group chats up to [`READ_RECEIPT_MAX_MEMBERS`], not channels.
 fn shows_receipts(is_channel: bool, members: usize) -> bool {
     !is_channel && members <= READ_RECEIPT_MAX_MEMBERS
@@ -1006,6 +1076,7 @@ fn receipt_due(messages: &[Message], me: &str, last_read: Option<&str>, window_a
 fn same_row(a: &Row, b: &Row) -> bool {
     (&a.sender, &a.sender_mri, a.mine, &a.time, a.show_header, &a.display, a.edited, &a.reactions, a.thread_reply, a.thread_root, &a.expand, a.card)
         == (&b.sender, &b.sender_mri, b.mine, &b.time, b.show_header, &b.display, b.edited, &b.reactions, b.thread_reply, b.thread_root, &b.expand, b.card)
+        && a.images == b.images
 }
 
 /// The smallest list splice turning `old_len` rows into `new_len`: the old range to
@@ -1022,7 +1093,7 @@ fn find_message<'a>(messages: &'a [Message], id: &str) -> Option<&'a Message> {
 }
 
 fn row_for(m: &Message, msg: usize, me: &str, show_header: bool, displays: &mut Displays) -> Row {
-    let display = displays.get(m);
+    let (display, images) = displays.get(m);
     Row {
         msg,
         sender: m.display_name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "Unknown".into()).into(),
@@ -1032,6 +1103,7 @@ fn row_for(m: &Message, msg: usize, me: &str, show_header: bool, displays: &mut 
         show_header,
         edited: m.is_edited() && !m.is_deleted(),
         reactions: if m.is_deleted() { Vec::new() } else { m.reactions(me) },
+        images: if m.is_deleted() { Vec::new() } else { images },
         display,
         thread_reply: false,
         thread_root: false,
@@ -1185,6 +1257,7 @@ impl Render for ConversationView {
             .child(list(self.list.clone(), cx.processor(Self::render_row)).flex_1().pb_4())
             .child(composer)
             .children(profile_card)
+            .children(self.render_viewer(cx))
     }
 }
 
@@ -1288,6 +1361,14 @@ mod tests {
         let m = |id: &str| Message { id: id.into(), message_type: "Text".into(), ..Default::default() };
         let rows = chat_rows(&[m("1"), m("2")], "me", &mut Displays::default());
         assert!(rows.iter().all(|r| r.card.is_none()));
+    }
+
+    #[test]
+    fn thumbnails_fit_without_upscaling() {
+        assert_eq!(thumbnail_size(5084, 2592), (360., 184.));
+        assert_eq!(thumbnail_size(1000, 2000), (120., 240.));
+        assert_eq!(thumbnail_size(100, 50), (100., 50.));
+        assert_eq!(thumbnail_size(0, 0), (240., 160.));
     }
 
     #[test]
