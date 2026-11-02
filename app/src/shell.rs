@@ -1668,8 +1668,13 @@ impl Shell {
             if target == dragged.conv {
                 return;
             }
-            let mut order: Vec<String> =
-                self.chats.iter().filter(|r| r.section.as_deref() == Some(folder.as_str())).map(|r| r.id.clone()).collect();
+            // The server wants every item of the section, including ones the list doesn't show.
+            let Some(mut order) = self.folders().and_then(|f| {
+                let items = &f.live().find(|f| f.id == folder)?.conversation_folder_items;
+                Some(items.iter().map(|i| i.conversation_id.clone()).collect::<Vec<_>>())
+            }) else {
+                return;
+            };
             order.retain(|c| *c != dragged.conv);
             let at = order.iter().position(|c| *c == target).unwrap_or(order.len());
             order.insert(at, dragged.conv.clone());

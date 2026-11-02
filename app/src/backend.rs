@@ -40,7 +40,7 @@ pub struct Backend {
 }
 
 /// A change to the chat list sections (CSA conversation folders).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum FolderOp {
     /// Move a chat/channel between sections (`None` = out of any section, i.e. "Chats").
     Move { conv: String, from: Option<String>, to: Option<String> },
@@ -50,6 +50,37 @@ pub enum FolderOp {
     /// New complete order of a section's items.
     Reorder { folder: String, order: Vec<String> },
     Expand { folder: String, expanded: bool },
+}
+
+impl FolderOp {
+    /// The same change worked out again against `fresh` folders (after another client changed
+    /// them): moves start from the chat's current section, a reorder keeps items added
+    /// elsewhere (at the end) and drops removed ones. `None` = nothing left to do (already applied).
+    fn rebase(&self, fresh: &teams_core::csa::ConversationFolders) -> Option<FolderOp> {
+        let folder = |id: &str| fresh.live().find(|f| f.id == id);
+        let items = |id: &str| folder(id).map(|f| f.conversation_folder_items.iter().map(|i| i.conversation_id.clone()).collect::<Vec<_>>());
+        match self {
+            FolderOp::Move { conv, to, .. } => {
+                // A chat is in at most one user section (Favorites or custom); system folders are dynamic.
+                let from = fresh
+                    .live()
+                    .filter(|f| !matches!(f.folder_type.as_str(), "RecentChats" | "TeamsAndChannels"))
+                    .find(|f| f.conversation_folder_items.iter().any(|i| i.conversation_id == *conv))
+                    .map(|f| f.id.clone());
+                (from != *to).then(|| FolderOp::Move { conv: conv.clone(), from, to: to.clone() })
+            }
+            FolderOp::Add(name) => (!fresh.live().any(|f| f.name == *name)).then(|| self.clone()),
+            FolderOp::Rename { folder: id, name } => folder(id).filter(|f| f.name != *name).map(|_| self.clone()),
+            FolderOp::Delete(id) => folder(id).map(|_| self.clone()),
+            FolderOp::Expand { folder: id, expanded } => folder(id).filter(|f| f.is_expanded != Some(*expanded)).map(|_| self.clone()),
+            FolderOp::Reorder { folder: id, order } => {
+                let current = items(id)?;
+                let mut new: Vec<String> = order.iter().filter(|c| current.contains(c)).cloned().collect();
+                new.extend(current.iter().filter(|c| !order.contains(c)).cloned());
+                (new != current).then(|| FolderOp::Reorder { folder: id.clone(), order: new })
+            }
+        }
+    }
 }
 
 /// A message being composed.
@@ -359,9 +390,9 @@ impl Backend {
         use teams_core::csa;
         let (session, store) = (self.session.clone(), self.store.clone());
         self.spawn(async move {
-            let apply = async |folders: &csa::ConversationFolders| {
+            let apply = async |op: &FolderOp, folders: &csa::ConversationFolders| {
                 let s = &*session;
-                match &op {
+                match op {
                     FolderOp::Move { conv, from, to } => csa::move_item(s, folders, conv, from.as_deref(), to.as_deref()).await,
                     FolderOp::Add(name) => csa::add_folder(s, folders, name).await,
                     FolderOp::Rename { folder, name } => csa::rename_folder(s, folders, folder, name).await,
@@ -370,11 +401,19 @@ impl Backend {
                     FolderOp::Expand { folder, expanded } => csa::set_folder_expanded(s, folders, folder, *expanded).await,
                 }
             };
-            if let Err(first) = apply(&folders).await {
-                // Usually a stale folderHierarchyVersion (changed elsewhere): refetch and retry once.
-                log::warn!("folder op {op:?} failed ({first}); retrying with fresh folders");
-                let fresh = csa::sidebar(&session).await.map_err(|e| e.to_string())?.conversation_folders.unwrap_or_default();
-                apply(&fresh).await.map_err(|e| format!("{e} (first attempt: {first})"))?;
+            match apply(&op, &folders).await {
+                Ok(_) => {}
+                // Rejected by the server, usually a stale folderHierarchyVersion (changed in another
+                // client): redo the change against fresh folders, once. Network errors aren't retried:
+                // the first attempt may have gone through (a second Add would duplicate the section).
+                Err(first @ teams_core::Error::Status(..)) => {
+                    log::warn!("folder op {op:?} failed ({first}); retrying with fresh folders");
+                    let fresh = csa::sidebar(&session).await.map_err(|e| e.to_string())?.conversation_folders.unwrap_or_default();
+                    if let Some(op) = op.rebase(&fresh) {
+                        apply(&op, &fresh).await.map_err(|e| format!("{e} (first attempt: {first})"))?;
+                    }
+                }
+                Err(e) => return Err(e.to_string()),
             }
             let sidebar = sync::sync_sidebar(&session, &store).await.map_err(|e| e.to_string())?;
             Ok(with_names(&store.lock().unwrap(), sidebar))
@@ -774,5 +813,38 @@ impl AvatarCache {
             });
         }
         images.get(mri).cloned().flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use teams_core::csa::ConversationFolders;
+
+    fn folders(json: &str) -> ConversationFolders {
+        serde_json::from_str(json).unwrap()
+    }
+
+    /// Official Teams added X to Favorites meanwhile; our drag used the old items.
+    #[test]
+    fn retry_rebases_on_fresh_folders() {
+        let fresh = folders(
+            r#"{"folderHierarchyVersion":6,"conversationFolders":[
+                {"id":"fav","name":"Favorites","folderType":"Favorites","isExpanded":true,"conversationFolderItems":[
+                    {"conversationId":"a"},{"conversationId":"b"},{"conversationId":"x"}]},
+                {"id":"ops","name":"Ops","folderType":"UserCreated","conversationFolderItems":[{"conversationId":"c"}]},
+                {"id":"rc","name":"Chats","folderType":"RecentChats","conversationFolderItems":[{"conversationId":"c"}]}]}"#,
+        );
+        let reorder = |order: &[&str]| FolderOp::Reorder { folder: "fav".into(), order: order.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(reorder(&["b", "a"]).rebase(&fresh), Some(reorder(&["b", "a", "x"])));
+        assert_eq!(reorder(&["a", "b"]).rebase(&fresh), None);
+        // The chat moved to Ops elsewhere: move it from there, not from where we last saw it.
+        let mv = FolderOp::Move { conv: "c".into(), from: None, to: Some("fav".into()) };
+        assert_eq!(mv.rebase(&fresh), Some(FolderOp::Move { conv: "c".into(), from: Some("ops".into()), to: Some("fav".into()) }));
+        assert_eq!(FolderOp::Move { conv: "c".into(), from: None, to: Some("ops".into()) }.rebase(&fresh), None);
+        // Already applied by the first attempt.
+        assert_eq!(FolderOp::Add("Ops".into()).rebase(&fresh), None);
+        assert_eq!(FolderOp::Expand { folder: "fav".into(), expanded: true }.rebase(&fresh), None);
+        assert_eq!(FolderOp::Delete("gone".into()).rebase(&fresh), None);
     }
 }
