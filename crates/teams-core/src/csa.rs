@@ -94,6 +94,12 @@ impl Sidebar {
             .unwrap_or_default()
     }
 
+    /// Whether `id` is a channel (or a team, i.e. its General channel). Uses the sidebar,
+    /// not the id format: older teams have `@thread.skype` channel ids.
+    pub fn is_channel(&self, id: &str) -> bool {
+        self.channel(id).is_some()
+    }
+
     /// (team, channel) for a channel id, or a team's id (its General channel).
     pub fn channel(&self, id: &str) -> Option<(&Team, &Channel)> {
         self.teams.iter().find_map(|t| {
@@ -259,6 +265,19 @@ mod tests {
         assert_eq!(fav, ["streamofnotes", "topic"]);
         assert_eq!(sb.channel("19:c@thread.tacv2").unwrap().1.display_name, "Ops");
         assert_eq!(sb.channel("19:team@thread.tacv2").unwrap().1.display_name, "General");
+    }
+
+    #[test]
+    fn channels_known_by_sidebar_not_id_suffix() {
+        let sb: Sidebar = serde_json::from_str(
+            r#"{"teams":[{"id":"19:old@thread.skype","displayName":"Old team","channels":[
+                {"id":"19:old@thread.skype","displayName":"General","isGeneral":true},
+                {"id":"19:ops@thread.skype","displayName":"Ops"}]}]}"#,
+        )
+        .unwrap();
+        assert!(sb.is_channel("19:ops@thread.skype"));
+        assert!(sb.is_channel("19:old@thread.skype"));
+        assert!(!sb.is_channel("19:groupchat@thread.v2"));
     }
 }
 

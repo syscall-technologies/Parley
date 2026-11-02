@@ -1255,7 +1255,7 @@ impl Shell {
                     }
                     // Unknown conversation: a new chat. Channels live in the Teams tab and
                     // `48:*` pseudo-conversations (notes, saved…) aren't chats.
-                    None if new && !conv.ends_with("@thread.tacv2") && !conv.starts_with("48:") => self.sync(cx),
+                    None if new && !self.is_channel(&conv) && !conv.starts_with("48:") => self.sync(cx),
                     None => {}
                 }
             }
@@ -1686,6 +1686,14 @@ impl Shell {
         }
     }
 
+    /// Channels (and teams) as listed in the sidebar; before the first sidebar, by id format.
+    fn is_channel(&self, conv: &str) -> bool {
+        match &self.data {
+            Some(d) => d.sidebar.is_channel(conv),
+            None => conv.ends_with("@thread.tacv2") || conv.ends_with("@thread.skype"),
+        }
+    }
+
     fn tenant(&self) -> Option<String> {
         self.backend().map(|b| b.tenant.clone())
     }
@@ -1856,8 +1864,8 @@ impl Shell {
         cx.dismiss_system_notification(&conv);
         self.show_settings = false;
         let members = self.members(&conv);
-        let active = self.window_active;
-        let view = cx.new(|cx| ConversationView::new(backend, conv, title, members, active, cx));
+        let (active, is_channel) = (self.window_active, self.is_channel(&conv));
+        let view = cx.new(|cx| ConversationView::new(backend, conv, title, members, is_channel, active, cx));
         cx.subscribe(&view, |shell, _, event: &OpenChatWith, cx| shell.open_chat_with(&event.0, cx)).detach();
         cx.subscribe(&view, |shell, _, _: &JumpMissed, cx| {
             shell.notify_info("Couldn't find that message in the history; showing the latest messages.", cx)
@@ -2156,7 +2164,7 @@ impl Shell {
     ) -> impl Fn(gpui_component::menu::PopupMenu, &mut Window, &mut Context<gpui_component::menu::PopupMenu>) -> gpui_component::menu::PopupMenu + 'static {
         let shell = cx.entity().downgrade();
         let sections = self.sections.clone();
-        let is_chat = !conv.ends_with("@thread.tacv2") && !conv.starts_with("48:");
+        let is_chat = !self.is_channel(&conv) && !conv.starts_with("48:");
         let channel_team = self.data.as_ref().and_then(|d| d.sidebar.channel(&conv)).map(|(t, _)| t.id.clone());
         move |mut menu, _, _| {
             let action = |label: String, f: Box<dyn Fn(&mut Shell, &mut Context<Shell>)>| {

@@ -142,6 +142,7 @@ impl ConversationView {
         conv: String,
         title: SharedString,
         members: Vec<(String, String)>,
+        is_channel: bool,
         window_active: bool,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -158,7 +159,7 @@ impl ConversationView {
         });
         let mut view = Self {
             backend: backend.clone(),
-            is_channel: conv.ends_with("@thread.tacv2"),
+            is_channel,
             conv: conv.clone(),
             title,
             members,
