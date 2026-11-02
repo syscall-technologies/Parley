@@ -20,6 +20,9 @@ fn ams_headers(req: reqwest::RequestBuilder, auth: &str, cv: &str) -> reqwest::R
 /// Downloads an AMS object view (e.g. `.../v1/objects/{id}/views/imgo`).
 /// AMS wants `Authorization: skype_token <token>`, unlike chatsvc.
 pub async fn fetch(session: &Session, url: &str) -> Result<Vec<u8>> {
+    if !is_ams_url(url) {
+        return Err(Error::Other("not an AMS url".into()));
+    }
     let skype = session.skype_token().await?;
     let resp = session
         .http()
@@ -53,8 +56,13 @@ pub async fn fetch_public(http: &reqwest::Client, url: &str, max_bytes: usize) -
 }
 
 /// True for URLs served by AMS (they need [`fetch`]; plain image loading gets 401).
+/// [`fetch`] sends the skype token, so only https URLs on AMS hosts qualify.
 pub fn is_ams_url(url: &str) -> bool {
-    url.contains(".asyncgw.teams.microsoft.com/") || url.contains(".asm.skype.com/")
+    let Ok(url) = url::Url::parse(url) else { return false };
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|h| h.ends_with(".asyncgw.teams.microsoft.com") || h.ends_with(".asm.skype.com"))
 }
 
 /// An uploaded inline image, ready to reference from message HTML.
@@ -113,4 +121,20 @@ pub fn image_html(img: &UploadedImage, width: u32, height: u32) -> String {
         url = img.view_url,
         id = img.id
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ams_url_needs_https_and_ams_host() {
+        assert!(is_ams_url("https://eu-api.asm.skype.com/v1/objects/0-weu-d1-x/views/imgo"));
+        assert!(is_ams_url("https://eu-prod.asyncgw.teams.microsoft.com/v1/objects/0-x/views/imgo"));
+        assert!(!is_ams_url("https://evil.example/.asm.skype.com/x.png"));
+        assert!(!is_ams_url("https://evil.example/?u=.asyncgw.teams.microsoft.com/"));
+        assert!(!is_ams_url("https://asm.skype.com.evil.example/x.png"));
+        assert!(!is_ams_url("http://eu-api.asm.skype.com/v1/objects/x/views/imgo"));
+        assert!(!is_ams_url("not a url"));
+    }
 }
