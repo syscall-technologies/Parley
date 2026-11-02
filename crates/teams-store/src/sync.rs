@@ -32,11 +32,27 @@ pub async fn sync_sidebar(session: &Session, store: &Mutex<Store>) -> Result<Sid
     lock(store).save_sidebar(&sidebar)?;
     let mris = sidebar.chats.iter().flat_map(|c| c.members.iter().map(|m| m.mri.as_str()));
     let missing = lock(store).missing_profiles(mris)?;
-    if !missing.is_empty() {
-        let profiles = mt::fetch_short_profiles(session, &missing).await?;
-        lock(store).upsert_profiles(&profiles, now_ms())?;
+    // Best effort: names are cosmetic, so a failed batch (429, 5xx) must not fail the sync.
+    for chunk in missing.chunks(mt::BATCH) {
+        match mt::fetch_short_profiles(session, chunk).await {
+            Ok(mut profiles) => {
+                profiles.extend(placeholders(chunk, &profiles));
+                lock(store).upsert_profiles(&profiles, now_ms())?;
+            }
+            Err(e) => log::warn!("profiles: {e}"),
+        }
     }
     Ok(sidebar)
+}
+
+/// Empty profiles for MRIs the server didn't return (deleted or some guest users),
+/// so they aren't requested again on every sync.
+fn placeholders(asked: &[String], got: &[mt::Profile]) -> Vec<mt::Profile> {
+    asked
+        .iter()
+        .filter(|mri| !got.iter().any(|p| p.mri.eq_ignore_ascii_case(mri)))
+        .map(|mri| mt::Profile { mri: mri.clone(), ..Default::default() })
+        .collect()
 }
 
 /// Brings a conversation up to date; returns how many messages were received.
@@ -119,6 +135,18 @@ mod tests {
     fn page(ids: std::ops::Range<i64>, link: Option<String>) -> MessagePage {
         let messages = ids.rev().map(|id| Message { id: id.to_string(), ..Default::default() }).collect();
         MessagePage { messages, metadata: PageMetadata { backward_link: link } }
+    }
+
+    #[test]
+    fn unreturned_profiles_get_placeholders() {
+        let asked = ["8:orgid:a".to_string(), "8:orgid:gone".to_string()];
+        let got = [mt::Profile { mri: "8:orgid:A".into(), display_name: Some("A".into()), ..Default::default() }];
+        let ph = placeholders(&asked, &got);
+        assert_eq!(ph.len(), 1);
+        assert_eq!((ph[0].mri.as_str(), ph[0].display_name.as_ref()), ("8:orgid:gone", None));
+        let mut store = Store::open_in_memory().unwrap();
+        store.upsert_profiles(&ph, 0).unwrap();
+        assert_eq!(store.missing_profiles(["8:orgid:gone"]).unwrap(), Vec::<String>::new());
     }
 
     /// 1,100 new messages: the newest 1,000 are stored and the rest is left as a gap for scroll-back.

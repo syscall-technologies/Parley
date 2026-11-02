@@ -25,7 +25,7 @@ struct ProfilesResponse {
 }
 
 /// The web client batches up to 100 MRIs per request.
-const BATCH: usize = 100;
+pub const BATCH: usize = 100;
 
 pub async fn fetch_short_profiles(session: &Session, mris: &[String]) -> Result<Vec<Profile>> {
     let skype = session.skype_token().await?;
