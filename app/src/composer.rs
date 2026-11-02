@@ -43,6 +43,16 @@ pub struct Composer {
 
 impl EventEmitter<Sent> for Composer {}
 
+/// What was in the composer when Send was pressed.
+struct Kept {
+    text: String,
+    mentions: Vec<(String, String)>,
+    images: Vec<(PastedImage, Arc<Image>)>,
+    editing: Option<Message>,
+    reply_to: Option<(String, SharedString)>,
+    quote: Option<Quote>,
+}
+
 impl Composer {
     pub fn new(
         backend: Arc<Backend>,
@@ -180,6 +190,15 @@ impl Composer {
         }
         self.sending = true;
         self.error = None;
+        // Kept until the send succeeds, so a failure (e.g. Wi-Fi drop) doesn't lose the draft.
+        let kept = Kept {
+            text: text.clone(),
+            mentions: self.mentions.clone(),
+            images: self.images.clone(),
+            editing: self.editing.clone(),
+            reply_to: self.reply_to.clone(),
+            quote: self.quote.clone(),
+        };
         let task = match self.editing.take() {
             Some(message) => self.backend.act(message, Action::Edit(text)),
             None => self.backend.send(
@@ -195,19 +214,35 @@ impl Composer {
         };
         self.input.update(cx, |input, cx| input.set_value("", window, cx));
         self.last_typing = None;
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 this.sending = false;
                 match result {
                     Ok(()) => cx.emit(Sent),
-                    Err(e) => this.error = Some(format!("Not sent: {e}").into()),
+                    Err(e) => {
+                        this.error = Some(format!("Not sent: {e}").into());
+                        this.restore(kept, window, cx);
+                    }
                 }
                 cx.notify();
             })
         })
         .detach();
         cx.notify();
+    }
+
+    /// Puts a draft that failed to send back, unless something new was started meanwhile.
+    fn restore(&mut self, kept: Kept, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.input.read(cx).value().is_empty() || !self.images.is_empty() || self.editing.is_some() {
+            return;
+        }
+        self.input.update(cx, |input, cx| input.set_value(kept.text, window, cx));
+        self.mentions = kept.mentions;
+        self.images = kept.images;
+        self.editing = kept.editing;
+        self.reply_to = self.reply_to.take().or(kept.reply_to);
+        self.quote = self.quote.take().or(kept.quote);
     }
 
     fn suggestions(&self) -> Vec<(String, String)> {

@@ -135,7 +135,8 @@ impl Backend {
         self.rt.spawn(f)
     }
 
-    /// Sends a draft, then syncs the conversation so the new message is cached.
+    /// Sends a draft, then syncs the conversation so the new message is cached
+    /// (best effort: the next push or resync catches up if that fails).
     pub fn send(&self, conv: String, draft: Draft) -> JoinHandle<Result<()>> {
         let (session, store) = (self.session.clone(), self.store.clone());
         self.spawn(async move {
@@ -158,7 +159,10 @@ impl Backend {
             }
             out.html = html;
             chat::send(&session, &conv, &out).await.map_err(|e| e.to_string())?;
-            sync::sync_messages(&session, &store, &conv).await.map_err(|e| e.to_string())?;
+            // The message is posted: a failed refresh must not read as "Not sent" (and invite a resend).
+            if let Err(e) = sync::sync_messages(&session, &store, &conv).await {
+                log::warn!("sync after send: {e}");
+            }
             Ok(())
         })
     }
