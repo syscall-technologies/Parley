@@ -428,12 +428,13 @@ impl Shell {
     /// Activity feed: cache first, then the server.
     fn load_activity(&mut self, cx: &mut Context<Self>) {
         let Some(backend) = self.backend() else { return };
+        self.activity_read_before = self.activity_read_before.max(backend.cached_activity_read_before());
         self.set_activities(&backend.cached_window(activity::FEED, 100));
         let task = backend.sync_messages(activity::FEED.to_string(), 100);
         let read_before = backend.activity_read_before();
         cx.spawn(async move |this, cx| {
             if let Ok(Some(ms)) = read_before.await {
-                let _ = this.update(cx, |shell, _| shell.activity_read_before = ms);
+                let _ = this.update(cx, |shell, _| shell.activity_read_before = shell.activity_read_before.max(ms));
             }
             if let Ok(Ok(messages)) = task.await {
                 let _ = this.update(cx, |shell, cx| {

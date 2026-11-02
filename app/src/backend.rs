@@ -226,6 +226,7 @@ impl Backend {
 
     /// Marks the whole Activity feed read (read receipt on its newest item).
     pub fn mark_activity_read(&self) {
+        save_read_before(&self.store.lock().unwrap(), sync::now_ms());
         let (session, store) = (self.session.clone(), self.store.clone());
         self.spawn(async move {
             // Like Teams: the "0;now;0" bookmark is what marks every item read.
@@ -244,28 +245,35 @@ impl Backend {
 
     /// Marks one activity item read on the server and in the cache.
     pub fn mark_activity_item_read(&self, id: String) {
-        let (session, store) = (self.session.clone(), self.store.clone());
+        // Cache first: a feed push rebuilds the list from the cache and must not show it unread again.
+        mark_cached_read(&mut self.store.lock().unwrap(), &id);
+        let session = self.session.clone();
         self.spawn(async move {
-            let feed = teams_core::activity::FEED;
-            if let Err(e) = chat::set_message_read(&session, feed, &id).await {
+            if let Err(e) = chat::set_message_read(&session, teams_core::activity::FEED, &id).await {
                 log::warn!("mark activity item read: {e}");
-                return;
-            }
-            let mut store = store.lock().unwrap();
-            let cached = store.messages(feed, 200).ok().and_then(|ms| ms.into_iter().find(|m| m.id == id));
-            if let Some(mut m) = cached {
-                m.properties["isread"] = "true".into();
-                let _ = store.upsert_messages(feed, &[m]);
             }
         });
     }
 
-    /// Items that arrived before this time are read (the feed's mark-all bookmark).
+    /// The feed's mark-all bookmark as last known (saved), for the first draw.
+    pub fn cached_activity_read_before(&self) -> i64 {
+        read_before(&self.store.lock().unwrap())
+    }
+
+    /// Items that arrived before this time are read (the feed's mark-all bookmark), from the
+    /// server and saved; the saved value if the request fails.
     pub fn activity_read_before(&self) -> JoinHandle<Option<i64>> {
-        let session = self.session.clone();
+        let (session, store) = (self.session.clone(), self.store.clone());
         self.spawn(async move {
-            let props = chat::conversation_properties(&session, teams_core::activity::FEED).await.ok()?;
-            teams_core::activity::read_before_ms(&props)
+            match chat::conversation_properties(&session, teams_core::activity::FEED).await {
+                Ok(props) => {
+                    if let Some(ms) = teams_core::activity::read_before_ms(&props) {
+                        save_read_before(&store.lock().unwrap(), ms);
+                    }
+                }
+                Err(e) => log::warn!("activity bookmark: {e}"),
+            }
+            Some(read_before(&store.lock().unwrap()))
         })
     }
 
@@ -655,6 +663,30 @@ async fn handle_push(store: &Mutex<Store>, push: trouter::Push) -> Option<UiEven
     }
 }
 
+const READ_BEFORE_KEY: &str = "activity_read_before";
+
+/// Saved mark-all bookmark of the Activity feed (0 = none yet).
+fn read_before(store: &Store) -> i64 {
+    store.get_kv(READ_BEFORE_KEY).ok().flatten().and_then(|j| j.parse().ok()).unwrap_or(0)
+}
+
+/// Keeps the newest bookmark: ours (mark all here) or the server's (mark all elsewhere).
+fn save_read_before(store: &Store, ms: i64) {
+    if ms > read_before(store) {
+        let _ = store.set_kv(READ_BEFORE_KEY, &ms.to_string());
+    }
+}
+
+/// Sets `isread` on a cached Activity item.
+fn mark_cached_read(store: &mut Store, id: &str) {
+    let feed = teams_core::activity::FEED;
+    let cached = store.messages(feed, 200).ok().and_then(|ms| ms.into_iter().find(|m| m.id == id));
+    if let Some(mut m) = cached {
+        m.properties["isread"] = "true".into();
+        let _ = store.upsert_messages(feed, &[m]);
+    }
+}
+
 fn with_names(store: &Store, sidebar: Sidebar) -> SidebarData {
     let mut names = HashMap::new();
     for m in sidebar.chats.iter().flat_map(|c| &c.members) {
@@ -824,6 +856,21 @@ mod tests {
 
     fn folders(json: &str) -> ConversationFolders {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn activity_read_state_is_cached() {
+        let mut store = Store::open_in_memory().unwrap();
+        let feed = teams_core::activity::FEED;
+        let item = Message { id: "5".into(), properties: serde_json::json!({"isread": "false"}), ..Default::default() };
+        store.upsert_messages(feed, &[item]).unwrap();
+        mark_cached_read(&mut store, "5");
+        assert_eq!(store.messages(feed, 10).unwrap()[0].properties["isread"], "true");
+        // The bookmark survives restarts and never moves back.
+        assert_eq!(read_before(&store), 0);
+        save_read_before(&store, 200);
+        save_read_before(&store, 100);
+        assert_eq!(read_before(&store), 200);
     }
 
     /// Official Teams added X to Favorites meanwhile; our drag used the old items.
