@@ -113,6 +113,19 @@ Activity read state (`captures/teams5.har`, checked live):
 - **Mark all as read** does not touch the items' `isread`. It sends `consumptionHorizonBookmark = "0;{now};0"`, then the consumption horizon. Items that arrived before that bookmark time count as read: after a web mark-all, 101 items still had `isread=false`.
 - The bookmark is read back with `GET .../conversations/48:notifications?view=msnp24Equivalent` → `properties.consumptionHorizonBookmark`.
 
+Call history, `48:calllogs` (checked live 2026-11-03, read-only; the HARs have no call-log traffic):
+- `GET .../conversations/48:calllogs/messages?view=msnp24Equivalent|supportsMessageProperties&pageSize=50`. Each message is `messagetype: Text`, `content: "Call Logs for Call {callId}"`, `s2spartnername: concore_gvc`, sent "from" us; 50 entries reached back four months.
+- The call is in `properties["call-log"]`, a JSON **string**:
+  - `startTime`, `connectTime` (absent when never connected), `endTime`: RFC 3339. Duration = end − connect.
+  - `callDirection`: `incoming` / `outgoing`. `callState`: `accepted`, `missed`, `declined`.
+  - `callType`: `twoParty` or `multiParty`. New Teams logs most person-to-person calls as `multiParty` with two `participants`, so the type alone doesn't mean a group call.
+  - `originator`, `target` (MRIs, `target` null for group calls), `originatorParticipant` / `targetParticipant` / `participantList[]` as `{id, tenantId, type, displayName, applicationType, alternateId}`. `displayName` is usually set only on the originator. `type` is `default`, `voicemail` (the callee's voicemail took it) or `callParkService` (`28:` id, transferred calls).
+  - `participants[]`: MRIs (`null` for `twoParty`).
+  - `threadId`: the chat the call was started from: `19:…@thread.v2` (group chat), `19:{a}_{b}@unq.gbl.spaces` (1:1), presumably `19:meeting_…` for meetings (none in our history). `messageId` is `"0"` when set.
+  - Also `callId`, `userParticipantId`, `sharedCorrelationId`, `sessionType` (`default`), `callAttributes`, `transferInfo`, `forwardingInfo` (`{forwardingType: "unanswered", forwardingDestinationType: "voicemail", acceptedBy}`).
+- Read state: no per-item `isread`. The conversation (`GET .../conversations/48:calllogs?view=msnp24Equivalent`) has `properties.consumptionhorizon = "{id};{ms};{id}"`; it pointed at an entry a week older than the newest, presumably where official Teams' history was last viewed (not captured). Missed calls with a larger id are unseen (our rail badge). We never write it.
+- `threadProperties.productThreadType = StreamOfCallLogs`, `originalThreadId = 19:teamsstream_calllogs_{oid}@thread.v2`.
+
 ## Sidebar (CSA)
 - Request: `GET {regionGtms.chatSvcAggAfd}/api/v3/teams/users/me?isPrefetch=false&enableMembershipSummary=true`
 - Headers: `Authorization: Bearer <chatsvcagg token>`, `x-skypetoken`.

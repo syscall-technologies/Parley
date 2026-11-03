@@ -278,6 +278,58 @@ impl Backend {
         })
     }
 
+    /// Newest call log seen (saved), for the first draw of the missed-calls badge.
+    pub fn cached_calls_seen(&self) -> i64 {
+        calls_seen(&self.store.lock().unwrap())
+    }
+
+    /// Newest call log seen: Teams' `consumptionhorizon` on `48:calllogs` or ours, whichever
+    /// is newer. Read-only: we never write the call history's horizon.
+    pub fn calls_seen(&self) -> JoinHandle<i64> {
+        let (session, store) = (self.session.clone(), self.store.clone());
+        self.spawn(async move {
+            match chat::conversation_properties(&session, teams_core::calls::CALL_LOGS).await {
+                Ok(props) => {
+                    if let Some(id) = teams_core::calls::horizon_id(&props) {
+                        save_calls_seen(&store.lock().unwrap(), id);
+                    }
+                }
+                Err(e) => log::warn!("call log horizon: {e}"),
+            }
+            calls_seen(&store.lock().unwrap())
+        })
+    }
+
+    /// Opening the Calls tab clears the badge here only.
+    pub fn mark_calls_seen(&self, id: i64) {
+        save_calls_seen(&self.store.lock().unwrap(), id);
+    }
+
+    /// Display names by MRI: cached profiles, then one middle-tier lookup for the rest.
+    pub fn names(&self, mris: Vec<String>) -> JoinHandle<Result<HashMap<String, String>>> {
+        let (session, store) = (self.session.clone(), self.store.clone());
+        self.spawn(async move {
+            let mut names = HashMap::new();
+            let mut missing = Vec::new();
+            for mri in mris {
+                match store.lock().unwrap().profile(&mri).ok().flatten().and_then(|p| p.display_name) {
+                    Some(name) => {
+                        names.insert(mri, name);
+                    }
+                    None => missing.push(mri),
+                }
+            }
+            // Only people: phone numbers (`4:`) have no profile.
+            missing.retain(|m| m.starts_with("8:"));
+            if !missing.is_empty() {
+                let fetched = teams_core::mt::fetch_short_profiles(&session, &missing).await.map_err(|e| e.to_string())?;
+                store.lock().unwrap().upsert_profiles(&fetched, sync::now_ms()).map_err(|e| e.to_string())?;
+                names.extend(fetched.into_iter().filter_map(|p| Some((p.mri, p.display_name?))));
+            }
+            Ok(names)
+        })
+    }
+
     /// Fire-and-forget read receipt up to `message`.
     pub fn mark_read(&self, message: Message) {
         let session = self.session.clone();
@@ -724,6 +776,19 @@ fn read_before(store: &Store) -> i64 {
 fn save_read_before(store: &Store, ms: i64) {
     if ms > read_before(store) {
         let _ = store.set_kv(READ_BEFORE_KEY, &ms.to_string());
+    }
+}
+
+const CALLS_SEEN_KEY: &str = "calls_seen";
+
+/// Newest call log id seen, here or in Teams (0 = none yet).
+fn calls_seen(store: &Store) -> i64 {
+    store.get_kv(CALLS_SEEN_KEY).ok().flatten().and_then(|j| j.parse().ok()).unwrap_or(0)
+}
+
+fn save_calls_seen(store: &Store, id: i64) {
+    if id > calls_seen(store) {
+        let _ = store.set_kv(CALLS_SEEN_KEY, &id.to_string());
     }
 }
 

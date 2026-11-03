@@ -10,7 +10,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - **M5** (compose) is implemented, with its API verified live; the UI click-through is deferred.
   - **M7** (non-call features) is about two-thirds done.
 - **Phases 2 and 3** (meetings and screenshare, then Linux and Windows) haven't started.
-- 94 tests pass (`cargo test --workspace`). The ponytail quality review's must/should findings are all fixed (`ponytail-review-2026-11-02.md` and `review-fixes-report-2026-11-02.md` sit next to the repo, in `/Users/seb/orca/workspaces/msteams-rework/`). The working tree is committed. The full history is in `git log` and the dated entries below.
+- 100 tests pass (`cargo test --workspace`). The ponytail quality review's must/should findings are all fixed (`ponytail-review-2026-11-02.md` and `review-fixes-report-2026-11-02.md` sit next to the repo, in `/Users/seb/orca/workspaces/msteams-rework/`). The working tree is committed. The full history is in `git log` and the dated entries below.
 
 ### What works today, against Boss's real tenant
 - **Sign-in and session:**
@@ -37,6 +37,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - Clicking a message hit or an Activity item opens the conversation at that exact message (paging older history if needed), tinted briefly, with the search terms marked.
 - **Activity:** feed with filters (Unread, @Mentions, Tag mentions), a text filter, Mark all as read, type badges, and opening the source chat or channel. Read state is stored on the server like Teams (per-item `isread` plus the mark-all bookmark), so it survives restarts.
 - **Calendar:** Day, Work week and Week grids; event details; Open meeting chat; Join (browser for now).
+- **Calls (history only):** Calls rail item with a missed-calls badge; History with All / Missed / Incoming / Outgoing, direction and duration, hover Chat. Placing calls comes with M9.
 - **Presence and notifications:** status menu, auto-Away after 5 minutes idle, native macOS notifications (needs the `.app` bundle), notification settings.
 - **Startup:** a pulsing splash until the first chat list is ready (with a timeout fallback).
 - **Security and robustness:** auth tokens only go to real AMS hosts over https; message links open only http/https/mailto; token expiry survives sleep; a revoked sign-in shows the login screen; HTTP and websocket timeouts.
@@ -47,7 +48,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
 - App: `cargo run -p msteams --release`, or `scripts/bundle-macos.sh release && open target/release/msteams.app` (the bundle is needed for notifications).
 - CLI probe: `cargo run -p probe -- <cmd>`. Commands: whoami, sync, chats, history, send, act, sendimg, search, listen, presence, manage, sections-selftest, nss-selftest, get <svc> <path>…
 - Dev aids:
-  - `MSTEAMS_DEBUG_OPEN=<n | conv id | tab:activity|teams|calendar|settings | search:<q> | jump:<q> | activity:<n> | filter:<name>>`
+  - `MSTEAMS_DEBUG_OPEN=<n | conv id | tab:activity|teams|calendar|calls|settings | search:<q> | jump:<q> | activity:<n> | filter:<name>>`
   - `MSTEAMS_DEBUG_NOTIFY=1`
   - `MSTEAMS_DEBUG_THEME=light|dark` (overrides the saved theme, for screenshots)
   - `RUST_LOG=…`
@@ -100,12 +101,12 @@ These are listed in `plan.md` under "Deferred checks":
 ### Code map
 - `crates/teams-core`: protocol client, no UI.
   - Auth: `auth`, `authz`, `session`, `secret`.
-  - Chat data: `chat`, `csa`, `mt`, `ams`, `richtext`, `activity`.
+  - Chat data: `chat`, `csa`, `mt`, `ams`, `richtext`, `activity`, `calls`.
   - Other services: `calendar`, `presence`, `notifications` (NSS), `search` (Substrate), `trouter`.
 - `crates/teams-store`: SQLite cache (sidebar, messages, profiles, cursors, kv) and sync.
 - `crates/teams-login`: webview sign-in.
 - `app/`: the gpui desktop app.
-  - Window: `shell` (main window), `chat_list` (list builder), `conversation`, `composer`, `calendar`.
+  - Window: `shell` (main window), `chat_list` (list builder), `conversation`, `composer`, `calendar`, `calls`.
   - Search, settings and look: `search`, `settings`, `theme`, `avatar`, `links`.
   - Infrastructure: `backend` (tokio bridge, caches), `platform` (dock badge, idle time), `stats`.
 - `tools/probe`: CLI for protocol work.
@@ -113,6 +114,18 @@ These are listed in `plan.md` under "Deferred checks":
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-03: Calls app, call history (no media)
+
+A **Calls** rail item (phone icon, after Calendar like Teams' rail) opens a full-width History page, read from the `48:calllogs` pseudo-conversation (format in `docs/protocol.md`, "Call history"). Read-only: no calls are placed and the history and its horizon are never written.
+
+- `teams-core::calls`: `CallLog::from_message` parses `properties.call-log` into direction, outcome (answered/missed/declined), kind (1:1, group, meeting, phone), the other people (bots and call park left out), the chat thread, start time and duration. `is_missed` = incoming and not answered (declined counts, like a missed call). `teams-core` now depends on `chrono` (std only) for the RFC 3339 times.
+- `app/src/calls.rs` (`CallsView`, made at sign-in for the badge): filter chips All / Missed / Incoming / Outgoing; rows with avatar, name (missed in red), a direction icon with "Incoming" / "Outgoing" / "Missed" / "Declined" and the kind, duration, and time ("14:05", "Yesterday 14:05", weekday, then the date). Names missing from the log come from cached profiles, then one middle-tier lookup (`Backend::names`). On hover: **Chat** (the 1:1 through the existing open-chat path, or the group/meeting chat by `threadId`) and a disabled **Call** with the tooltip "Calling arrives with M9"; the header has the same disabled Call button. Pushes on `48:calllogs` refresh the page.
+- **Missed-calls badge:** the payload supports it. Missed calls newer than the call history's `consumptionhorizon` (or our own saved "seen" id, kv `calls_seen`, whichever is newer) are counted on the rail. Opening the Calls tab clears it locally only, since we don't write the horizon; official Teams opening its history clears it too (on the next sign-in or tab load).
+- Dev aid: `MSTEAMS_DEBUG_OPEN=tab:calls`.
+- Tests: `incoming_one_on_one_answered`, `multi_party_with_one_other_person_is_one_on_one`, `group_and_meeting_calls`, `missed_and_declined_count_as_missed_only_when_incoming`, `horizon_and_durations` (redacted real payloads), `when_is_relative_to_now`. All 50 live entries were also parsed in a throwaway test (43 one-to-one, 7 group, 3 of them missed or declined). 100 tests pass; `cargo build -p msteams` adds no warnings.
+- **Click-tested** (private instance, `MSTEAMS_DEBUG_CLICKS`; screenshots in `target/tmp/calls/` of the calls worktree): the page in light and dark, the Missed chip (3 red rows), hover actions on a row, the Call tooltip, and Chat on a 1:1 row opening the Dorian Scholz chat.
+- **Not verified:** the badge on screen (no missed call is newer than the live horizon, and we can't make one without placing a call; the count is unit-tested), Chat on a group-call row (opens `threadId`, same `OpenConversation` path as the calendar), a phone (PSTN) or meeting entry (none in the history; kinds inferred from `4:` MRIs and `19:meeting_` threads), and live pushes on `48:calllogs`.
 
 ## 2026-11-02: Image viewer and image actions like Teams (Boss request)
 
