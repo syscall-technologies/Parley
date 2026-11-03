@@ -176,6 +176,12 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
 - Capture a meeting join and a screenshare from the web client: HAR, Trouter frames, and a `chrome://webrtc-internals` dump.
 - Then capture the same with mitmproxy against the desktop app.
 - Document the signaling sequence in `docs/calling.md`.
+- **Static recon done (2026-11-03), captures pending.** `docs/calling.md` covers the following, all from the web calling stack (`calling-pluginless` chunk) and none seen on the wire yet:
+  - Signaling: NGC over flightproxy `epconv`, with Trouter `callAgent/…` callbacks; join/create bodies; in-call links (leave, mute, admit, hold, raise hand); incoming eventId 107.
+  - Media: MS-SDP dialect, standard TURN via TRAP, DTLS-SRTP, H.264 + Opus, screenshare as an extra `m=video`.
+  - The `48:calllogs` format (verified live).
+  - A Rust stack recommendation: str0m plus a TURN client crate.
+- Next: Boss records the three captures in `docs/calling.md` §11 (Meet now alone, test call, screenshare alone). Then fill the [capture] gaps: calling Trouter registration, token type, `X-Microsoft-Skype-Client`, TRAP URL, wire SDP.
 
 - [ ] **M9 Signaling**
 - Conversation and call-controller messages: join, roster, admit, mute and hang-up.

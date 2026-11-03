@@ -9,7 +9,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - M0–M4 and M6 are done.
   - **M5** (compose) is implemented, with its API verified live; the UI click-through is deferred.
   - **M7** (non-call features) is about two-thirds done.
-- **Phases 2 and 3** (meetings and screenshare, then Linux and Windows) haven't started.
+- **Phase 2** (meetings and screenshare): M8 static recon done 2026-11-03 (`docs/calling.md`); waiting on Boss's captures. **Phase 3** (Linux and Windows) hasn't started.
 - 94 tests pass (`cargo test --workspace`). The ponytail quality review's must/should findings are all fixed (`ponytail-review-2026-11-02.md` and `review-fixes-report-2026-11-02.md` sit next to the repo, in `/Users/seb/orca/workspaces/msteams-rework/`). The working tree is committed. The full history is in `git log` and the dated entries below.
 
 ### What works today, against Boss's real tenant
@@ -113,6 +113,29 @@ These are listed in `plan.md` under "Deferred checks":
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-03: M8 call recon, static (research only, no app code)
+
+New `docs/calling.md` with endpoints, sequences, payload shapes, MS-SDP, open questions and a **capture checklist for Boss** (§11: Meet now alone, test call, screenshare alone).
+
+- **HARs:** no calling traffic in any of the four. The only calling-related loads are the `calls-main-app` / `calling-app` UI bundles; there is no `epconv`/`cc`/flightproxy/TRAP request and no calling Trouter registration.
+- **Live (read-only):**
+  - `probe gtms calling` lists the `calling_*` hosts (flightproxy `epconv`, `emea.cc.skype.com`, `kd`, `udp://…:3478`, registrar, Trouter).
+  - `GET 48:calllogs/messages` works. Each record is a JSON string in `properties["call-log"]`; documented in `docs/protocol.md`.
+- **Web calling stack, static reverse engineering:**
+  - Fetched by chunk id from the live `runtime-<hash>.js`: `calling-pluginless` (3.2 MB), `cmd-trouter`, `services-calling-service-adapters` and the waimea session. Everything is under gitignored `target/tmp/callrecon/`, with notes in `notes-*.md`.
+  - **Signaling:** NGC. POST to `calling_conversationServiceUrl`, then server-returned links. Callbacks are Trouter URLs `<surl>callAgent/<session>/<causeId>/call|conversation/...`. Incoming 1:1 calls arrive as eventId 107 (`gp`/`cp` payload) → attach → acceptance.
+  - **Media:** standard WebRTC rewritten to MS-SDP (`RTP/SAVP` labels, `x-ssrc-range`, `m=x-data`); no trickle; standard TURN with TRAP credentials; DTLS-SRTP; H.264 42C02A send and Opus `usedtx`; screenshare is an extra `m=video` labelled `applicationsharing-video`.
+  - **Data channel:** an MCP control channel.
+- **Rust media stack recommendation:** str0m 0.25 (sans-IO) plus `turn-client-proto`/`-rustls` for TURN; webrtc-rs `rtc` 0.21 is plan B. Main risks: no RSA in dimpl (fallback: the openssl feature), and we must write our own TURN TCP/TLS and the MS-SDP translator.
+- **Not verified:** all signaling and media shapes are static-only. Every **[capture]** item in `docs/calling.md` is open, mainly:
+  - the calling Trouter registration values
+  - the token type epconv accepts
+  - the `X-Microsoft-Skype-Client` value
+  - the TRAP URL
+  - the real wire SDP (ours and the media processor's).
+- **Safety:** no call or meeting was started, nothing was POSTed to a calling endpoint, and no new Trouter registration was made.
+- **Tests:** no Rust code changed, so `cargo test` / `cargo build` were not re-run.
 
 ## 2026-11-02: Image viewer and image actions like Teams (Boss request)
 
