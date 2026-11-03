@@ -27,6 +27,7 @@ use tokio::sync::mpsc;
 
 use crate::backend::{Backend, FolderOp, SidebarData, UiEvent};
 use crate::calendar::{CalendarView, OpenConversation};
+use crate::calls::CallsView;
 use crate::chat_list::{self, Filter, Item, RowKind, Section};
 use crate::conversation::{ConversationView, JumpMissed, OpenChatWith, format_time};
 use crate::platform;
@@ -46,6 +47,7 @@ enum Tab {
     Activity,
     Chat,
     Calendar,
+    Calls,
 }
 
 /// Startup splash until the first chat list (cached or synced) is ready.
@@ -219,6 +221,8 @@ pub struct Shell {
     /// Indices into `activities` currently shown.
     activity_items: Vec<usize>,
     calendar: Option<Entity<CalendarView>>,
+    /// Call history; made at sign-in for the missed-calls badge.
+    calls: Option<Entity<CallsView>>,
     search_input: Option<Entity<InputState>>,
     /// Top search bar and its suggestions dropdown.
     top_search: Option<Entity<InputState>>,
@@ -288,6 +292,7 @@ impl Shell {
             activity_list: ListState::new(0, ListAlignment::Top, px(600.)),
             activity_items: Vec::new(),
             calendar: None,
+            calls: None,
             search_input: None,
             top_search: None,
             suggestions: Vec::new(),
@@ -462,6 +467,7 @@ impl Shell {
                 "tab:activity" => Some(Tab::Activity),
                 "tab:teams" => Some(Tab::Chat),
                 "tab:calendar" => Some(Tab::Calendar),
+                "tab:calls" => Some(Tab::Calls),
                 "tab:settings" => {
                     self.show_settings = true;
                     None
@@ -525,6 +531,23 @@ impl Shell {
         }
         self.sync(cx);
         self.load_activity(cx);
+        self.load_calls(cx);
+    }
+
+    fn load_calls(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        let view = cx.new(|cx| CallsView::new(backend, cx));
+        cx.subscribe(&view, |shell, _, e: &OpenConversation, cx| {
+            shell.tab = Tab::Chat;
+            shell.open(e.id.clone(), e.title.clone(), cx);
+        })
+        .detach();
+        cx.subscribe(&view, |shell, _, e: &OpenChatWith, cx| shell.open_chat_with(&e.0, cx)).detach();
+        cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        if self.tab == Tab::Calls {
+            view.update(cx, |v, cx| v.mark_seen(cx));
+        }
+        self.calls = Some(view);
     }
 
     /// Activity feed: cache first, then the server.
@@ -1273,6 +1296,11 @@ impl Shell {
             UiEvent::Message { conv, .. } if conv == activity::FEED => {
                 self.set_activities(&backend.cached_window(activity::FEED, 100));
             }
+            UiEvent::Message { conv, .. } if conv == teams_core::calls::CALL_LOGS => {
+                if let Some(calls) = &self.calls {
+                    calls.update(cx, |v, cx| v.reload(cx));
+                }
+            }
             UiEvent::Message { conv, message, new } => {
                 let open = self.conversation.as_ref().filter(|c| c.read(cx).conv() == conv).cloned();
                 if let Some(view) = &open {
@@ -2020,10 +2048,15 @@ impl Shell {
         let gear_color = if self.show_settings { primary } else { muted };
         let theme = cx.theme();
         let activity_unread = self.activities.iter().filter(|a| !a.is_read).count();
-        let item = |tab: Tab, icon: IconName, label: &'static str, cx: &mut Context<Self>| {
+        let missed_calls = self.calls.as_ref().map_or(0, |c| c.read(cx).unseen_missed());
+        let item = |tab: Tab, icon: Icon, label: &'static str, cx: &mut Context<Self>| {
             let active = self.tab == tab;
             let theme = cx.theme();
-            let count = if tab == Tab::Activity { activity_unread } else { 0 };
+            let count = match tab {
+                Tab::Activity => activity_unread,
+                Tab::Calls => missed_calls,
+                _ => 0,
+            };
             div()
                 .id(label)
                 .relative()
@@ -2038,7 +2071,7 @@ impl Shell {
                 .text_color(if active { theme.primary } else { theme.muted_foreground })
                 .when(active, |d| d.border_l_2().border_color(theme.primary))
                 .hover(|d| d.text_color(theme.primary))
-                .child(Icon::new(icon).size_5())
+                .child(icon.size_5())
                 .child(label)
                 .when(count > 0, |d| {
                     d.child(
@@ -2056,6 +2089,11 @@ impl Shell {
                 })
                 .on_click(cx.listener(move |shell, _, _, cx| {
                     shell.tab = tab;
+                    if tab == Tab::Calls
+                        && let Some(calls) = &shell.calls
+                    {
+                        calls.update(cx, |v, cx| v.mark_seen(cx));
+                    }
                     cx.notify();
                 }))
         };
@@ -2085,9 +2123,10 @@ impl Shell {
             .border_r_1()
             .border_color(theme.border)
             .child(me_button)
-            .child(item(Tab::Activity, IconName::Bell, "Activity", cx))
-            .child(item(Tab::Chat, IconName::MessagesSquare, "Chat", cx))
-            .child(item(Tab::Calendar, IconName::Calendar, "Calendar", cx))
+            .child(item(Tab::Activity, Icon::new(IconName::Bell), "Activity", cx))
+            .child(item(Tab::Chat, Icon::new(IconName::MessagesSquare), "Chat", cx))
+            .child(item(Tab::Calendar, Icon::new(IconName::Calendar), "Calendar", cx))
+            .child(item(Tab::Calls, Icon::empty().path("icons/phone.svg"), "Calls", cx))
             .child(div().flex_1())
             .child(
                 div()
@@ -2110,7 +2149,7 @@ impl Shell {
         let body = match self.tab {
             Tab::Chat => self.render_chats(cx).into_any_element(),
             Tab::Activity => self.render_activity(cx).into_any_element(),
-            Tab::Calendar => div()
+            Tab::Calendar | Tab::Calls => div()
                 .p_4()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
@@ -2122,6 +2161,7 @@ impl Shell {
             Tab::Activity => "Activity",
             Tab::Chat => "Chat",
             Tab::Calendar => "Calendar",
+            Tab::Calls => "Calls",
         };
         let header = div()
             .h(px(56.))
@@ -2738,6 +2778,7 @@ impl Render for Shell {
         let calendar = (self.tab == Tab::Calendar && !self.show_settings && matches!(self.state, State::Ready(_)))
             .then(|| self.calendar_view(cx))
             .flatten();
+        let calls = self.calls.clone().filter(|_| self.tab == Tab::Calls && !self.show_settings);
         let main = match &self.state {
             State::SignedOut { busy, error } => self.render_signed_out(*busy, error.clone(), cx),
             State::Ready(_) => div()
@@ -2745,11 +2786,12 @@ impl Render for Shell {
                 .flex()
                 .size_full()
                 .child(self.render_rail(cx))
-                .when(calendar.is_none(), |d| d.child(self.render_list_pane(search.clone(), cx)))
+                .when(calendar.is_none() && calls.is_none(), |d| d.child(self.render_list_pane(search.clone(), cx)))
                 .when(self.show_settings, |d| d.child(div().flex_1().min_w_0().h_full().child(self.render_settings(cx))))
                 .when(search_page, |d| d.child(div().flex_1().min_w_0().h_full().child(self.render_search_page(cx))))
                 .when_some(calendar.clone().filter(|_| !search_page), |d, c| d.child(div().flex_1().min_w_0().h_full().child(c)))
-                .when(!self.show_settings && calendar.is_none() && !search_page, |d| d.child(div().flex_1().min_w_0().h_full().children(self.conversation.clone()).when(
+                .when_some(calls.clone().filter(|_| !search_page), |d, c| d.child(div().flex_1().min_w_0().h_full().child(c)))
+                .when(!self.show_settings && calendar.is_none() && calls.is_none() && !search_page, |d| d.child(div().flex_1().min_w_0().h_full().children(self.conversation.clone()).when(
                     self.conversation.is_none(),
                     |d| {
                         d.flex()
