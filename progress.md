@@ -88,10 +88,10 @@ These are listed in `plan.md` under "Deferred checks":
    - Deleting the newest message doesn't update the chat preview until the next resync.
    - **In progress (Boss, 2026-11-02, reference screenshots in `target/tmp/specs/shots/teams-ref-1..4.png`):**
      1. ~~Full-size image viewer~~ (done 2026-11-02, see log).
-     2. ~~Image hover actions~~ (done 2026-11-02, except Share and Favorite, which need a capture).
-     3. Message hover bar like Teams: 👍 ❤️ 😆 🤔 👀, "More reactions" (emoji picker), Quote (99), and "…" more actions.
-     4. Emoji picker popover: "Find something fun" search, Recent, category tabs; reacting with any emoji.
-     5. The same emoji picker in the compose box, inserting the emoji at the cursor.
+     2. ~~Image hover actions~~ (done 2026-11-02). **Deferred by Boss (2026-11-03):** Share/forward and Favorite stay greyed out until captured.
+     3. ~~Message hover bar like Teams~~ (done 2026-11-02).
+     4. ~~Emoji picker popover~~ (done 2026-11-02).
+     5. ~~Emoji picker in the compose box~~ (done 2026-11-02).
    - GIF and sticker pickers; formatting toolbar.
    - Pausing gpui's display link while idle.
 3. **Phase 2** (M8–M13): meeting recon captures, NGC signaling, media transport (ICE/SRTP), audio/video in, **screenshare out with ScreenCaptureKit + VideoToolbox (the original goal)**, then full meeting/calling parity.
