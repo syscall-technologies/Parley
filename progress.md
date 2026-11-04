@@ -9,7 +9,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - M0–M4 and M6 are done.
   - **M5** (compose) is implemented, with its API verified live; the UI click-through is deferred.
   - **M7** (non-call features) is about two-thirds done.
-- **Phase 2** (meetings and screenshare): M8 static recon done 2026-11-03, and Boss's call captures analysed 2026-11-04 (`docs/calling.md`). The HTTP signaling is verified; the Trouter callbacks and the MP's SDP answer still need one worker-side capture. Calls tab with call history done 2026-11-03. **Phase 3** (Linux and Windows) hasn't started.
+- **Phase 2** (meetings and screenshare): M8 static recon done 2026-11-03, and Boss's call captures analysed 2026-11-04 (`docs/calling.md`). The HTTP signaling, the Trouter callbacks and both SDPs are verified; only the calling registrar values, TRAP and MCP are open. Calls tab with call history done 2026-11-03. **Phase 3** (Linux and Windows) hasn't started.
 - 100 tests pass (`cargo test --workspace`). The ponytail quality review's must/should findings are all fixed (`ponytail-review-2026-11-02.md` and `review-fixes-report-2026-11-02.md` sit next to the repo, in `/Users/seb/orca/workspaces/msteams-rework/`). The working tree is committed. The full history is in `git log` and the dated entries below.
 
 ### What works today, against Boss's real tenant
@@ -117,7 +117,7 @@ These are listed in `plan.md` under "Deferred checks":
 
 ## 2026-11-04: M8 part 2, call captures analysed (research and docs only, no app code)
 
-Boss's web-client captures `call-a-meetnow.har`, `call-b-testcall.har` and `call-c-screenshare.har` (plus the `call-*-webrtc.txt` dumps) were parsed offline with throwaway Python scripts in the session scratchpad. Nothing was replayed or called. `docs/calling.md` is updated (§3–§7 confirmed or corrected inline, new §5d–5f, "Our offer on the wire", §10 statuses and a "Next capture" recipe), with short notes in `docs/protocol.md` and `plan.md`.
+Boss's web-client captures `call-a-meetnow.har`, `call-b-testcall.har`, `call-c-screenshare.har` and capture d (plus the `call-*-webrtc.txt` dumps) were parsed offline with throwaway Python scripts in the session scratchpad. Nothing was replayed or called. `docs/calling.md` is updated (§3–§7 confirmed or corrected inline, new §5d–5f, "Our offer on the wire", §10 statuses and a "Next capture" recipe), with short notes in `docs/protocol.md` and `plan.md`.
 
 - **Confirmed:**
   - epconv, conv, cc and broker all accept `X-Skypetoken` (no 401). The exact `X-Microsoft-Skype-Client`, `endpointCapabilities 73463`, `clientEndpointCapabilities 114259690` and `endpointMetadata {holographicCapabilities:3}` are known.
@@ -128,10 +128,13 @@ Boss's web-client captures `call-a-meetnow.har`, `call-b-testcall.har` and `call
   - Meet now = MT `privateMeeting/schedulingService/create`, then epconv **without** `callInvitation`, then a join POST with the SDP to `conversationController`. The test call = epconv with SDP, then `/add` the `28:` echo bot.
   - There is no `applicationType`. The SDP has `b=CT:4000`, `RTP/SAVP` on video, no Opus `usedtx`, `SATINFB` offered first and AV1 offered. The offer has 13 m-lines: audio, 6 send/recv video, 4 recv-only video, sharing, x-data.
 - **Broker `subscribe`** is a 20 s long-poll that only ever returned an empty `message`. It is not the callback channel.
-- **Still open:**
-  - The MP's SDP answer and every Trouter callback payload: no websocket in the HARs, and `PeerConnections` is empty in the dumps.
-  - The calling registrar values, TRAP, the ack and keepalive requests, and the MCP schemas.
-  - Cheapest next step: one capture from the calling worker's DevTools (`chrome://inspect/#workers`), or a console hook on `setRemoteDescription`.
+- **Capture d** (`call-d-netlog.json` with raw bytes, `call-d-rtcstats_dump.txt`, sent by the coordinator mid-task): the Trouter websocket frames were decoded from the TLS plaintext.
+  - Calling uses its **own** Trouter socket (`go-eu…/v4/c?…&dom=teams.cloud.microsoft`).
+  - The SDP answer and the cc links arrive in `call/acceptance` (gzip body). There is no `mediaAnswer` callback. The ack is the Trouter reply body, and `callKeepAliveInterval` is 2700 s.
+  - The roster, `conversationUpdate`, `receiveMessage`, `call/end` and root `evt` 115/116 shapes are documented.
+  - **The MP answer:** no ICE-lite; relay candidates on UDP 3480 / tcp-pass 3478 with `MTURNID`; `setup:passive` (we are the DTLS client); its own PTs (H.264 107 `42C01E` up to 720p30 at 2 Mbit/s, AV1 116 on sharing); `x-source-streamid` = roster `sourceId`.
+  - TURN hosts are `gateway-eu.az.relay.teams.cloud.microsoft` (3478 UDP, 443 TCP/TLS). One `setRemoteDescription` per call (sharing is reinviteless).
+- **Still open:** the calling registrar values and the TRAP URL (one startup netlog, no call needed), and the MCP data-channel schemas (need our own media).
 - **Safety:** offline only. No calling endpoint was contacted, no Trouter was opened and nothing from the captures was copied into the repo (ids, names, tokens redacted in the docs).
 - **Tests:** no Rust code changed, so `cargo test` / `cargo build` were not re-run.
 

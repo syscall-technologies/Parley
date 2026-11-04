@@ -187,7 +187,11 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
   - Test call = epconv with SDP, then `/add` the echo bot.
   - Camera and screenshare are reinviteless `updateMediaDescriptions` on fixed mids (1 and 11).
   - Our 13-m-line multi-stream offer is documented.
-- Still missing: the Trouter callbacks (the MP's SDP answer, `callAcceptance` links), the calling registrar POST and TRAP. They live in the calling worker. Next: one more capture from the worker's DevTools (`docs/calling.md` §10 "Next capture").
+- **Capture d (netlog + rtcstats):**
+  - The Trouter callbacks were decoded. Calling has its own Trouter socket; the SDP answer and the cc links come in `call/acceptance`, and the ack is the Trouter reply body.
+  - The MP answer: no ICE-lite, relay candidates on UDP 3480 / tcp-pass 3478, `setup:passive`, its own PT numbers.
+  - Still missing: the calling registrar values and the TRAP URL (one startup netlog, `docs/calling.md` §10), and the MCP data-channel schemas (needs our own media, M10).
+- M8 is complete enough for M9; only the startup netlog is optional.
 
 - [ ] **M9 Signaling**
 - Conversation and call-controller messages: join, roster, admit, mute and hang-up.

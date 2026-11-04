@@ -1,6 +1,6 @@
 # Calling and meetings: protocol notes (M8 recon)
 
-Status (2026-11-04): **HTTP signaling verified on the wire** from Boss's three captures (§5d–5f, §7 "Our offer on the wire", §10). Still not seen: the Trouter callbacks (so the MP's SDP answer and the `callAcceptance` links), the calling Trouter registration and TRAP. Sections still marked **[capture]** are static-only.
+Status (2026-11-04): **signaling verified on the wire** from Boss's four captures: HTTP requests (§5d–5f), Trouter callbacks (§4, §5g), our offer and the MP's answer (§7). Still not seen: the calling Trouter **registration** values, the TRAP request and the data-channel (MCP) content. Sections still marked **[capture]** are static-only.
 
 Wire sources (2026-11-04, gitignored `captures/`, Chrome "sanitized" HARs: `Authorization` and `Cookie` headers are stripped, `X-Skypetoken` is kept):
 - `call-a-meetnow.har`: Meet now alone, mute/unmute, camera about 5 s, raise/lower hand, one reaction, leave.
@@ -8,6 +8,8 @@ Wire sources (2026-11-04, gitignored `captures/`, Chrome "sanitized" HARs: `Auth
 - `call-c-screenshare.har`: Meet now, share a window, then a screen, leave.
 - `call-*-webrtc.txt`: `getUserMedia` only; `PeerConnections` is empty, so there is no remote SDP.
 - None of the HARs has a websocket entry, a registrar POST or a TRAP request: each HAR starts at the Meet now / test call click, after the app had loaded.
+- `call-d-netlog.json` (`chrome://net-export` with raw bytes): Meet now alone, camera on/off, mute, share a window, raise hand, reaction, leave. The Trouter websocket frames were decoded from the TLS plaintext. The sockets were already open when logging started, so there is still no registrar POST and no TRAP request.
+- `call-d-rtcstats_dump.txt`: the PeerConnection config (`iceServers` without credentials), `createOffer`/`setLocalDescription` and the one `setRemoteDescription` (the answer after the client's `fromMsSdp`).
 
 Static sources (2026-11-03):
 - live `regionGtms` from authz (`probe gtms calling`), a read-only GET of `48:calllogs`
@@ -25,7 +27,7 @@ Everything marked **[capture]** or **still open** must be confirmed before M9 co
   - the SDP is rewritten into a Microsoft dialect before it goes on the wire.
 - There is only **one configured HTTP entry point**: `calling_conversationServiceUrl` ("epconv"). Every later URL (`conversationController`, `links.*`, `callNotification.links.attach`, call-leg links) is a **link returned by the server**. The client never builds `*.cc.skype.com` URLs itself.
 - **The server talks back by POSTing to callback URLs that the client puts in each request.** These are Trouter URLs: `<trouter surl>callAgent/<sessionId>/<8-hex causeId><suffix>`. Confirmed on the wire: `https://pub-ent-<region>-NN-f.trouter.teams.microsoft.com:3443/v4/f/<id>/callAgent/<session uuid>/<8 hex>/conversation/rosterUpdate/`, i.e. the same `surl` shape our chat Trouter gets. One session uuid per call; each link has its own 8-hex id.
-- Media: the client offers SDP in the join POST (or in the epconv POST for a direct call); the answer arrives over Trouter (confirmed indirectly: no HTTP response carries it). Screenshare and camera use **pre-negotiated** m-lines switched by `updateMediaDescriptions` (no new SDP, §5f).
+- Media: the client offers SDP in the join POST (or in the epconv POST for a direct call); the answer arrives over Trouter **inside `callAcceptance.mediaContent`** (confirmed by capture d; for a meeting join there is no separate `mediaAnswer` callback). Screenshare and camera use **pre-negotiated** m-lines switched by `updateMediaDescriptions` (no new SDP, §5f).
 - All requests go through the flightproxy (`https://api.flightproxy.teams.microsoft.com/api/v2/ep/<backend host>/…`), with `?i=<node>&e=<epoch>` routing query parameters that must be kept as returned.
 
 ## 2. Endpoints (regionGtms, EMEA tenant)
@@ -78,9 +80,18 @@ Content-Type: application/json
 ## 4. Trouter for calling
 
 - The socket and registrar are the ones we already run for chat (`crates/teams-core/src/trouter.rs`, `docs/protocol.md` "Real-time"). The registrar body has the same shape: `clientDescription{appId, templateKey, platform, languageId, aesKey:"", platformUIVersion, productContext?}`, `registrationId`, `transports.TROUTER[{context, path:surl, ttl}]`. Unregister with `DELETE <registrar>/<registrationId>`.
-- **The calling registration values (`appId`, `templateKey`, `context`) are not in the fetched chunks. Still open:** the captures start after app load, so they hold no registrar POST and no websocket. Without the right registration, incoming-call pushes (eventId 107) will not reach us.
-- Outgoing calls and meeting joins only need the `callAgent/…` callback URLs to land on our socket. The captured callback URLs are plain `<surl>callAgent/…` on a `pub-ent-…-f.trouter…:3443/v4/f/<id>/` surl, which is exactly the shape of the `surl` our chat socket gets. So they are path-routed to whichever socket owns that surl, and our chat connection should receive them. This is a **strong inference**, not yet seen.
-- **Broker `subscribe` is not the callback channel.** Every call has a broker long-poll: `GET links.subscribe` (`…broker.skype.com/api/v1/subscribe/<uuid>/0`), started right after the epconv 201. The server holds it about 20 s and answers `202 {"message":"","nextSubscribeUrl":<same url>,"expirationTimeInSec":30}`. The client re-polls immediately and aborts the poll at leave (status 0 in the HAR). In all three captures every `message` was empty, while the call clearly received its answer and `callAcceptance` (cc links were used), so those came over Trouter. The broker most likely carries meeting pub/sub content (`brokerPublish` exists too). We should keep the poll alive like the web client does, in case the server expects it.
+- **The calling registration values (`appId`, `templateKey`, `context`) are not in the fetched chunks. Still open:** no capture holds the registrar POST. Without the right registration, incoming-call pushes (eventId 107) will not reach us.
+- **Corrected by capture d: the web client runs a second, calling-only Trouter connection.** The tab had three Trouter sockets:
+  - `wss://pub-ent-<dc>-NN-t…/v4/c?…`, the chat one: `…/messaging` and `…/unifiedPresenceService` pushes.
+  - `wss://go-eu.trouter.teams.microsoft.com/v4/c?…&dom=teams.cloud.microsoft`, the calling one: every `callAgent/…` callback and the root-path `evt` pushes.
+  - `…&dom=outlook.office.com`, the calendar one: `…/calendar` pushes.
+  So each client component has its own `epid`/`surl` and registration. The callbacks are path-routed: `<surl>callAgent/…` lands on the socket that owns `<surl>`. So our single chat socket should receive them if we put **its** surl in the links. That is an inference; the separate socket is the web client's design, not a proven requirement. Incoming-call `evt` pushes need the calling registration.
+- **Callback requests (seen):** `3:::{"id":<int>,"method":"POST","url":"/v4/f/<id>/callAgent/<session>/<8hex>/<kind>/","headers":{…},"body":"<string>"}`.
+  - Headers: `User-Agent: CallController/2.47.…` (call leg) or `ConversationService/1.11.…` (conversation), `X-Microsoft-Skype-Chain-ID` (our call's chain id), `X-Microsoft-Skype-Message-ID`, `X-Microsoft-Skype-Original-Message-ID`, `X-Microsoft-Skype-Tenant-Id`, `Trouter-Timeout`, `MS-CV`, `trouter-request`.
+  - Large bodies (`call/acceptance`, `conversationUpdate`, `rosterUpdate`) carry `X-Microsoft-Skype-Content-Encoding: gzip`, and the body is base64 of **gzip** (the static notes said zlib; `zlib.decompress(b, 47)` handles both).
+  - **Reply** on the same socket: `3:::{"id":<same>,"status":200,"headers":{"MS-CV":"<theirs>.0","trouter-request":<echoed>,"trouter-client":"{\"cd\":N}"},"body":""}`. For `call/acceptance` the reply also carries `X-Microsoft-Skype-Chain-ID`/`Message-ID` and the **acknowledgement as its body** (§5g). A `call/end` that arrives after we left was answered `404`.
+- **Root-path pushes (seen):** `POST /v4/f/<id>/` from `Skype-NotificationHub/…`, `Content-Type: text/xml`, but with a JSON body `{"evt":115|116,"cp":"<base64 gzip JSON>"}`. 115 (`ACTIVE_CALL_STARTED`) came 1 s after the join and 116 (`NO_ACTIVE_CALLS`) right after leave. The inflated payload is `{correlationId:<chain id>, conversationController, userJoinTime, groupContext{threadId, messageId}, meetingInfo{organizerId, tenantId}}`. This is how other endpoints of the same user learn "you are in a call" (the official "Join on this device" banner).
+- **Broker `subscribe` is not the callback channel** (confirmed by capture d, where the callbacks arrived over Trouter). Every call has a broker long-poll: `GET links.subscribe` (`…broker.skype.com/api/v1/subscribe/<uuid>/0`), started right after the epconv 201. The server holds it about 20 s and answers `202 {"message":"","nextSubscribeUrl":<same url>,"expirationTimeInSec":30}`. The client re-polls immediately and aborts the poll at leave (status 0 in the HAR). In all three captures every `message` was empty, while the call clearly received its answer and `callAcceptance` (cc links were used), so those came over Trouter. The broker most likely carries meeting pub/sub content (`brokerPublish` exists too). We should keep the poll alive like the web client does, in case the server expects it.
 - The calling stack registers no path listener. It uses Trouter's catch-all handler:
   - A request whose URL contains `/callAgent/<sessionId>/` is routed to that call's signaling session.
   - Anything else is checked against the incoming-call `eventId`s.
@@ -133,11 +144,15 @@ client                                   epconv (flightproxy)          Trouter (
 ```
 - **Join an existing conversation** (scheduled meeting, ongoing call): POST the *join* body (§6b) to the conversation URL instead of epconv.
 - A `callEnd{code:409, conversationUrl.Location}` makes the client rejoin at `Location`. This is how "start a call on a thread that already has one" becomes a join.
-- **Corrected by the captures:** a meeting is joined in two steps. First epconv creates (or finds) the meeting conversation from the meeting thread, **with no `callInvitation`**; then the client POSTs the join body with the SDP offer to the returned `conversationController` (§5d). The `mediaAcknowledgement` and `callAcceptanceAcknowledgement` POSTs, and the `callLeg` keepalive, were **not seen** in any capture (calls lasted 25–75 s). Either they go back as the Trouter reply to the callback, or they run later than that. **Still open.**
+- **Corrected by the captures:** a meeting is joined in two steps. First epconv creates (or finds) the meeting conversation from the meeting thread, **with no `callInvitation`**; then the client POSTs the join body with the SDP offer to the returned `conversationController` (§5d).
+- **Corrected by capture d:**
+  - There is no `call/mediaAnswer/` callback for a meeting join. The SDP answer comes in `call/acceptance/` (about 0.9 s after the join POST), with `mediaContent.fromMixer:true` and `skipIceReinvite:true`.
+  - The client does **not** POST `links.acknowledgement`. It returns `{"callAcceptanceAcknowledgement":{"links":{…}}}` as the **Trouter reply body** to the acceptance request (§5g).
+  - `callKeepAliveInterval` is **2700 s**, so the `callLeg` keepalive (every 0.9 × 2700 s) never showed up in calls of under 80 s.
 
 ### 5b. Incoming 1:1 call (client is the answerer)
 ```
-Trouter push {evt:107, gp: base64(JSON) | cp: base64(deflate(JSON))}
+Trouter push {evt:107, gp: base64(JSON) | cp: base64(deflate(JSON))}   (seen for evt 115/116: cp is base64 gzip, POSTed to the surl root)
   → {callNotification{from, to.participantId, links.attach, mediaContent?(SDP offer)},
      conversationInvitation{conversationController, isMultiParty, subject}, debugContent{callId, participantId}}
 client: POST callNotification.links.attach  {attach{requireMediaContent, links.end}, endpointCapabilities,
@@ -228,8 +243,40 @@ Times are from the Meet now click (capture a: user paused in the pre-join screen
 | Lower hand | POST `links.removeState` | `{from, sequenceNumber:2, scope:"specified", stateIds:[<stateId>]}` ← `{removeStateResponse{results:[{stateId, result{code:0, subCode:5999, …}}]}}` | 200 |
 | Reaction | POST `links.sendMessage` | `{from, messageContent:[{operationId, payload{values:[{id:<uuid>, name:"applause", count:1, attributes{skinTone:0}}]}, scope:"all", to:[], type:"Reaction"}]}` | 202 |
 | Leave | POST `links.leave` | `{participants{from}, conversationTransactionEnd{reason:"noError", code:0, phrase:"ConversationEndNoModalityConnected"}, callTransactionEnd{code:0, subCode:0, phrase:"CallEndReasonLocalUserInitiated", resultCategories:["Success"]}}` | 204 |
-- The cc `mcProxy` and `active` URLs appear in **no HTTP response**: they come from the `callAcceptance` callback (static: `links.updateMediaDescriptions`, and the MC proxy link for `applyChannelParameters`).
+- The cc `mcProxy` and `active` URLs appear in **no HTTP response**: they come from the `callAcceptance` callback (confirmed in capture d: `links.applyChannelParameters`, `links.updateMediaDescriptions`, §5g).
 - The camera and share toggles never send SDP: the receive-side lines 2–6 (and 7–10) were negotiated up front.
+
+### 5g. Observed with Trouter: Meet now (capture d, netlog)
+Times are from the MT `schedulingService/create`.
+```
+ 0.00 POST MT schedulingService/create                                  → 201
+ 0.85 POST epconv (create, no SDP)                                      → 201
+ 1.33 GET  broker subscribe (long-poll)                                 → 202 after ~20 s, repeated
+ 1.42 ⇐ Trouter conversation/conversationUpdate (×4 by 2.0 s)  conversation §6c, gzip
+ 1.49 POST conversationController (join + SDP offer)                    → 200
+ 2.40 ⇐ Trouter call/acceptance  (CallController, gzip):
+        {callAcceptance{acceptedCallModalities:[], links{acknowledgement, callLeg, mediaRenegotiation, transfer,
+            replacement, retargetCompletion, startOutgoingNegotiation, hold, monitor, updateCallState,
+            controlVideoStreaming, applyChannelParameters, updateMediaDescriptions},
+          mediaContent{contentType:"application/sdp-ngc-1.0", blob:<MS-SDP answer §7>, mediaLegId,
+            escalationOccurring:false, newOffer:false, fromMixer:true, skipIceReinvite:true},
+          callKeepAliveInterval:2700},
+         debugContent{MPInstanceServiceUri:"https://<mp host>.mp.skype.com:10023/mediaprocessor/v1", MPInstanceId, MPPublicIpTagUsed:"Business", ProcessingCallControllerInstance}}
+      ⇒ reply 200, body {callAcceptanceAcknowledgement{links{mediaRenegotiation, transfer, replacement, balanceUpdate,
+            retargetCompletion, controlVideoStreaming, updateMediaDescriptions}}}   (all <cb>/call/… URLs)
+ 2.78 ⇐ conversationUpdate
+ 3.44 ⇐ conversation/rosterUpdate (gzip, §6d), then one per roster change (camera, mute, share)
+ 3.51 ⇐ root evt 115 (ACTIVE_CALL_STARTED)
+ 3.81 ⇐ conversation/updateParticipantPropertiesStatus  {participantInfos:[{transactionEnd{code:0, subCode:5999, …}, participant{id, key:"aiVoiceConsent", sequenceNumber}}], operationId}
+ 4.56 POST cc applyChannelParameters + updateMediaDescriptions (camera on), …   (HTTP as in §5f)
+36.31 ⇐ conversation/receiveMessage  {from{…}, type:"Reaction", payload{values:[{name:"applause", count:1, attributes{skinTone:"0"}}]}, operationId}  (our own reaction echoed)
+41.94 POST links.leave                                                   → 204
+42.00 ⇐ call/end {callEnd{reason:"noError", sender{…}, code:0, subCode:0, phrase:"CallEndReasonLocalUserInitiated"}}  ⇒ reply 404 (call already gone)
+42.11 ⇐ root evt 116 (NO_ACTIVE_CALLS)
+```
+- Every callback carries our `X-Microsoft-Skype-Chain-ID`, so it can be matched to the call even before parsing the URL.
+- `rosterUpdate` per endpoint: `call.mediaStreams:[{type:"audio"|"video"|"applicationsharing-video"|"data", label, sourceId, direction, serverMuted, notInDefaultRoutingGroup, mdRequestId?, ordinal?, subTypes:[]}]`, `serverMuteVersion`, `appliedInteractivityLevel:"interactive"`, `negotiationTag`. Endpoint keys: `endpointCapabilities` (579 as seen by the server), `clientEndpointCapabilities`, `participantId`, `clientVersion`, `endpointMetadata`, `languageId`, `callLinks{replacement}`, `endpointJoinTime`, `modalityJoined:"Call"`, `endpointMeetingRoles`, and `endpointState` after the first mute. Participant keys: `version`, `state:"active"`, `advancedMeetingRole`, `details{id, displayName, displayNameSource, propertyBag, participantType:"inTenant", tenantId, objectId, …}`, `role`, `meetingRole`, `meetingRoles`.
+- **`sourceId` = the answer's `a=x-source-streamid`** (201 audio, 202 main video, 212 sharing, 213 data). A stream's `direction` flips when `updateMediaDescriptions` is applied (`mdRequestId` follows our `requestId`). This is how other clients learn that we started video or sharing.
 
 ## 6. Payload shapes
 
@@ -339,7 +386,43 @@ Per m-line, every line repeats: `c=IN IP4 <LAN ip>`, `a=rtcp:<port>`, `a=setup:a
 - **Not present:** `a=rid`, `a=simulcast`, `b=AS`, `x-mediabw`, `x-source`, `x-caps`, `x-candidate-ipv6`, `a=crypto`.
 - The offer's `mediaContent.mediaDescriptions` lists the real intent per mid (`recvonly` for 1–6 and 11 when the camera is off, mid 1 `sendrecv` + `main-video` when it is on). The SDP direction is not the source of truth for the server.
 
-Still missing: the **MP's answer** (ICE-lite or not, its candidates and ports, DTLS role and certificate type, which PTs it picks, how many recv lines it accepts, the `m=x-data` answer) and every callback payload. See §11, "Next capture".
+### The MP's answer on the wire (capture d, `callAcceptance.mediaContent.blob`)
+Session: `o=- <n> 0 IN IP4 127.0.0.1`, `s=session`, `c=IN IP4 <MP relay IPv4>`, **`b=CT:10000000`**, `a=group:BUNDLE 0 … 12` (all 13 mids accepted), `a=x-plaza-msi-range:1-100 101-200`, `a=x-mediabw:main-video send=8100;recv=8100`, `a=x-mediabw:applicationsharing-video send=8100;recv=8100`. **No `a=ice-lite`** (and none after the client's `fromMsSdp` either).
+
+| mid | answer m-line | direction | MP stream ids |
+|---|---|---|---|
+| 0 | `m=audio 3480 RTP/SAVP 109 120 111 97 9 0 8 13 101` | (none = sendrecv) | `x-source-streamid:201`, `x-ssrc-range:1000-1000` |
+| 1–6 | `m=video 3480 RTP/SAVP 107 99` | (none) | streamid 202–207, ranges 1001-1100 … 1501-1600, `ssrc-group:FID <base> <base+50>` |
+| 7–10 | `m=video 3480 RTP/SAVP 107 99` | `sendonly` (MP → us) | streamid 208–211 |
+| 11 | `m=video 3480 RTP/SAVP 107 116 99 112` | (none) | streamid 212, `applicationsharing-video` |
+| 12 | `m=x-data 3480 RTP/SAVP 127 126` | (none) | streamid 213, `a=x-data-protocol:sctp`, `126 rtx apt=127;rtx-time=3000`; **no `a=sctp-port`** |
+
+- **ICE:** the same `ice-ufrag`/`ice-pwd` on every line. Four candidates, on mid 0 only:
+  ```
+  a=candidate:1 1 UDP 54001663 <MP v4> 3480 typ relay raddr 10.x rport 3480 MTURNID <u64>
+  a=candidate:3 1 tcp-pass 18087935 <MP v4> 3478 typ relay raddr 10.x rport 3478
+  a=candidate:4 1 UDP 54001663 <MP v6> 3480 typ relay raddr fd00:… rport 3480 MTURNID <u64>
+  a=candidate:5 1 tcp-pass 18087935 <MP v6> 3478 typ relay raddr fd00:… rport 3478
+  ```
+  The MP sits behind Microsoft "transport relay" addresses (`typ relay` + the non-standard `MTURNID`, and `tcp-pass` instead of `tcp … tcptype passive`). The browser sees them rewritten as standard `udp`/`tcp … tcptype passive`. So we must reach UDP 3480 or ICE-TCP (active, RFC 4571) on 3478 of the MP's public address, with our host candidate only. Our TURN relay is a fallback.
+- **DTLS:** `a=setup:passive` on every line, so **we are the DTLS client**. The fingerprint is SHA-256 (the certificate type is still unknown until a handshake).
+- **Payload types are the MP's own:**
+  - Video uses PT 107 (H.264) + 99 (RTX), and 116 (AV1) + 112 (RTX) on the sharing line.
+  - Audio has CN 120 and telephone-event 101.
+  - **None of 107/99/116/112/120/101 is in our offer with that meaning** (in our offer 107 is an RTX PT). The answer is matched by codec name, not by PT, so our translator must remap PTs (str0m expects standard answers).
+- **Video codec:** `fmtp:107 profile-level-id=42C01E;packetization-mode=1;max-mbps=108000;max-fs=3600;max-br=2000;max-fps=3000`, i.e. Constrained Baseline 3.0, up to 1280×720 (3600 MBs) at 30 fps (`max-fps` × 100) and 2 Mbit/s. `b=AS:2400` per video line. `fmtp:99 apt=107;rtx-time=3000`. Sharing AV1: `profile=0;level-idx=4;tier=0`. Video RTCP feedback: `a=rtcp-fb:* x-message app`, `nack`, `nack pli`, `goog-remb`, `ccm fir`, `transport-cc`.
+- **Audio:** `SATINFB` first, then CN/48000 120, `OPUS/48000/2` (no fmtp), `RED/8000` (fmtp none), G722, PCMU, PCMA, CN/8000, `telephone-event/8000` 101 (`0-16`), `a=ptime:20`. The browser-side answer (rtcstats) shows `a=fmtp:111 usedtx=1` and `RED/48000/2`: those are added by the client's `fromMsSdp`, not sent by the MP.
+- **Extmaps (video):** abs-send-time, transport-cc, sdes:mid, rtp-stream-id, repaired-rtp-stream-id, video-layers-allocation00-non-advertised (with `\` as in our offer). Audio: abs-send-time, transport-cc.
+- **x-signaling-fb:** audio `send:dsh`; video `send:src,csrc,vc recv:src` (the mirror of ours).
+- The client's `fromMsSdp` adds `a=rid:1..3 recv` + `a=simulcast:recv 1;2;3` on mid 1 (our simulcast send), rewrites the H.264 fmtp to `42C02A`, sets proto `UDP/TLS/RTP/SAVPF`, and turns `m=x-data` into `m=application … webrtc-datachannel` with `a=sctp-port:5000`.
+
+Browser side (rtcstats, capture d):
+- `RTCPeerConnection({iceServers:[{urls:["turn:gateway-eu.az.relay.teams.cloud.microsoft:3478?transport=udp", "turn:…:443?transport=tcp", "turns:…:443"]}], bundlePolicy:"max-bundle", encodedInsertableStreams:true})`. The credentials were stripped by rtcstats. `encodedInsertableStreams` confirms the encoded-streams path is live.
+- One throwaway PC first (`createOffer` with offerToReceive*, then `close`): a capability probe.
+- `createDataChannel("main-channel", {ordered:true})`, 1 audio + 11 video transceivers, `setLocalDescription` (offer), then exactly **one** `setRemoteDescription` (answer) for the whole call. Camera and screenshare caused no renegotiation.
+- The browser did gather srflx, relay (via our TURN server), IPv6 and TCP-active candidates; none was signaled, and the offer kept only the first host candidate.
+
+Still missing: the data-channel (MCP) payloads (inside DTLS, not in any capture), the TRAP request and the calling registrar POST.
 
 ### MS-SDP dialect (`toMsSdp` P:70498, reversed by `fromMsSdp`)
 - Every m-line is labelled `a=label:main-audio | main-video | applicationsharing-video | data`.
@@ -371,16 +454,16 @@ Still missing: the **MP's answer** (ICE-lite or not, its candidates and ports, D
   turns:<fqdn>:<tlsPort>
   ```
   with `username`/`credential` from **TRAP**.
-- TRAP is `GET <tokenUrl>` with `api-version: 2`, Bearer (AAD) or `X-Skypetoken`. The response is `{expires, tokens:[{realm:"rtcmedia", username, password}]}`, refreshed early. **Still open:** the URL, ports and TTL. No TRAP request is in the captures. Since the offer carries only a host candidate, TURN only matters as a fallback: a relay candidate would reach the MP as peer-reflexive without signaling. That is an inference, not seen.
-- **Server ICE-lite:** unknown for the default path. **Still open** (needs the MP answer). The alternative Waimea path (off by default) builds a remote SDP with `a=ice-lite`, TCP-passive server candidates and a non-standard `a=sctp-init`.
+- TRAP is `GET <tokenUrl>` with `api-version: 2`, Bearer (AAD) or `X-Skypetoken`. The response is `{expires, tokens:[{realm:"rtcmedia", username, password}]}`, refreshed early. **TURN servers confirmed (capture d):** `turn:gateway-eu.az.relay.teams.cloud.microsoft:3478?transport=udp`, `turn:…:443?transport=tcp`, `turns:…:443`. **Still open:** the TRAP URL and the TTL. No TRAP request is in the captures. Since the offer carries only a host candidate, TURN only matters as a fallback: a relay candidate would reach the MP as peer-reflexive without signaling. That is an inference, not seen.
+- **Server ICE-lite: no** (capture d). The MP answer has no `a=ice-lite` and offers relay-type candidates on UDP 3480 / TCP 3478 (§7, "The MP's answer"). The alternative Waimea path (off by default) builds a remote SDP with `a=ice-lite`, TCP-passive server candidates and a non-standard `a=sctp-init`.
 
 ### Security
-- **DTLS-SRTP.** SDES (`a=crypto`) is only a legacy MSRTC/SIP fallback.
+- **DTLS-SRTP** (confirmed: the MP answers `setup:passive`, so we are the DTLS client). SDES (`a=crypto`) is only a legacy MSRTC/SIP fallback.
 - The `/kd` key distribution and E2EE exist only in the native/Electron stack. The web client doesn't do E2EE calls.
 
 ### Codecs
 - **Audio:** Opus/48000/2; also CN/48000, G722, PCMU/PCMA, telephone-event. RED is renumbered to PT 97 and written as `RED/8000` on the MS side (confirmed).
-  - **Corrected:** the offer's Opus fmtp is `minptime=10;useinbandfec=1`, with **no `usedtx`**. A forced DTX, if any, would be in the answer or local only.
+  - **Corrected:** the offer's Opus fmtp is `minptime=10;useinbandfec=1`, with **no `usedtx`**. The forced `usedtx=1` is added locally to the MP's answer by `fromMsSdp` (capture d), so the static note was right about the effect but not about where it is applied.
   - **Corrected:** `SATINFB/48000/2` (PT 109, `decoderversion=1`) **is offered, and first**. So the encoded-streams/custom-codec path is live in this build. We should simply not offer it.
 - **Video:** H.264 and **AV1 (corrected: offered on this build, PT 45 profile 0, and PT 47 profile 1 on the recv-only lines)**. No VP8/VP9 (confirmed).
   - Offered H.264 profiles: `64001f`, `42001f`, `42e01f`, `4d001f`, plus `f4001f` on the recv-only lines, each with packetization-mode 1 and 0. `42C02A` does not appear in the offer, so the send profile is decided after the answer. Still open.
@@ -434,38 +517,34 @@ Risks and gaps we must fill:
 1. str0m's default DTLS (dimpl) has **no RSA**. If the Teams media processor (MP) uses an RSA certificate, switch to the `openssl` feature.
 2. **A TURN client** over UDP 3478 and TCP/TLS 443 (Firezone's snownet is a reference).
 3. Interface discovery and socket ownership; ICE-TCP active with RFC 4571 framing.
-4. **An MS-SDP ↔ standard SDP translator** (str0m wants `a=mid` everywhere).
+4. **An MS-SDP ↔ standard SDP translator** (str0m wants `a=mid` everywhere). Capture d adds three jobs for it: remap the MP's own payload types (matched by codec name), turn `tcp-pass` / `MTURNID` candidates into standard ones, and map `x-source-streamid` to roster `sourceId`.
 5. An audio jitter buffer with packet-loss concealment.
 
 M10 spike order:
 1. DTLS against a real MP (certificate type, DTLS version, role).
 2. ICE via TRAP TURN over UDP, then forced TCP/TLS 443.
-3. Feed a captured MS-SDP answer and a re-offer into str0m.
+3. Feed the captured MS-SDP answer (capture d, §7) into str0m through the translator. We are the DTLS client (`setup:passive` on the MP).
 4. Bring up the data channel and MCP `syn`.
 5. Opus both ways; H.264 send and receive, including screenshare.
 6. Measure CPU and latency on macOS.
 
 Sources: crates.io pages for `str0m`, `dimpl`, `is`, `rtc`, `webrtc`, `turn-client-proto`; github.com/algesten/str0m, github.com/webrtc-rs/rtc, webrtc.rs/blog/2026/01/31/async-friendly-webrtc-architecture.html, github.com/firezone/firezone (rust/), github.com/ystreet/turn-proto.
 
-## 10. Open questions (status after the 2026-11-04 captures)
-1. **Calling Trouter registration: still open.** The captures start after app load, so they have no registrar POST and no websocket. Callback URLs are plain `<surl>callAgent/…` on the usual `/v4/f/<id>/` surl, so **our chat socket should receive them** (strong inference, §4). The registration only matters for incoming-call pushes (eventId 107).
+## 10. Open questions (status after the 2026-11-04 captures a–d)
+1. **Calling Trouter registration: partly answered.** Capture d shows that calling uses its **own** Trouter socket (`go-eu…/v4/c?…&dom=teams.cloud.microsoft`), which receives every `callAgent/…` callback and the `evt` 115/116 pushes (§4). The registrar body values (`appId`/`templateKey`/`context`) are **still open**: the socket predates the capture. Callbacks are path-routed, so for outgoing calls and joins our existing socket should do (inference). Incoming calls need the registration.
 2. **Token: confirmed.** epconv, conv, cc and broker all accept `X-Skypetoken` (no 401, no retry) (§3).
 3. **Client header and body values: confirmed.** These are the exact `X-Microsoft-Skype-Client`, `endpointCapabilities: 73463`, `clientEndpointCapabilities: 114259690` and `endpointMetadata: {holographicCapabilities:3}` (§3, §6a). **Corrected:** there is no `applicationType`.
-4. **Meeting join URL: confirmed for Meet now.** MT `POST /beta/me/calendarEvents/privateMeeting/schedulingService/create` returns the `19:meeting_…` thread, the `meetup-join` link and `shortJoinUrl` (meetingCode + passcode). epconv with `groupChat.threadId` + `meetingInfo{tenantId, organizerId}` returns the `conversationController`, and the join is POSTed there (§5d). **Still open:** for an existing *scheduled* meeting we assume the same epconv call with the event's thread id and organizer (the thread id and organizer are already in our calendar data), but it hasn't been seen.
-5. **TRAP: still open.** No TRAP request in the captures. The offer has no relay candidate, so TURN is only a fallback (§7).
-6. **Wire SDP: ours confirmed** (§7, "Our offer on the wire"). **The MP's answer is still open**: ICE-lite, candidates and ports, DTLS role and certificate, chosen PTs.
-7. **Screenshare path: confirmed reinviteless.** It is `updateParticipantProperties{screenSharerAttributes}`, then `updateMediaDescriptions` with mid 11 `sendonly` and tag `<participantId>;ss_N` (§5f). No new SDP. The camera works the same way (mid 1, tag `v_1`, plus `applyChannelParameters` on the MC proxy).
-8. **MCP JSON schemas: still open** (data channel content is not in a HAR).
-9. **ECS overrides: partly answered by the offer.** AV1 is offered, multi-stream is on (7 receive video slots), RED is on and `SATINFB` is offered. The reinviteless maxima are still open.
-10. **New:** the acknowledgements (`mediaAcknowledgement`, `callAcceptanceAcknowledgement`) and the `callLeg` keepalive did not appear as HTTP requests in 25–75 s calls. **Still open:** they may be sent as the Trouter reply to the callback.
-11. **New:** whether a 1:1 call to a person is epconv + `/add` like the test call. Probable, **not verified**.
+4. **Meeting join URL: confirmed for Meet now.** MT `POST /beta/me/calendarEvents/privateMeeting/schedulingService/create` returns the `19:meeting_…` thread, the `meetup-join` link and `shortJoinUrl` (meetingCode + passcode). epconv with `groupChat.threadId` + `meetingInfo{tenantId, organizerId}` returns the `conversationController`, and the join is POSTed there (§5d). The `evt 115` push repeats `conversationController` + `groupContext` + `meetingInfo`. **Still open:** for an existing *scheduled* meeting we assume the same epconv call with the event's thread id and organizer, but it hasn't been seen.
+5. **TURN: hosts confirmed** (`gateway-eu.az.relay.teams.cloud.microsoft`, UDP 3478, TCP 443, TLS 443). **The TRAP URL and TTL are still open.** The offer carries no relay candidate, so TURN is only a fallback.
+6. **Wire SDP: confirmed both ways** (§7). Ours has 13 m-lines and one host candidate. The MP's has no ICE-lite, relay-type candidates on UDP 3480 / tcp-pass 3478 with `MTURNID`, `setup:passive`, its own PT numbers, `x-source-streamid`, `x-plaza-msi-range` and `x-mediabw`.
+7. **Screenshare path: confirmed reinviteless** in captures b, c and d (one `setRemoteDescription` per call). It is `updateParticipantProperties{screenSharerAttributes}`, then `updateMediaDescriptions` with mid 11 `sendonly` and tag `<participantId>;ss_N` (§5f). The camera works the same way (mid 1, tag `v_1`, plus `applyChannelParameters`).
+8. **MCP JSON schemas: still open.** They travel inside DTLS/SCTP and are in no capture. They need our own client (M10) or a DevTools hook on `RTCDataChannel.send`/`onmessage`.
+9. **ECS overrides: answered by the SDPs.** AV1 is offered, and the MP accepts it on the sharing line. Multi-stream is on (6 + 4 video slots). RED is on and `SATINFB` is offered and accepted first. The reinviteless maxima are still open.
+10. **Acks and keepalive: confirmed.** `callAcceptanceAcknowledgement` is the Trouter **reply body**; there is no `mediaAnswer`/`mediaAcknowledgement` for a meeting join; `callKeepAliveInterval` is 2700 s (§5g).
+11. **1:1 call to a person:** probably epconv + `/add` like the test call. **Not verified.**
 
-### Next capture (cheapest way to close 1, 5, 6, 8, 10)
-All of these are inside the **calling worker's** traffic: the Trouter websocket, the registrar POST and probably TRAP live in a (shared) worker, whose network does not show in the page's DevTools or HAR.
-1. Before starting the call, open `chrome://inspect/#workers` (`edge://inspect/#workers`), find the Teams shared or service worker that owns the Trouter socket, and click **inspect**. That opens a DevTools window for the worker.
-2. In the worker's DevTools, use **Network** with **Preserve log**, then reload Teams once so the socket, the registrar POST and TRAP are captured from the start.
-3. Run scenario (a) again for about 30 s. The `trouter` websocket's **Messages** tab will show the `callAgent/…/call/mediaAnswer/` push (the MP's SDP answer) and `callAcceptance` (the cc links). Save it as a HAR from the worker DevTools: `captures/call-d-worker.har`.
-4. If the worker list is empty: in the page DevTools **Console**, before clicking Join, run a one-line hook that logs `RTCPeerConnection.prototype.setRemoteDescription` arguments, then copy the logged SDP into `captures/call-d-answer.txt`. That gives the answer even without the callbacks. Why `PeerConnections` was empty in the webrtc-internals dumps is unknown; the PC may live in a frame or process that tab did not observe.
+### Next capture (only if needed)
+Only the registrar POST and TRAP are left. Both happen once at app start, so: open `chrome://net-export`, tick **Include raw bytes**, start logging, **then** load Teams in a fresh tab and wait until the chat list appears. Stop logging, save as `captures/startup-netlog.json`. No call is needed. The MCP content cannot be captured this way.
 
 ## 11. CAPTURE CHECKLIST (for Boss)
 
