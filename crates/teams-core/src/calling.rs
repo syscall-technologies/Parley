@@ -141,6 +141,60 @@ pub fn parse_meet_now(v: &Value) -> Result<MeetNow> {
     })
 }
 
+// ---- The dev meeting (one Meet now kept for development, Boss's rule) ----
+
+pub const DEV_MEETING_TOPIC: &str = "msteams-rework dev meeting";
+/// Where M11 kept the dev meeting, per worktree (lost with the worktree). Still read as a fallback.
+pub const DEV_MEETING_OLD_PATH: &str = "target/tmp/m11-meeting.json";
+
+/// Where the dev meeting's join info is written: `MSTEAMS_DEV_MEETING`, else
+/// `~/Library/Application Support/msteams-rework/dev-meeting.json`, shared by every worktree.
+pub fn dev_meeting_path() -> std::path::PathBuf {
+    match std::env::var_os("MSTEAMS_DEV_MEETING") {
+        Some(p) => p.into(),
+        None => dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("msteams-rework").join("dev-meeting.json"),
+    }
+}
+
+/// The dev meeting file to read: `dev_meeting_path()`, or the old per-worktree file when only that exists.
+pub fn dev_meeting_file() -> std::path::PathBuf {
+    let path = dev_meeting_path();
+    if std::env::var_os("MSTEAMS_DEV_MEETING").is_none() && !path.exists() && std::path::Path::new(DEV_MEETING_OLD_PATH).exists() {
+        return DEV_MEETING_OLD_PATH.into();
+    }
+    path
+}
+
+/// Meeting chats titled `topic` in a chatsvc conversation list, in list order (newest first).
+pub fn find_meeting_threads(conversations: &Value, topic: &str) -> Vec<String> {
+    let list = conversations.get("conversations").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    list.iter()
+        .filter(|c| {
+            let p = &c["threadProperties"];
+            p["threadType"] == "meeting" && p["topic"] == topic
+        })
+        .filter_map(|c| c["id"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// The dev meeting file (`{threadId, joinUrl}`, as `probe call meetnow` writes it) from
+/// `GET /v1/threads/<id>`: the join URL is in `properties.meeting`, a JSON string. A
+/// Meet now's thread has no meeting code or passcode (`meetingData` is null), so the
+/// join is sent without `meetingData`.
+pub fn dev_meeting_from_thread(thread: &Value) -> Result<Value> {
+    let thread_id = thread["id"].as_str().ok_or(Error::Other("thread: no id".into()))?;
+    let meeting: Value = thread
+        .pointer("/properties/meeting")
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str(s).ok())
+        .ok_or(Error::Other(format!("thread {thread_id}: no meeting property")))?;
+    let mut out = json!({"threadId": thread_id});
+    if let Some(url) = meeting["meetingJoinUrl"].as_str() {
+        out["joinUrl"] = url.into();
+    }
+    Ok(out)
+}
+
 /// A meeting to join. `organizer_id` and `tenant_id` are bare GUIDs.
 #[derive(Debug, Clone)]
 pub struct MeetingRef {
@@ -907,6 +961,28 @@ mod tests {
         assert_eq!(m.passcode, "Pq9xYz12");
         assert!(m.join_url.contains("meetup-join"));
         assert!(parse_meet_now(&json!({"value": {}})).is_err());
+    }
+
+    #[test]
+    fn dev_meeting_restore() {
+        // chatsvc conversation list and GET /v1/threads/<id>, redacted.
+        let list = json!({"conversations": [
+            {"id": "19:abc@thread.v2", "threadProperties": {"topic": "msteams-rework dev meeting", "threadType": "chat"}},
+            {"id": "19:meeting_Yj@thread.v2", "threadProperties": {"topic": "msteams-rework dev meeting", "threadType": "meeting"}},
+            {"id": "19:meeting_Zz@thread.v2", "threadProperties": {"topic": "Standup", "threadType": "meeting"}},
+            {"id": "8:orgid:x"}]});
+        assert_eq!(find_meeting_threads(&list, DEV_MEETING_TOPIC), ["19:meeting_Yj@thread.v2"]);
+        assert!(find_meeting_threads(&json!({}), DEV_MEETING_TOPIC).is_empty());
+
+        let meeting = json!({"subject": DEV_MEETING_TOPIC, "meetingType": "MeetNow", "meetingData": null,
+            "meetingJoinUrl": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_Yj%40thread.v2/0?context=%7b%7d"});
+        let thread = json!({"id": "19:meeting_Yj@thread.v2", "type": "Thread",
+            "properties": {"threadType": "meeting", "topic": DEV_MEETING_TOPIC, "meeting": meeting.to_string()}});
+        let file = dev_meeting_from_thread(&thread).unwrap();
+        assert_eq!(file["threadId"], "19:meeting_Yj@thread.v2");
+        assert!(file["joinUrl"].as_str().unwrap().contains("meetup-join"));
+        assert!(file.get("meetingCode").is_none());
+        assert!(dev_meeting_from_thread(&json!({"id": "19:x", "properties": {}})).is_err());
     }
 
     #[test]

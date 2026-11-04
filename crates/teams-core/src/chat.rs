@@ -550,6 +550,38 @@ pub async fn conversation_properties(session: &Session, conversation_id: &str) -
     Ok(conv["properties"].take())
 }
 
+/// The most recent conversations (`{"conversations":[{id, threadProperties{topic, threadType, …}}]}`), newest first.
+pub async fn recent_conversations(session: &Session, page_size: u32) -> Result<serde_json::Value> {
+    let (base, token) = chat_base(session).await?;
+    let resp = session
+        .http()
+        .get(format!("{base}/v1/users/ME/conversations?view=msnp24Equivalent&pageSize={page_size}"))
+        .header("Authentication", format!("skypetoken={token}"))
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(Error::Status("chatsvc conversations", status.as_u16(), resp.text().await?));
+    }
+    Ok(resp.json().await?)
+}
+
+/// A thread with its members and properties (`properties.meeting` for a meeting chat).
+pub async fn thread(session: &Session, thread_id: &str) -> Result<serde_json::Value> {
+    let (base, token) = chat_base(session).await?;
+    let resp = session
+        .http()
+        .get(format!("{base}/v1/threads/{}", encode(thread_id)))
+        .header("Authentication", format!("skypetoken={token}"))
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(Error::Status("chatsvc thread", status.as_u16(), resp.text().await?));
+    }
+    Ok(resp.json().await?)
+}
+
 /// A member's read position in a chat: they have read up to message `read_up_to`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Horizon {

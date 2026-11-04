@@ -117,6 +117,19 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-04: dev meeting file restored to a stable location; no more accidental Meet now
+
+**Why:** `target/tmp/m11-meeting.json` (the dev meeting's join info, gitignored) was lost with the worktrees, and a probe run without it would create another Meet now (one more chat in Boss's list).
+
+**Code:**
+- `teams-core::calling`: `dev_meeting_path()` (`MSTEAMS_DEV_MEETING`, else `~/Library/Application Support/msteams-rework/dev-meeting.json`, shared by every worktree), `dev_meeting_file()` (the same, or the old `target/tmp/m11-meeting.json` when only that exists), and the pure `find_meeting_threads` / `dev_meeting_from_thread`. `teams-core::chat`: `recent_conversations` and `thread` (read-only chatsvc GETs, in `docs/protocol.md`).
+- Probe: `probe call dev-meeting-restore [--out <path>]` rebuilds the file read-only (the "msteams-rework dev meeting" meeting chat from the chatsvc conversation list, then `GET /v1/threads/<id>` → `{threadId, joinUrl}`; no meeting code or passcode exists for a Meet now). `probe call meetnow` refuses before connecting anything when there is no file, pointing to the restore, unless `--create-new` (replaces `PROBE_CREATE_DEV_MEETING=1`); `--print-only` shows which file and meeting it would join, without any network.
+- App: `call::dev_meeting` reads `dev_meeting_file()`, so the dev meeting works without `MSTEAMS_DEV_MEETING` once the shared file exists (Calendar Join, `MSTEAMS_DEBUG_OPEN=call:dev`).
+- 1 new unit test (conversation list match, thread → file). `cargo test --workspace`: 138 pass; `cargo build -p msteams`: no new warnings.
+
+**Verified (read-only GETs only, no call):** the meeting chat is not in the CSA sidebar but is in the chatsvc conversation list (`threadType: meeting`, `isCreator: true`, one match); the restore wrote `~/Library/Application Support/msteams-rework/dev-meeting.json` with the same thread as M12's; `probe call meetnow --print-only` picks that file; with no file, `probe call meetnow 10` exits 1 with the restore hint and makes no request.
+**Not verified:** a live rejoin from the new location (same content as the file M12 joined with, so expected to work); the app's Calendar Join with the shared file.
+
 ## 2026-11-04: M12 screen sharing out: the MP receives our stream; measured live
 
 **Code:**
@@ -156,11 +169,11 @@ These are listed in `plan.md` under "Deferred checks":
 - **Not verified:** the picture itself (no other participant; Boss's check A below), the app's Share round trip (button, picker → share, outline, red bar, Stop: it needs clicks in a call; Boss's check A.4). Not done: presence `Presenting` while sharing; system audio sharing; AV1; simulcast/layers; resolution changes with bandwidth (only fps and bitrate adapt); the shared window moving to another display (SCK follows it, the outline only follows its frame).
 
 ### Deferred checks (Boss)
-**A. See the picture.** In the dev meeting (join URL in `target/tmp/m11-meeting.json`, "msteams-rework dev meeting"): join from your phone (Teams app) or official Teams first, camera and mic off. Then in this repo:
+**A. See the picture.** In the dev meeting (join URL in `~/Library/Application Support/msteams-rework/dev-meeting.json`, "msteams-rework dev meeting"): join from your phone (Teams app) or official Teams first, camera and mic off. Then in this repo:
 1. `swift tools/share-test-window.swift --moving &` (the test pattern window).
 2. `cargo run -p probe -- call meetnow 90 --share "msteams share test"`.
 3. Expect on the phone/Teams: "Sebastien is presenting" after about 5 s, the colour bars and scrolling numbered lines, a red bar moving left and right, and a mouse cursor if it is over the window. Text should be readable on a laptop; it stops about 5 s before the probe leaves.
-4. Or in the app: `MSTEAMS_DEV_MEETING=$PWD/target/tmp/m11-meeting.json cargo run -p msteams`, join the dev meeting, **Share** → pick a window → check the red outline around it and the red "You're sharing" bar → **Stop sharing**.
+4. Or in the app: `cargo run -p msteams`, join the dev meeting, **Share** → pick a window → check the red outline around it and the red "You're sharing" bar → **Stop sharing**.
 
 **B. Official Teams vs us, same content (the M12 comparison; our rows are in the live table above, the official-Teams rows are missing).** Same Mac, nothing else heavy running, power adapter state the same for both runs, each run 60 s after a 10 s settle, alone in a meeting (or with your phone as viewer for both):
 1. Content: a Retina display showing the static pattern (`swift tools/share-test-window.swift --fullscreen`) for the idle run, and `--fullscreen --moving` for the moving run. Quit it with ⌘Q.
@@ -198,7 +211,7 @@ These are listed in `plan.md` under "Deferred checks":
 3. In that call: **Mute** (ring stays off, mic-off icon on your tile; the bot plays back silence), **Unmute**, then **Leave** (the screen closes).
 4. Start another test call and close the window with the red button while in the call: the window should close within about 3 s. Check in official Teams that no test call is still shown as active.
 5. Same with Quit from the Dock menu.
-6. Optional, dev meeting: `MSTEAMS_DEV_MEETING=$PWD/target/tmp/m11-meeting.json cargo run -p msteams`, then `MSTEAMS_DEBUG_OPEN=call:dev` (or Calendar Join if it shows there). You are alone in it; Leave.
+6. Optional, dev meeting: `cargo run -p msteams`, then `MSTEAMS_DEBUG_OPEN=call:dev` (or Calendar Join if it shows there). You are alone in it; Leave.
 
 ---
 
