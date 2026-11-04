@@ -263,6 +263,8 @@ pub struct CaptureStats {
     pub keyframes: AtomicU64,
     pub bytes: AtomicU64,
     pub encode_errors: AtomicU64,
+    /// Frames the encoder's rate control dropped.
+    pub dropped: AtomicU64,
 }
 
 struct State {
@@ -452,11 +454,18 @@ fn set_property(session: &VTCompressionSession, key: &CFString, value: &CFType) 
 
 /// VideoToolbox's output callback (on its own thread): AVCC data, plus SPS and PPS in front
 /// of keyframes, to the media thread.
-unsafe extern "C-unwind" fn encoded(refcon: *mut c_void, _frame: *mut c_void, status: i32, _flags: VTEncodeInfoFlags, sample: *mut CMSampleBuffer) {
+unsafe extern "C-unwind" fn encoded(refcon: *mut c_void, _frame: *mut c_void, status: i32, flags: VTEncodeInfoFlags, sample: *mut CMSampleBuffer) {
     // SAFETY: `refcon` is the `Shared` the session was created with; it outlives the session.
     let shared = unsafe { &*(refcon as *const Shared) };
-    let Some(sample) = (unsafe { sample.as_ref() }).filter(|_| status == 0) else {
-        shared.stats.encode_errors.fetch_add(1, Ordering::Relaxed);
+    let sample = unsafe { sample.as_ref() };
+    let Some(sample) = sample.filter(|_| status == 0 && !flags.contains(VTEncodeInfoFlags::FrameDropped)) else {
+        // Low-latency rate control drops frames to hold the bitrate: not an error.
+        if status == 0 {
+            shared.stats.dropped.fetch_add(1, Ordering::Relaxed);
+        } else {
+            shared.stats.encode_errors.fetch_add(1, Ordering::Relaxed);
+            log::debug!("share: encoder output {status}");
+        }
         return;
     };
     let keyframe = !not_sync(sample);

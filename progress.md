@@ -117,7 +117,7 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
-## 2026-11-04: M12 screen sharing out (pipeline, signaling, UI; live verification pending)
+## 2026-11-04: M12 screen sharing out: the MP receives our stream; measured live
 
 **Code:**
 - `crates/teams-media`:
@@ -142,7 +142,18 @@ These are listed in `plan.md` under "Deferred checks":
 | moving | 4.2 % | 4.2 | 18 MB | 28 fps, 2.3 Mbit/s | 2.1 % (+1.6) | 55 % |
 | no capture (baseline) | – | – | – | – | 0.5 % | 46 % |
 
-**Not verified yet (live calls paused by the coordinator while Boss was in a meeting):** that the MP receives the stream (RTCP RR / TWCC for our SSRC, no PLI storm, the roster showing us sharing), the in-call measurement, the app's Share round trip (button, outline, bar). Not done: presence `Presenting` while sharing; system audio sharing; AV1; simulcast/layers; resolution changes with bandwidth (only fps and bitrate adapt); the shared window moving to another display (SCK follows it, the outline only follows its frame).
+**Live (4 probe runs in the dev meeting, alone, each under 2 min, each ended by our leave → 204 and `call/end` code 0; no new meeting, nobody invited):**
+- Runs 1–2: synthetic window (`--moving`), 30–40 s of sharing. **Verified:** `updateParticipantProperties` 202 and `updateMediaDescriptions` 200 (`code 0`); **the roster shows our endpoint sharing 0.04 s later** (an `applicationsharing-video` stream `sendonly`), and not sharing right after the stop. **The MP's RTCP receiver reports for our sharing SSRC arrive** (0 packets lost, RTT 11–22 ms). **TWCC feedback works:** the estimate climbs from 240 kbit/s to 2.8–4.5 Mbit/s within 6 s, so the target reaches the 2.4 Mbit/s ceiling at 30 fps on moving content. **No PLI storm:** 5 PLI/FIR at the start of each share (the MP asking for a keyframe as receivers attach), none after; 0 NACKs. No REMB was received (the MP relies on TWCC). The join without `meetingData` (the recovered dev meeting file) works. Run 1 counted 21 "encode errors": they were frames VideoToolbox's low-latency rate control dropped at the start (status 0, `FrameDropped`); now counted as `dropped` (17–30 per share, all in the first seconds).
+- **Known gap found:** after a share stops, str0m keeps padding at 50 kbit/s (about 145 small packets/s) until the call ends (it pads whenever BWE has an estimate and a sending media has TWCC; no per-media switch). Before the first share there is no padding. Needs a str0m change; documented in docs/calling.md §15.
+- Runs 3–4: **the real main display** (Boss allowed it for the measurement), a 5K M28U (5120×2880 backing) → 1920×1080. Optimized build (dev profile at opt-level 3, debug keychain), whole probe process (Trouter, HTTP/TLS, audio silence, SRTP, pacing included), `top` 1 s samples over 60 s of sharing:
+
+| Content (live, 5K display) | probe CPU | energy (top POWER) | RAM | sent | replayd (SCK) | WindowServer |
+|---|---|---|---|---|---|---|
+| Boss's screen as it was (light activity, ~15 changed frames/s) | 8.6 % | 8.9 | 23 MB | ~15 fps, ~360 kbit/s | 0.9 % | 10.5 % |
+| + moving test pattern window (60 Hz) | 9.3 % | 9.6 | 23 MB | 15–30 fps, ~1.2 Mbit/s avg | 1.4 % | 23.6 % (pattern drawing included) |
+
+  The live probe costs more than the offline bench (2.5–4.2 %): SRTP, the pacer and the padding, the call's own work (M10: 1.9 % for an audio-only call), and frame comparisons on a busier source. `powermetrics` (GPU / media engine power) was not run (needs sudo).
+- **Not verified:** the picture itself (no other participant; Boss's check A below), the app's Share round trip (button, picker → share, outline, red bar, Stop: it needs clicks in a call; Boss's check A.4). Not done: presence `Presenting` while sharing; system audio sharing; AV1; simulcast/layers; resolution changes with bandwidth (only fps and bitrate adapt); the shared window moving to another display (SCK follows it, the outline only follows its frame).
 
 ### Deferred checks (Boss)
 **A. See the picture.** In the dev meeting (join URL in `target/tmp/m11-meeting.json`, "msteams-rework dev meeting"): join from your phone (Teams app) or official Teams first, camera and mic off. Then in this repo:
@@ -151,7 +162,7 @@ These are listed in `plan.md` under "Deferred checks":
 3. Expect on the phone/Teams: "Sebastien is presenting" after about 5 s, the colour bars and scrolling numbered lines, a red bar moving left and right, and a mouse cursor if it is over the window. Text should be readable on a laptop; it stops about 5 s before the probe leaves.
 4. Or in the app: `MSTEAMS_DEV_MEETING=$PWD/target/tmp/m11-meeting.json cargo run -p msteams`, join the dev meeting, **Share** → pick a window → check the red outline around it and the red "You're sharing" bar → **Stop sharing**.
 
-**B. Official Teams vs us, same content (the M12 comparison).** Same Mac, nothing else heavy running, power adapter state the same for both runs, each run 60 s after a 10 s settle, alone in a meeting (or with your phone as viewer for both):
+**B. Official Teams vs us, same content (the M12 comparison; our rows are in the live table above, the official-Teams rows are missing).** Same Mac, nothing else heavy running, power adapter state the same for both runs, each run 60 s after a 10 s settle, alone in a meeting (or with your phone as viewer for both):
 1. Content: a Retina display showing the static pattern (`swift tools/share-test-window.swift --fullscreen`) for the idle run, and `--fullscreen --moving` for the moving run. Quit it with ⌘Q.
 2. Official Teams: start sharing that display (Share → Screen). In a terminal: `top -l 61 -s 1 -stats pid,command,cpu,mem,power | grep -E "Microsoft Teams|MSTeams|replayd|WindowServer"` and keep all Teams processes (main, helpers/renderer, "Microsoft Teams WebView"/GPU helper): sum CPU and POWER per sample, average over 60 s; RAM = sum of `mem` (or `footprint -p <pid>` for each). Also Activity Monitor → Energy → "12 hr Power" is too coarse; use the "Energy Impact" column averaged by eye over the minute.
 3. Us: `cargo build --release -p msteams` (or the probe: `cargo run --release -p probe -- call meetnow 90 --share display`), share the same display, same `top` command filtered on `msteams|probe|replayd|WindowServer`.

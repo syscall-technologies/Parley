@@ -19,7 +19,7 @@
 //!     probe call meetnow [secs] [--audio|--tone]   join the dev Meet now (nobody invited; created once and
 //!                                 kept in target/tmp/m11-meeting.json), toggle mute, leave
 //!     probe call meetnow [secs] --share <display|title>  also share the main display or the window whose
-//!                                 title contains <title> (M12), stop 5 s before leaving
+//!                                 title contains <title> (M12), stop 12 s before leaving
 //!     probe call echo [secs] [--audio|--tone]      echo test call, hang up after secs (default 30, max 120)
 //!     probe share-bench <display|title> [secs] [--bitrate bps]  capture + encode + packetize locally, no
 //!                                 network (M12 CPU/energy baseline); bitrate fixed (default the ladder top)
@@ -793,9 +793,9 @@ async fn in_call(
             _ = tick.tick() => {
                 let Some(at) = accepted_at else { continue };
                 let after = at.elapsed().as_secs();
-                // Share from 3 s after acceptance until 5 s before the end.
+                // Share from 3 s after acceptance until 12 s before the end.
                 if let (Some(source), Some(m)) = (&share, running.as_ref()) {
-                    if !sharing && step >= 1 && after >= 3 && after + 8 < secs {
+                    if !sharing && step >= 1 && after >= 3 && after + 15 < secs {
                         sharing = true;
                         let size = start_share(m, source).map_err(teams_core::Error::Other)?;
                         log(format!("share: capturing {:?} at {}x{}", source_title(source), size.0, size.1));
@@ -803,7 +803,7 @@ async fn in_call(
                             Ok(()) => log("POST updateParticipantProperties (screenSharer) + updateMediaDescriptions (mid 11 sendonly) -> ok".into()),
                             Err(e) => log(format!("start sharing failed: {e}")),
                         }
-                    } else if sharing && ends.saturating_duration_since(std::time::Instant::now()) <= Duration::from_secs(5) {
+                    } else if sharing && ends.saturating_duration_since(std::time::Instant::now()) <= Duration::from_secs(12) {
                         sharing = false;
                         m.stop_share();
                         match call.stop_sharing(session).await {
@@ -866,8 +866,8 @@ fn share_stats(s: &teams_media::ShareStats) -> String {
         return String::new();
     }
     format!(
-        " | share: captured {} idle {} encoded {} (key {}) {} pkts {} KB, err {} | PLI/FIR {} NACK {} RR {} lost {} rtt {} ms | twcc {} remb {} kbit/s -> target {} kbit/s {} fps",
-        s.captured, s.idle, s.frames, s.keyframes, s.packets, s.bytes / 1000, s.encode_errors, s.keyframe_requests, s.nacks,
+        " | share: captured {} idle {} encoded {} (key {}) {} pkts {} KB, dropped {} err {} | PLI/FIR {} NACK {} RR {} lost {} rtt {} ms | twcc {} remb {} kbit/s -> target {} kbit/s {} fps",
+        s.captured, s.idle, s.frames, s.keyframes, s.packets, s.bytes / 1000, s.dropped, s.encode_errors, s.keyframe_requests, s.nacks,
         if s.remote_reports { "yes" } else { "no" }, s.remote_lost, s.rtt_ms, s.twcc_bps / 1000, s.remb_bps / 1000, s.target_bps / 1000, s.target_fps
     )
 }

@@ -87,6 +87,7 @@ pub struct ShareStats {
     pub packets: u64,
     pub bytes: u64,
     pub encode_errors: u64,
+    pub dropped: u64,
     /// PLI and FIR received for our sharing SSRC (all, before throttling).
     pub keyframe_requests: u64,
     /// From str0m's egress stats of mid 11: NACKs received, and whether the MP's RTCP
@@ -481,6 +482,7 @@ impl Sharing {
             s.captured = c.complete.load(Ordering::Relaxed);
             s.idle = c.idle.load(Ordering::Relaxed);
             s.encode_errors = c.encode_errors.load(Ordering::Relaxed);
+            s.dropped = c.dropped.load(Ordering::Relaxed);
         }
     }
 }
