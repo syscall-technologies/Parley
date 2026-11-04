@@ -119,6 +119,12 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-04: apps and bots stay out of chat names
+
+Installing Jira into a 1:1 adds a `28:` bot member, so untitled chats read "Jira, Jan Winter" with "JK"-style initials. `chat_name` (app/src/shell.rs) now leaves `28:` members out, unless only bots remain (Leapsome still reads "Leapsome"). New `one_on_one_partner` drives the row's partner (photo, presence, header status, notification titles, open-chat-with-person) and picture: a chat with one other person plus apps counts as 1:1 even when the server says it is a thread (`19:…@thread.v2` with Jan + Jira). Search, Activity and notifications take names from the chat rows, so they follow too. Unit test `bots_stay_out_of_chat_names_and_one_on_one`.
+
+Verified: a private debug instance against Boss's live cache logged the rows (temporary log line, removed). The Jira chats read "Jan Winter" (both the 1:1 and the Jan+Jira thread) and "Karim Barth" with their partner set, and the Confluence Cloud ones read "Aicha Diarra" and "Mathias Monstrey". No messages sent, no chats opened or changed. Not checked: the full-size screenshot (the window came up too small to read).
+
 ## 2026-11-04: video polish: Teams grid and floating self view, cached call chrome, dominant-speaker rings, 1080p camera, share caps
 
 **What** (branch `videopolish`, after Boss's live test; details in `docs/calling.md` §18):
