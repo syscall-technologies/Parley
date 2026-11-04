@@ -25,8 +25,10 @@
 //!     probe call meetnow [secs] --share <display|title>  also share the main display or the window whose
 //!                                 title contains <title> (M12), stop 12 s before leaving
 //!     probe call echo [secs] [--audio|--tone]      echo test call, hang up after secs (default 30, max 120)
-//!     probe share-bench <display|title> [secs] [--bitrate bps]  capture + encode + packetize locally, no
-//!                                 network (M12 CPU/energy baseline); bitrate fixed (default the ladder top)
+//!     probe share-bench <display|title> [secs] [--bitrate bps] [--ramp] [--dump file.h264]  capture +
+//!                                 encode + packetize locally, no network (M12 CPU/energy baseline); bitrate
+//!                                 fixed (default the ladder top); --ramp starts at the call's start target
+//!                                 for 3 s like a live share; --dump writes the stream as Annex B (ffmpeg)
 //!                                 audio: silence out by default; --tone sends a 440 Hz tone and decodes
 //!                                 the bot (nothing played); --audio sends the mic and plays to the speaker
 //!     probe audio-devices         list input and output devices, play 1 s of silence on the default speaker
@@ -204,7 +206,8 @@ fn main() {
         Some("share-bench") if args.len() >= 2 => {
             let secs = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20u64);
             let bitrate = args.iter().position(|a| a == "--bitrate").and_then(|i| args.get(i + 1)?.parse().ok());
-            share_bench(&args[1], secs, bitrate)
+            let dump = args.iter().position(|a| a == "--dump").and_then(|i| args.get(i + 1));
+            share_bench(&args[1], secs, bitrate, args.iter().any(|a| a == "--ramp"), dump.map(String::as_str))
         }
         Some("audio-devices") => {
             for (what, list) in [("input", teams_media::audio::input_devices()), ("output", teams_media::audio::output_devices())] {
@@ -890,8 +893,8 @@ fn share_stats(s: &teams_media::ShareStats) -> String {
         return String::new();
     }
     format!(
-        " | share: captured {} idle {} encoded {} (key {}) {} pkts {} KB, dropped {} err {} | PLI/FIR {} NACK {} RR {} lost {} rtt {} ms | twcc {} remb {} kbit/s -> target {} kbit/s {} fps",
-        s.captured, s.idle, s.frames, s.keyframes, s.packets, s.bytes / 1000, s.dropped, s.encode_errors, s.keyframe_requests, s.nacks,
+        " | share: captured {} idle {} encoded {} (key {}, refresh {}) {} pkts {} KB, dropped {} err {} | PLI/FIR {} NACK {} RR {} lost {} rtt {} ms | twcc {} remb {} kbit/s -> target {} kbit/s {} fps",
+        s.captured, s.idle, s.frames, s.keyframes, s.refreshes, s.packets, s.bytes / 1000, s.dropped, s.encode_errors, s.keyframe_requests, s.nacks,
         if s.remote_reports { "yes" } else { "no" }, s.remote_lost, s.rtt_ms, s.twcc_bps / 1000, s.remb_bps / 1000, s.target_bps / 1000, s.target_fps
     )
 }
@@ -899,24 +902,36 @@ fn share_stats(s: &teams_media::ShareStats) -> String {
 /// The sharing pipeline without a call: SCK → VideoToolbox → H.264 RTP payloads, at a fixed
 /// bitrate (as if the network allowed it). Prints the counters every 5 s.
 #[cfg(target_os = "macos")]
-fn share_bench(target: &str, secs: u64, bitrate: Option<u32>) -> Result<()> {
+fn share_bench(target: &str, secs: u64, bitrate: Option<u32>, ramp: bool, dump: Option<&str>) -> Result<()> {
+    use std::io::Write;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use teams_media::{h264, share};
     let source = share_source(target)?;
     let controls = Arc::new(share::Controls::default());
     let bitrate = bitrate.unwrap_or(share::MAX_BITRATE);
-    controls.bitrate.store(bitrate, Ordering::Relaxed);
-    controls.fps.store(share::fps_for(bitrate), Ordering::Relaxed);
+    // A live share starts where the media thread's adapter does, before any estimate.
+    let first = if ramp { share::Adapter::new(bitrate).target().bitrate } else { bitrate };
+    controls.bitrate.store(first, Ordering::Relaxed);
+    controls.fps.store(share::fps_for(first), Ordering::Relaxed);
     let (tx, rx) = std::sync::mpsc::channel();
     let capture = teams_media::screen::Capture::start(&source, controls.clone(), tx).map_err(Error::Other)?;
     println!("share-bench: {} at {}x{}, {} kbit/s, {secs} s (pid {})", source_title(&source), capture.size.0, capture.size.1, bitrate / 1000, std::process::id());
+    let mut dump = dump.map(std::fs::File::create).transpose().map_err(|e| Error::Other(e.to_string()))?;
     let start = Instant::now();
     let (mut frames, mut keys, mut bytes, mut packets) = (0u64, 0u64, 0u64, 0u64);
     let mut next = start + std::time::Duration::from_secs(5);
     while start.elapsed().as_secs() < secs {
+        if ramp && start.elapsed().as_secs() >= 3 {
+            controls.bitrate.store(bitrate, Ordering::Relaxed);
+            controls.fps.store(share::fps_for(bitrate), Ordering::Relaxed);
+        }
         if let Ok(f) = rx.recv_timeout(std::time::Duration::from_millis(100)) {
             packets += h264::packetize(&h264::avcc_nalus(&f.data), 1000).len() as u64;
+            if let Some(file) = &mut dump {
+                let annex_b: Vec<u8> = h264::avcc_nalus(&f.data).into_iter().flat_map(|n| [&[0, 0, 0, 1][..], n].concat()).collect();
+                file.write_all(&annex_b).map_err(|e| Error::Other(e.to_string()))?;
+            }
             frames += 1;
             keys += f.keyframe as u64;
             bytes += f.data.len() as u64;
@@ -926,9 +941,9 @@ fn share_bench(target: &str, secs: u64, bitrate: Option<u32>) -> Result<()> {
             let s = capture.stats();
             let t = start.elapsed().as_secs_f64();
             println!(
-                "{t:6.1}s captured {} idle {} encoded {frames} (key {keys}) {packets} pkts, {:.0} kbit/s, {:.1} fps, err {}",
-                s.complete.load(Ordering::Relaxed), s.idle.load(Ordering::Relaxed), bytes as f64 * 8.0 / t / 1000.0, frames as f64 / t,
-                s.encode_errors.load(Ordering::Relaxed)
+                "{t:6.1}s captured {} idle {} encoded {frames} (key {keys}, refresh {}) {packets} pkts, {:.0} kbit/s, {:.1} fps, err {}",
+                s.complete.load(Ordering::Relaxed), s.idle.load(Ordering::Relaxed), s.refreshes.load(Ordering::Relaxed), bytes as f64 * 8.0 / t / 1000.0,
+                frames as f64 / t, s.encode_errors.load(Ordering::Relaxed)
             );
         }
     }

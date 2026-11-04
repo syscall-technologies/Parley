@@ -84,6 +84,8 @@ pub struct ShareStats {
     pub idle: u64,
     pub frames: u64,
     pub keyframes: u64,
+    /// Keyframes of settled content (quality refresh), not asked for by the MP.
+    pub refreshes: u64,
     pub packets: u64,
     pub bytes: u64,
     pub encode_errors: u64,
@@ -483,6 +485,7 @@ impl Sharing {
             s.idle = c.idle.load(Ordering::Relaxed);
             s.encode_errors = c.encode_errors.load(Ordering::Relaxed);
             s.dropped = c.dropped.load(Ordering::Relaxed);
+            s.refreshes = c.refreshes.load(Ordering::Relaxed);
         }
     }
 }

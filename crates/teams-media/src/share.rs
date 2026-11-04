@@ -20,6 +20,10 @@ pub const KEYFRAME_GAP: Duration = Duration::from_millis(500);
 /// Unchanged content is re-sent this often, so the stream never looks dead (Chrome's
 /// zero-hertz screencast mode does the same).
 pub const IDLE_REPEAT: Duration = Duration::from_secs(1);
+/// Content unchanged this long counts as settled (see [`refresh_due`]).
+pub const SETTLE: Duration = Duration::from_millis(700);
+/// Quality refreshes spend at most this share of the bitrate.
+const REFRESH_SHARE: f64 = 0.2;
 
 /// What the encoder should do now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +143,18 @@ pub fn frame_due(since_last: Option<Duration>, dirty: bool, fps: u32, keyframe: 
     }
 }
 
+/// Whether to re-encode settled content as a keyframe at the current bitrate. Repeats of an
+/// unchanged picture are skip frames, so text keeps the quality of the frame that last changed
+/// it: poor when that was a scroll, or a keyframe sent while the bandwidth estimate was still
+/// ramping up (measured: 34.5 dB at 600 kbit/s against 43 dB at 2.4 Mbit/s, and no gain from
+/// repeats). Due when the content has been still for [`SETTLE`] and changed since the last
+/// keyframe or the bitrate grew by half since then, at most as often as keyframes of the last
+/// one's size fit in [`REFRESH_SHARE`] of the bitrate.
+pub fn refresh_due(still_for: Duration, since_keyframe: Duration, changed: bool, keyframe_bitrate: u32, bitrate: u32, keyframe_bytes: u64) -> bool {
+    let stale = changed || bitrate as u64 * 2 >= keyframe_bitrate as u64 * 3;
+    stale && still_for >= SETTLE && since_keyframe.as_secs_f64() * bitrate as f64 * REFRESH_SHARE >= keyframe_bytes as f64 * 8.0
+}
+
 /// Whether two images have the same bytes in the first `width` bytes of each of `rows` rows
 /// (strides may differ).
 pub fn rows_equal(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize, width: usize, rows: usize) -> bool {
@@ -229,6 +245,23 @@ mod tests {
         assert!(frame_due(Some(IDLE_REPEAT), false, 30, false));
         // A keyframe request goes out at once.
         assert!(frame_due(Some(ms(1)), false, 5, true));
+    }
+
+    #[test]
+    fn settled_content_is_refreshed() {
+        let s = Duration::from_secs;
+        // A keyframe sent at 600 kbit/s (120 KB), then the estimate reached 2.4 Mbit/s.
+        assert!(refresh_due(SETTLE, s(5), false, 600_000, 2_400_000, 120_000));
+        // Not while the content still moves.
+        assert!(!refresh_due(SETTLE / 2, s(5), true, 600_000, 2_400_000, 120_000));
+        // Nothing new: same content, same bitrate (or less than half again).
+        assert!(!refresh_due(s(10), s(30), false, 2_000_000, 2_400_000, 120_000));
+        assert!(refresh_due(s(10), s(30), false, 1_600_000, 2_400_000, 120_000));
+        // A scroll ended: refresh, but keyframes stay under a fifth of the bitrate
+        // (200 KB at 2.4 Mbit/s: one per 3.3 s; at 300 kbit/s: one per 27 s).
+        assert!(!refresh_due(SETTLE, s(3), true, 2_400_000, 2_400_000, 200_000));
+        assert!(refresh_due(SETTLE, s(4), true, 2_400_000, 2_400_000, 200_000));
+        assert!(!refresh_due(SETTLE, s(20), true, 300_000, 300_000, 200_000));
     }
 
     #[test]

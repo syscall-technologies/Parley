@@ -117,6 +117,36 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-04: M12 follow-up: screenshare colours and text sharpness
+
+Boss saw our share from official Teams and his phone: "text a little bit blurry, colours a bit faded". Details and numbers: docs/calling.md §15 "Picture quality".
+
+**Code:**
+- `screen`: SCK outputs **sRGB with the BT.709 matrix** (it gave the display's Display P3 before), and VideoToolbox writes BT.709 primaries/transfer/matrix into the SPS VUI. **Quality refresh:** once changed content has been still for 700 ms, or the bitrate has grown by half since the last keyframe, the last frame is re-encoded as a keyframe at the current bitrate (policy `share::refresh_due`, at most 20 % of the bitrate spent on such keyframes). `CaptureStats`/`ShareStats` count `refreshes`.
+- Probe: `share-bench … [--ramp] [--dump out.h264]` (start at the call's start target for 3 s; write Annex B for ffmpeg); the live share stats show `refresh N`. `tools/share-test-window.swift --large`: a borderless 2560×1440 pt window (a 5K display's pixels) parked off-screen (40 pt corner at the bottom left of the main display), for offline checks that do not cover the screen.
+- 1 new unit test (refresh policy). `cargo test --workspace`: 139 pass; `cargo build -p msteams`: no new warnings.
+
+**Verified offline (decoding our own stream with ffmpeg):**
+- Colours: sRGB colour bars decoded back within a few levels (green (102,251,65) → (0,255,1); summed error over 8 bars 505 → 54); range limited as before; `ffprobe`: bt709 everywhere.
+- Text: a keyframe at the live start bitrate is 34.5–35.8 dB and stayed so on static content (repeats are skips); with the refresh it reaches 42.4 dB (= a fixed 2.4 Mbit/s encode, 43 dB) once the estimate is up. SCK's scaler equals ffmpeg area/lanczos.
+- **Resolution kept at ≤ 1920×1080** (level 4.2, what the web client sends; the MP's answer even says 720p). 2560×1440 is visibly sharper for a 5K display but needs level 5.0 and no Teams client is known to send it: left as an option for Boss (see below).
+
+**CPU/RAM, before → after** (release `probe share-bench`, synthetic 960×600 pt window → 1640×1080, 60 s of `top` 1 s samples after a 10 s settle, same Mac, M12 method; "before" = main at 61cd230):
+
+| Content | CPU | top POWER | RAM | sent |
+|---|---|---|---|---|
+| static | 1.4 % → 2.0 % | 1.4 → 2.0 | 17 MB → 17 MB | 53 → 146 kbit/s (3 refreshes in 70 s, cursor moves counted as changes) |
+| moving (60 Hz) | 5.6 % → 5.7 % | 5.6 → 5.7 | 17 MB → 17 MB | 2.3 Mbit/s, 28 fps (no refreshes) |
+
+**Live (1 probe run in the dev meeting, alone, 65 s, left: leave ok, `end` code 0; no new meeting, nobody invited):** static synthetic window. The target started at 173 kbit/s (TWCC 204), climbed to 2.4 Mbit/s in about 25 s; **3 quality refreshes** came as it climbed (at ≈ 586 kbit/s, 1.6 Mbit/s, 2.4 Mbit/s); 5 PLI/FIR at the start as before, 0 NACK, RR 0 lost, RTT 12 ms; the roster showed us sharing.
+**Not verified:** the picture on a receiver (no viewer in the run): Boss's check below.
+
+### Boss's by-eye check (pending)
+1. Join the dev meeting ("msteams-rework dev meeting", join URL in `~/Library/Application Support/msteams-rework/dev-meeting.json`) from your phone and/or official Teams, camera and mic off.
+2. Share from us: `swift tools/share-test-window.swift &` then `cargo run --release -p probe -- call meetnow 90 --share "msteams share test"`; or the app: `cargo build --release -p msteams` (bundle as usual) and `MSTEAMS_DEBUG_OPEN=call:dev ./target/release/msteams.app/Contents/MacOS/msteams`, Share → a window or your screen.
+3. Expect: the colour bars saturated (pure yellow, cyan, green, magenta, red, blue; compare with the window itself), and text that sharpens visibly within about 10–25 s after the share starts (the refresh) and again about 1 s after scrolling stops.
+4. Result here: colours ☐ OK ☐ still faded; text ☐ sharp enough ☐ still blurry (if blurry on a 5K screen share: say so, the next step would be trying 2560×1440 with you watching on the phone).
+
 ## 2026-11-04: dev meeting file restored to a stable location; no more accidental Meet now
 
 **Why:** `target/tmp/m11-meeting.json` (the dev meeting's join info, gitignored) was lost with the worktrees, and a probe run without it would create another Meet now (one more chat in Boss's list).
