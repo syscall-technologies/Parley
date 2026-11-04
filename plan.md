@@ -211,6 +211,12 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
 - Video in: H.264 decoded with VideoToolbox and rendered as gpui video tiles.
 - **Step 1 done:** `teams-media` audio pipeline (libopus static from Homebrew, jitter buffer with FEC/PLC, cpal devices at their own rate with a linear resampler). Verified live: our test tone goes through the echo bot and comes back at the level we sent; the echo call creates no chat; 6.4 % of a core for the whole probe. App: call screen (dark stage, timer, roster, Mute, Leave, talking ring), Settings → Devices (mic/speaker dropdowns, saved; Make a test call), Calendar Join in the app only for the dev meeting (`MSTEAMS_DEV_MEETING`); leave on Leave, window close, quit and SIGTERM/SIGINT. See `docs/calling.md` §14.
 - **Left for M11:** echo cancellation (macOS Voice Processing IO, not done: use headphones), Boss's by-ear test (`progress.md`), video in.
+- **Boss by-ear test passed (2026-11-04):** the features work, and sound quality is OK.
+- **Later (Boss, 2026-11-04):**
+  - background noise suppression;
+  - switching devices during a call;
+  - better audio quality;
+  - echo cancellation.
 
 - [ ] **M12 Screenshare out (the main goal)**
 - Capture with ScreenCaptureKit: one window or display, downscaled on the GPU, at an adaptive 5–30 fps.
