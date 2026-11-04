@@ -8192,6 +8192,7 @@ dependencies = [
  "block2 0.6.2",
  "cpal",
  "dispatch2",
+ "libc",
  "log",
  "objc2 0.6.5",
  "objc2-av-foundation",

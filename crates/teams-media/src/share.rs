@@ -2,7 +2,10 @@
 //! estimates (TWCC, REMB), keyframe requests (PLI/FIR) with a floor between keyframes, and
 //! when a captured frame is worth encoding. The capture and the encoder are in `screen`.
 
+use std::net::UdpSocket;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 /// The web client's `sendSideBWSeed` (600 kbit/s) is where the estimate starts.
@@ -11,9 +14,6 @@ pub const START_BITRATE: u32 = 600_000;
 pub const MIN_BITRATE: u32 = 100_000;
 pub const MAX_BITRATE: u32 = 2_400_000;
 pub const MIN_FPS: u32 = 5;
-/// Until the MP's first request: a new viewer's budget starts at `video_bw` 360 kbit/s (the
-/// moving shares that started above it were not forwarded, live 2026-11-04).
-const FIRST_CAP: u32 = 150_000;
 /// The default frame-rate cap (Teams sends at most 30).
 pub const MAX_FPS: u32 = 30;
 /// The highest cap the settings offer.
@@ -90,6 +90,39 @@ pub struct Encoded {
     pub at: Instant,
 }
 
+/// Encoded frames to the media thread. It sleeps in its socket's receive, so each frame is
+/// followed by an empty datagram to that socket ([`Waker`]): picked up at once, no polling.
+#[derive(Clone)]
+pub struct FrameTx {
+    tx: Sender<Encoded>,
+    wake: Waker,
+}
+
+impl FrameTx {
+    pub fn new(tx: Sender<Encoded>, wake: Waker) -> Self {
+        Self { tx, wake }
+    }
+
+    pub fn send(&self, frame: Encoded) {
+        if self.tx.send(frame).is_ok() {
+            self.wake.wake();
+        }
+    }
+}
+
+/// Wakes the media thread: an empty datagram from a socket of our own, which the media thread
+/// recognises by its address and drops. The default wakes nothing (no media thread: benches).
+#[derive(Clone, Default)]
+pub struct Waker(pub(crate) Option<Arc<UdpSocket>>);
+
+impl Waker {
+    pub fn wake(&self) {
+        if let Some(s) = &self.0 {
+            let _ = s.send(&[]);
+        }
+    }
+}
+
 /// Our RTP numbering on the sharing SSRC, one for the whole call: each share continues the
 /// previous one's sequence numbers and timestamps (as a browser's sender does). A share that
 /// restarted them at random was dropped by the MP whenever they fell behind the last share's:
@@ -133,6 +166,8 @@ pub struct Adapter {
     /// The MP's caps (`call/controlVideoStreaming`), bitrate and frame rate: it forwards our
     /// share only within its viewers' downlink budgets and drops a stream above them.
     requested: (Option<u32>, Option<u32>),
+    /// The MP asked for the share at least once; nothing is sent before.
+    asked: bool,
     keyframe_wanted: bool,
     last_keyframe: Option<Instant>,
 }
@@ -141,7 +176,7 @@ impl Adapter {
     /// `max_bitrate` from [`ceiling`] (or the MP's lower cap), `max_fps` the user's cap.
     pub fn new(max_bitrate: u32, max_fps: u32) -> Self {
         let max_fps = max_fps.clamp(MIN_FPS, MAX_FPS_LIMIT);
-        Self { twcc: None, remb: None, max_bitrate: max_bitrate.max(MIN_BITRATE), max_fps, requested: (Some(FIRST_CAP), None), keyframe_wanted: true, last_keyframe: None }
+        Self { twcc: None, remb: None, max_bitrate: max_bitrate.max(MIN_BITRATE), max_fps, requested: (None, None), asked: false, keyframe_wanted: true, last_keyframe: None }
     }
 
     pub fn max_bitrate(&self) -> u32 {
@@ -157,19 +192,27 @@ impl Adapter {
         self.remb = Some(bps);
     }
 
-    /// The MP's request for our share: half its `max-br` (bit/s) and its `max-fps` cap ours
-    /// until the next request, `KeyFrame=1` asks for a keyframe. Half: `max-br` runs a quarter
-    /// above the viewer's budget (378 × 1200 for `video_bw` 360000); live (2026-11-04) a
-    /// moving share was forwarded in 3 of 7 runs at 0.3–0.5 × `max-br` and in none of 6 at
-    /// 0.6–1 ×, and once forwarded the MP raised `max-br` with the viewer's budget (to 3236:
-    /// 1.9 Mbit/s sent).
+    /// The MP's request for our share: its `max-br` (bit/s) and `max-fps` cap ours until the
+    /// next request, as the web client sets them on its encoding; `KeyFrame=1` asks for a
+    /// keyframe. The first request starts the stream, with a keyframe: like the web client
+    /// (its share encoding stays inactive until asked), nothing is sent before.
     pub fn on_request(&mut self, max_br: Option<u32>, max_fps: Option<u32>, keyframe: bool) {
-        self.requested = (max_br.map(|b| b / 2), max_fps);
-        self.keyframe_wanted |= keyframe;
+        self.requested = (max_br, max_fps);
+        self.keyframe_wanted |= keyframe || !self.asked;
+        self.asked = true;
+    }
+
+    /// Whether the MP asked for the share yet (frames before that are dropped).
+    pub fn asked(&self) -> bool {
+        self.asked
     }
 
     /// The lower of the two estimates, with headroom for audio and RTX, within the MP's caps.
     pub fn target(&self) -> Target {
+        if !self.asked {
+            // Encoded only to be dropped: as cheap as possible.
+            return Target { bitrate: MIN_BITRATE, fps: MIN_FPS };
+        }
         let estimate = match (self.twcc, self.remb) {
             (Some(a), Some(b)) => a.min(b),
             (Some(e), None) | (None, Some(e)) => e,
@@ -189,7 +232,7 @@ impl Adapter {
     /// Whether to force a keyframe now; consumes the request.
     pub fn take_keyframe(&mut self, now: Instant) -> bool {
         let gap_ok = self.last_keyframe.is_none_or(|t| now.duration_since(t) >= KEYFRAME_GAP);
-        if self.keyframe_wanted && gap_ok {
+        if self.keyframe_wanted && gap_ok && self.asked {
             self.keyframe_wanted = false;
             self.last_keyframe = Some(now);
             return true;
@@ -323,14 +366,18 @@ mod tests {
         let t = Instant::now();
         let mut a = Adapter::new(MAX_BITRATE, MAX_FPS);
         a.on_twcc(100_000_000);
-        assert_eq!(a.target(), Target { bitrate: FIRST_CAP, fps: MIN_FPS }, "low until the MP asks");
-        assert!(a.take_keyframe(t));
+        assert!(!a.asked());
+        assert_eq!(a.target(), Target { bitrate: MIN_BITRATE, fps: MIN_FPS }, "nothing sent until the MP asks");
+        assert!(!a.take_keyframe(t), "no keyframe either");
+        // The first request starts the stream with a keyframe, at the full max-br.
         a.on_request(Some(411_600), Some(15), false);
-        assert_eq!(a.target(), Target { bitrate: 205_800, fps: 5 });
+        assert!(a.asked());
+        assert_eq!(a.target(), Target { bitrate: 411_600, fps: 5 });
+        assert!(a.take_keyframe(t));
         assert!(!a.take_keyframe(t + KEYFRAME_GAP));
         // Raised as the viewer's budget grows; a keyframe when asked.
         a.on_request(Some(3_883_200), Some(15), true);
-        assert_eq!(a.target(), Target { bitrate: 1_941_600, fps: 12 });
+        assert_eq!(a.target(), Target { bitrate: MAX_BITRATE, fps: 15 });
         assert!(a.take_keyframe(t + KEYFRAME_GAP));
         // Never below our floor, and a request without caps lifts them.
         a.on_request(Some(79_200), None, false);
@@ -378,7 +425,8 @@ mod tests {
     fn keyframes_are_throttled() {
         let t = Instant::now();
         let mut a = Adapter::new(MAX_BITRATE, MAX_FPS);
-        // The first frame is a keyframe.
+        // The first frame after the MP asks is a keyframe.
+        a.on_request(None, None, false);
         assert!(a.take_keyframe(t));
         assert!(!a.take_keyframe(t));
         // A PLI storm: one keyframe per gap.

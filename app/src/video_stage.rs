@@ -23,6 +23,8 @@ pub struct VideoStage {
     video: Arc<teams_media::video::VideoFrames>,
     /// The latest decoded frame per receive line.
     frames: HashMap<String, teams_media::video::Slot>,
+    /// New decoded frames wait for the next tick.
+    pending: bool,
     pub self_view: SelfView,
     /// The stage's size as last drawn; `None` until the first frame.
     size: Option<(f32, f32)>,
@@ -33,12 +35,18 @@ pub struct VideoStage {
 
 impl VideoStage {
     pub fn new(call: WeakEntity<CallView>, backend: Arc<Backend>, video: Arc<teams_media::video::VideoFrames>, preview: teams_media::camera::PreviewSlot, cx: &mut Context<Self>) -> Self {
-        // Our camera's preview, while it is on (the slot stays empty otherwise).
+        // One redraw per tick at most, for the decoded frames and our camera's preview together
+        // (the preview slot stays empty while the camera is off): unsynchronised 30 fps
+        // sources each redrawing doubled the window's draws.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(teams_media::camera::PREVIEW_EVERY).await;
                 let show = |stage: &mut Self, cx: &mut Context<Self>| {
-                    if stage.self_view.refresh(&preview, cx) {
+                    let frames = std::mem::take(&mut stage.pending);
+                    if frames {
+                        stage.frames = stage.video.take();
+                    }
+                    if stage.self_view.refresh(&preview, cx) || frames {
                         cx.notify();
                     }
                 };
@@ -48,13 +56,12 @@ impl VideoStage {
             }
         })
         .detach();
-        Self { call, backend, video, frames: HashMap::new(), self_view: SelfView::default(), size: None, shown: None, decoding: Vec::new() }
+        Self { call, backend, video, frames: HashMap::new(), pending: false, self_view: SelfView::default(), size: None, shown: None, decoding: Vec::new() }
     }
 
-    /// New decoded frames (`CallUpdate::Frames`): only the stage redraws.
-    pub fn frames(&mut self, cx: &mut Context<Self>) {
-        self.frames = self.video.take();
-        cx.notify();
+    /// New decoded frames (`CallUpdate::Frames`): only the stage redraws, on its next tick.
+    pub fn frames(&mut self, _cx: &mut Context<Self>) {
+        self.pending = true;
     }
 
     /// Back to the app: stop decoding until the call screen shows again.

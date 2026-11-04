@@ -84,6 +84,8 @@ pub struct Stats {
     pub udp_in: u64,
     pub udp_in_bytes: u64,
     pub udp_out: u64,
+    /// Media thread loop turns (wakeups: packets, timers, encoded frames).
+    pub wakeups: u64,
     /// Decrypted RTP packets on the audio line, and their payload bytes.
     pub audio_in: u64,
     pub audio_in_bytes: u64,
@@ -125,6 +127,8 @@ pub struct ShareStats {
     pub remb_bps: u64,
     pub target_bps: u32,
     pub target_fps: u32,
+    /// Encoded frames dropped before the MP's first request.
+    pub unasked: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -169,6 +173,8 @@ pub struct Media {
     video_ssrcs: HashMap<Ssrc, String>,
     /// The data channel (MCP), opened with video in.
     mcp: Option<(ChannelId, mcp::Mcp)>,
+    /// Encoders wake the media thread through this ([`share::Waker`]).
+    wake: share::Waker,
 }
 
 impl Media {
@@ -200,7 +206,9 @@ impl Media {
         // No video yet: keep the estimator from probing for bandwidth nobody uses.
         rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::kbps(64));
         rtc.add_local_candidate(Candidate::host(local, "udp").map_err(|e| e.to_string())?);
-        Ok(Self { rtc, socket, local, audio_ssrc, share_ssrc, share_ok: false, camera_ssrc, video: None, video_ssrcs: HashMap::new(), mcp: None })
+        let wake = UdpSocket::bind((local.ip(), 0)).and_then(|w| w.connect(local).map(|_| w)).map_err(|e| format!("wake socket: {e}"))?;
+        let wake = share::Waker(Some(Arc::new(wake)));
+        Ok(Self { rtc, socket, local, audio_ssrc, share_ssrc, share_ok: false, camera_ssrc, video: None, video_ssrcs: HashMap::new(), mcp: None, wake })
     }
 
     /// Receive video on mids 2–11 into `frames` (§16).
@@ -293,21 +301,24 @@ impl Media {
             let id = api.create_data_channel(ChannelConfig { label: "main-channel".into(), ordered: true, ..Default::default() });
             self.mcp = Some((id, mcp::Mcp::new(answer.line(DATA_MID).and_then(|l| l.stream_id))));
         }
-        self.socket.set_read_timeout(Some(Duration::from_millis(1))).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        self.socket.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let wake = self.wake.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let controls = Arc::new(audio::Controls::default());
         let (share_tx, share_rx) = std::sync::mpsc::channel();
         let (camera_tx, camera_rx) = std::sync::mpsc::channel();
         let (mcp_tx, mcp_rx) = std::sync::mpsc::channel();
         let share_ok = self.share_ok;
+        let requests = Requests { share: share_tx.clone(), share_source, camera: camera_tx.clone() };
         let thread = std::thread::Builder::new()
             .name("media".into())
             .spawn({
-                let (stop, controls) = (stop.clone(), controls.clone());
-                move || self.run(&stop, audio, controls, share_rx, camera_rx, mcp_rx, on_event)
+                let (stop, controls, requests) = (stop.clone(), controls.clone(), requests.clone());
+                move || self.run(&stop, audio, controls, share_rx, camera_rx, requests, mcp_rx, on_event)
             })
             .map_err(|e| e.to_string())?;
-        Ok(Running { stop, controls, share: share_tx, share_ok, share_source, camera: camera_tx, camera_ok, mcp: mcp_tx, thread: Some(thread) })
+        Ok(Running { stop, controls, share: share_tx, share_ok, requests, camera: camera_tx, camera_ok, mcp: mcp_tx, wake, thread: Some(thread) })
     }
 
     /// The canonical str0m loop: drain `poll_output` to a timeout, then wait for one input
@@ -319,6 +330,7 @@ impl Media {
         controls: Arc<audio::Controls>,
         share_cmds: Receiver<ShareCmd>,
         camera_cmds: Receiver<CameraCmd>,
+        requests: Requests,
         mcp_cmds: Receiver<String>,
         mut on_event: impl FnMut(MediaEvent),
     ) -> Stats {
@@ -341,6 +353,7 @@ impl Media {
         // Debug aid: incoming RTP by (SSRC, PT), from the clear SRTP header.
         let mut seen: HashMap<(u32, u8), u64> = HashMap::new();
         let mut buf = vec![0u8; 2000];
+        let woken_by = self.wake.0.as_ref().and_then(|w| w.local_addr().ok());
         let mut connected = false;
         let mut next_frame = Instant::now();
         let mut next_stats = Instant::now() + STATS_EVERY;
@@ -351,6 +364,7 @@ impl Media {
         // The same for mid 1 across camera-ons.
         let mut camera_rtp = share::RtpClock::new(rand::random(), rand::random(), Instant::now());
         while !stop.load(Ordering::Relaxed) {
+            stats.wakeups += 1;
             let timeout = loop {
                 match self.rtc.poll_output() {
                     Ok(Output::Timeout(t)) => break t,
@@ -423,6 +437,9 @@ impl Media {
                             if let Some((out, ev)) = self.mcp.as_mut().map(|(_, m)| m.on_data(&d.data, Instant::now())) {
                                 if let Some(history) = self.mcp.as_mut().and_then(|(_, m)| m.take_dominant()) {
                                     talking.on_dominant(&history);
+                                }
+                                for (source, params) in self.mcp.as_mut().map(|(_, m)| m.take_requests()).unwrap_or_default() {
+                                    requests.route(source, params.iter().map(|p| camera::Layer::parse(p)).collect());
                                 }
                                 self.write_mcp(out);
                                 ev.into_iter().for_each(|e| on_event(MediaEvent::Mcp(e)));
@@ -538,8 +555,13 @@ impl Media {
                     stats.share.active = false;
                     continue;
                 }
-                // One encoded frame per drain, like the audio frame below.
+                // One encoded frame per drain, like the audio frame below; none before the MP
+                // asks for the share, like the web client (§19).
                 if let Ok(frame) = sh.frames.try_recv() {
+                    if !sh.adapter.asked() {
+                        stats.share.unasked += 1;
+                        continue;
+                    }
                     let n = sh.send(&mut self.rtc, self.share_ssrc.0, &mut share_rtp, &frame, now);
                     stats.share.frames += 1;
                     stats.share.keyframes += frame.keyframe as u64;
@@ -619,13 +641,10 @@ impl Media {
             if connected {
                 wake = wake.min(next_frame);
             }
-            if sharing.is_some() || cam.is_some() {
-                // Encoded frames arrive on a channel: look again within 5 ms.
-                wake = wake.min(now + Duration::from_millis(5));
-            }
+            // Encoded frames come with a wake datagram ([`share::FrameTx`]), so no polling.
             let wait = wake.saturating_duration_since(now).clamp(Duration::from_millis(1), Duration::from_millis(50));
-            let _ = self.socket.set_read_timeout(Some(wait));
-            let input = match self.socket.recv_from(&mut buf) {
+            let input = match recv(&self.socket, &mut buf, wait) {
+                Ok((_, source)) if Some(source) == woken_by => continue,
                 Ok((n, source)) => {
                     stats.udp_in += 1;
                     stats.udp_in_bytes += n as u64;
@@ -672,6 +691,26 @@ impl Media {
     }
 }
 
+/// Where the MP's requests for what we send go (HTTP `call/controlVideoStreaming` or MCP
+/// `vdclc`), by the `sourceId` they name: our share's (the answer's mid 11
+/// `x-source-streamid`) to the share, any other to the camera.
+#[derive(Clone)]
+struct Requests {
+    share: Sender<ShareCmd>,
+    share_source: Option<u32>,
+    camera: Sender<CameraCmd>,
+}
+
+impl Requests {
+    fn route(&self, source: u64, layers: Vec<camera::Layer>) {
+        if self.share_source.is_some_and(|s| s as u64 == source) {
+            let _ = self.share.send(ShareCmd::Request(layers));
+        } else {
+            let _ = self.camera.send(CameraCmd::Request(layers));
+        }
+    }
+}
+
 enum ShareCmd {
     Start(Box<Sharing>),
     Stop,
@@ -713,6 +752,27 @@ impl Sharing {
             s.refreshes = c.refreshes.load(Ordering::Relaxed);
         }
     }
+}
+
+/// One datagram, waiting at most `wait`: the socket is non-blocking and `poll` waits, so a
+/// wait costs no `setsockopt` (a read timeout per wait did, hundreds of times a second).
+#[cfg(unix)]
+fn recv(socket: &UdpSocket, buf: &mut [u8], wait: Duration) -> std::io::Result<(usize, SocketAddr)> {
+    use std::os::fd::AsRawFd;
+    match socket.recv_from(buf) {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            let mut fd = libc::pollfd { fd: socket.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let ms = wait.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+            if unsafe { libc::poll(&mut fd, 1, ms) } > 0 { socket.recv_from(buf) } else { Err(e) }
+        }
+        r => r,
+    }
+}
+
+#[cfg(not(unix))]
+fn recv(socket: &UdpSocket, buf: &mut [u8], wait: Duration) -> std::io::Result<(usize, SocketAddr)> {
+    socket.set_read_timeout(Some(wait))?;
+    socket.recv_from(buf)
 }
 
 /// Packetizes one H.264 access unit onto our stream `ssrc` (PT 107); returns the packet count.
@@ -764,12 +824,13 @@ pub struct Running {
     controls: Arc<audio::Controls>,
     share: Sender<ShareCmd>,
     share_ok: bool,
-    /// Our share's roster `sourceId` (the answer's mid 11 `x-source-streamid`).
-    share_source: Option<u32>,
+    /// Routes the MP's requests for our share and camera.
+    requests: Requests,
     camera: Sender<CameraCmd>,
     camera_ok: bool,
     /// MCP messages (JSON objects) for the data channel.
     mcp: Sender<String>,
+    wake: share::Waker,
     thread: Option<JoinHandle<Stats>>,
 }
 
@@ -783,7 +844,7 @@ impl Running {
         }
         let controls = Arc::new(share::Controls::default());
         let (tx, frames) = std::sync::mpsc::channel();
-        let capture = screen::Capture::start(source, quality.max_size, controls.clone(), tx)?;
+        let capture = screen::Capture::start(source, quality.max_size, controls.clone(), share::FrameTx::new(tx, self.wake.clone()))?;
         let size = capture.size;
         let sharing = Sharing {
             capture,
@@ -809,7 +870,7 @@ impl Running {
         }
         let controls = Arc::new(camera::Controls::default());
         let (tx, frames) = std::sync::mpsc::channel();
-        let capture = webcam::Capture::start(source, controls.clone(), tx, preview)?;
+        let capture = webcam::Capture::start(source, controls.clone(), share::FrameTx::new(tx, self.wake.clone()), preview)?;
         let cam = Camera { capture, frames, controls, adapter: camera::Adapter::default() };
         self.camera.send(CameraCmd::Start(Box::new(cam))).map_err(|_| "media stopped".to_string())
     }
@@ -822,11 +883,7 @@ impl Running {
     /// The MP's layer request (`call/controlVideoStreaming`) for our share or camera, by the
     /// `sourceId` it names.
     pub fn video_request(&self, source: u64, layers: Vec<camera::Layer>) {
-        if self.share_source.is_some_and(|s| s as u64 == source) {
-            let _ = self.share.send(ShareCmd::Request(layers));
-        } else {
-            let _ = self.camera.send(CameraCmd::Request(layers));
-        }
+        self.requests.route(source, layers);
     }
 
     /// Sends one MCP message (a JSON object, e.g. a source request) once the handshake is
@@ -849,5 +906,39 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_encoded_frame_wakes_the_wait() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        #[cfg(unix)]
+        socket.set_nonblocking(true).unwrap();
+        let local = socket.local_addr().unwrap();
+        let wake = UdpSocket::bind("127.0.0.1:0").unwrap();
+        wake.connect(local).unwrap();
+        let woken_by = wake.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let frames = share::FrameTx::new(tx, share::Waker(Some(Arc::new(wake))));
+        let mut buf = [0u8; 64];
+        // Nothing to read: the wait times out.
+        let t = Instant::now();
+        assert!(recv(&socket, &mut buf, Duration::from_millis(20)).is_err());
+        assert!(t.elapsed() >= Duration::from_millis(15));
+        // A frame from another thread ends a long wait at once, with an empty datagram.
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            frames.send(share::Encoded { data: vec![1], keyframe: true, at: Instant::now() });
+        });
+        let t = Instant::now();
+        let (n, from) = recv(&socket, &mut buf, Duration::from_secs(5)).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(1));
+        assert_eq!((n, from), (0, woken_by));
+        assert_eq!(rx.try_recv().unwrap().data, vec![1]);
+        sender.join().unwrap();
     }
 }

@@ -25,9 +25,10 @@ use objc2_core_media::{
     kCMTimeInvalid, kCMVideoCodecType_H264,
 };
 use objc2_core_video::{
-    CVImageBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane,
+    CVImageBuffer, CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane,
     CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane,
-    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVImageBufferColorPrimaries_ITU_R_709_2,
+    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool, CVPixelBufferUnlockBaseAddress, kCVPixelBufferHeightKey,
+    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVImageBufferColorPrimaries_ITU_R_709_2,
     kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVPixelFormatType_32BGRA,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
@@ -69,6 +70,23 @@ pub struct Source {
     pub pid: i32,
     /// Global coordinates in points, origin top-left of the main display.
     pub frame: (f64, f64, f64, f64),
+}
+
+/// The synthetic source's title (automated runs: a locked screen gives SCK nothing).
+pub const SYNTHETIC: &str = "synthetic";
+/// The size of the moving test window the synthetic source stands in for.
+const SYNTHETIC_SIZE: (u32, u32) = (1640, 1080);
+
+impl Source {
+    /// A moving texture made here, no display needed ([`synthetic`]).
+    pub fn synthetic() -> Self {
+        let (w, h) = SYNTHETIC_SIZE;
+        Source { kind: SourceKind::Window, id: 0, title: SYNTHETIC.into(), app: String::new(), pid: 0, frame: (0.0, 0.0, w as f64, h as f64) }
+    }
+
+    fn is_synthetic(&self) -> bool {
+        self.id == 0 && self.title == SYNTHETIC
+    }
 }
 
 /// A small BGRA preview of a source.
@@ -295,7 +313,7 @@ struct State {
 struct Shared {
     state: Mutex<SendBox<State>>,
     controls: Arc<Controls>,
-    out: Sender<Encoded>,
+    out: share::FrameTx,
     start: Instant,
     stats: Arc<CaptureStats>,
     /// Why SCK stopped on its own (window closed, permission revoked, user stopped it).
@@ -379,6 +397,16 @@ fn same_pixels(a: &CVImageBuffer, b: &CVImageBuffer) -> bool {
 }
 
 impl Shared {
+    /// A synthetic frame: always new content.
+    fn on_buffer(&self, buffer: CFRetained<CVImageBuffer>) {
+        let mut st = self.state.lock().unwrap();
+        self.stats.complete.fetch_add(1, Ordering::Relaxed);
+        st.0.latest = Some(buffer);
+        st.0.dirty = true;
+        st.0.changes.push_back(Instant::now());
+        self.maybe_encode(&mut st.0);
+    }
+
     fn on_frame(&self, sample: &CMSampleBuffer) {
         let status = frame_status(sample);
         let mut st = self.state.lock().unwrap();
@@ -463,6 +491,65 @@ impl Shared {
     }
 }
 
+/// The synthetic source: 30 frames a second of a still picture with a band of noise scrolling
+/// 8 rows a frame through its middle third (like scrolling text, hard to compress), in NV12.
+fn synthetic(shared: Arc<Shared>, (w, h): (u32, u32), quit: Arc<AtomicBool>) {
+    let (cw, ch, format) = (CFNumber::new_i32(w as i32), CFNumber::new_i32(h as i32), CFNumber::new_i32(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as i32));
+    let attrs = dictionary(&[
+        (unsafe { kCVPixelBufferIOSurfacePropertiesKey }, &CFDictionary::<CFString, CFType>::empty()),
+        (unsafe { kCVPixelBufferWidthKey }, &cw),
+        (unsafe { kCVPixelBufferHeightKey }, &ch),
+        (unsafe { kCVPixelBufferPixelFormatTypeKey }, &format),
+    ]);
+    let mut pool: *mut CVPixelBufferPool = null_mut();
+    let status = unsafe { CVPixelBufferPool::create(None, None, Some(attrs.as_opaque()), NonNull::from(&mut pool)) };
+    let Some(pool) = NonNull::new(pool).filter(|_| status == 0).map(|p| unsafe { CFRetained::from_raw(p) }) else {
+        log::warn!("share: synthetic pool: {status}");
+        return;
+    };
+    let (w, h) = (w as usize, h as usize);
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let noise: Vec<u8> = (0..w * h)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            16 + (seed >> 56) as u8 % 220
+        })
+        .collect();
+    let started = Instant::now();
+    for n in 0u64.. {
+        if quit.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut buffer: *mut CVPixelBuffer = null_mut();
+        let status = unsafe { CVPixelBufferPool::create_pixel_buffer(None, &pool, NonNull::from(&mut buffer)) };
+        if let (0, Some(b)) = (status, NonNull::new(buffer)) {
+            let buffer = unsafe { CFRetained::from_raw(b) };
+            unsafe {
+                if CVPixelBufferLockBaseAddress(&buffer, CVPixelBufferLockFlags(0)) == 0 {
+                    let (y, uv) = (CVPixelBufferGetBaseAddressOfPlane(&buffer, 0) as *mut u8, CVPixelBufferGetBaseAddressOfPlane(&buffer, 1) as *mut u8);
+                    let (ys, uvs) = (CVPixelBufferGetBytesPerRowOfPlane(&buffer, 0), CVPixelBufferGetBytesPerRowOfPlane(&buffer, 1));
+                    for row in 0..h {
+                        let dst = std::slice::from_raw_parts_mut(y.add(row * ys), w);
+                        if (h / 3..2 * h / 3).contains(&row) {
+                            let r = (row + n as usize * 8) % h;
+                            dst.copy_from_slice(&noise[r * w..r * w + w]);
+                        } else {
+                            dst.fill(if row < h / 3 { 200 } else { 60 });
+                        }
+                    }
+                    std::slice::from_raw_parts_mut(uv, uvs * h / 2).fill(128);
+                    CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags(0));
+                    shared.on_buffer(buffer);
+                }
+            }
+        }
+        let next = started + Duration::from_secs(1) * (n as u32 + 1) / 30;
+        std::thread::sleep(next.saturating_duration_since(Instant::now()));
+    }
+}
+
 pub(crate) fn dictionary(pairs: &[(&CFString, &CFType)]) -> CFRetained<CFDictionary<CFString, CFType>> {
     let (keys, values): (Vec<&CFString>, Vec<&CFType>) = pairs.iter().copied().unzip();
     CFDictionary::from_slices(&keys, &values)
@@ -523,7 +610,7 @@ unsafe extern "C-unwind" fn encoded(refcon: *mut c_void, forced: *mut c_void, st
         shared.stats.keyframes.fetch_add(1, Ordering::Relaxed);
         shared.stats.keyframe_bytes.store(data.len() as u64, Ordering::Relaxed);
     }
-    let _ = shared.out.send(Encoded { data, keyframe, at: captured });
+    shared.out.send(Encoded { data, keyframe, at: captured });
 }
 
 pub(crate) fn not_sync(sample: &CMSampleBuffer) -> bool {
@@ -606,14 +693,18 @@ pub struct Capture {
 
 impl Capture {
     /// Encodes at most `max_size` (see [`share::Quality`]), never upscaled.
-    pub fn start(source: &Source, max_size: (u32, u32), controls: Arc<Controls>, out: Sender<Encoded>) -> Result<Capture, String> {
-        if !has_permission() {
-            return Err("Screen Recording permission is not granted".into());
-        }
-        let content = shareable_content()?;
-        let target = find(&content, source).ok_or_else(|| format!("{} is no longer available", source.title))?;
-        let filter = filter(&content, &target);
-        let (pw, ph) = pixel_size(&filter);
+    pub fn start(source: &Source, max_size: (u32, u32), controls: Arc<Controls>, out: share::FrameTx) -> Result<Capture, String> {
+        let filter = if source.is_synthetic() {
+            None
+        } else {
+            if !has_permission() {
+                return Err("Screen Recording permission is not granted".into());
+            }
+            let content = shareable_content()?;
+            let target = find(&content, source).ok_or_else(|| format!("{} is no longer available", source.title))?;
+            Some(filter(&content, &target))
+        };
+        let (pw, ph) = filter.as_ref().map_or(SYNTHETIC_SIZE, |f| pixel_size(f));
         let (w, h) = share::fit(pw, ph, max_size.0, max_size.1);
         let fps = controls.fps.load(Ordering::Relaxed);
         let bitrate = controls.bitrate.load(Ordering::Relaxed);
@@ -668,6 +759,18 @@ impl Capture {
         }
 
         let output = Output::new(shared.clone());
+        let quit = Arc::new(AtomicBool::new(false));
+        let Some(filter) = filter else {
+            let thread = std::thread::Builder::new()
+                .name("share-synthetic".into())
+                .spawn({
+                    let (shared, quit) = (shared.clone(), quit.clone());
+                    move || synthetic(shared, (w, h), quit)
+                })
+                .map_err(|e| e.to_string())?;
+            log::info!("share: synthetic {w}x{h}, {fps} fps, {bitrate} bit/s");
+            return Ok(Capture { shared, output: SendBox(output), tick: Some(thread), quit, size: (w, h) });
+        };
         let stream = unsafe {
             SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &config, Some(ProtocolObject::from_ref(&*output)))
         };
@@ -688,7 +791,6 @@ impl Capture {
         log::info!("share: capturing {:?} {:?} ({pw}x{ph} px) at {w}x{h}, {fps} fps, {bitrate} bit/s", source.kind, source.title);
         shared.state.lock().unwrap().0.stream = Some(stream);
 
-        let quit = Arc::new(AtomicBool::new(false));
         let tick = std::thread::Builder::new()
             .name("share-tick".into())
             .spawn({
