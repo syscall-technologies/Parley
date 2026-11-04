@@ -118,6 +118,19 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-04: fix: the meeting chat Join did nothing (join guard lost its hover state)
+
+**Why:** Boss clicked Join in the dev meeting chat (release app) and nothing happened.
+
+**Cause:** the join guard (`call::join_activation`, previous entry) reads "pointer over the button" from a `Rc<Cell<bool>>` made in `render`. gpui keeps its own hover state per element and calls `on_hover` only when that changes, so after any frame between the pointer arriving and the click (the status bar's CPU line every 2 s, presence, typing) the new `Cell` stayed `false` and the click was refused (`call: meeting chat Join ignored: …`). The Calendar Join had the same pattern.
+
+**Code:**
+- `ConversationView::join_hovered` and `CalendarView::join_hovered`: the hover state lives in the view, set by the button's `on_hover` listener and read by its `on_click`. The guard is unchanged: a press with no pointer over the button (gpui's accessibility press) is still refused, Enter/Space still accepted. No other button uses the guard (Leave and Share don't have one).
+- Test `join_click_survives_a_rerender` (gpui `TestAppContext`, so `app` gets `gpui` with `test-support` as a dev-dependency, which adds test-only crates to `Cargo.lock`): accessibility-style press refused; pointer move → forced frame → click accepted; the old per-render `Cell` pattern refuses that click (the bug). `cargo test --workspace`: 146 pass; `cargo build -p msteams`: no new warnings.
+
+**Verified (private debug instances, `target/tmp/joinfix/`):** `MSTEAMS_DEBUG_CLICKS="wait:8;move:1225,80;wait:5;press:1225,80"` on the dev meeting chat, with joining stubbed (temporary edit, not committed): the old code logs `Join ignored`, the fix logs `join requested by meeting chat Join, mouse click`; a `press:` alone on the fix is still `Join ignored`. **One live join** (the fix, no stub): call screen, alone in the roster (`live-call.png`), left on SIGTERM after about 12 s (`call: left`).
+**Not verified:** the Calendar Join (the dev meeting isn't a calendar event; same change); Boss's release log (the app logs only to stderr). **Known gap, unchanged:** gpui's accessibility press moves gpui's idea of the pointer to the button's centre, so the next frame marks the button hovered and a second accessibility press after that frame would pass the guard (old code too).
+
 ## 2026-11-04: M12 follow-up: screenshare colours, text sharpness, resolution/frame-rate settings
 
 Boss saw our share from official Teams and his phone: "text a little bit blurry, colours a bit faded". Then (added scope) Boss asked for optional Resolution and Frame rate settings up to 4K and 60 fps. Details and numbers: docs/calling.md §15 "Picture quality" and "Settings → Screen sharing".

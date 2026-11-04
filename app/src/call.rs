@@ -581,4 +581,54 @@ mod tests {
         assert!(join_activation(&gpui::ClickEvent::Keyboard(Default::default()), false).is_some());
         assert_eq!(join_activation(&gpui::ClickEvent::Touch(Default::default()), true), None);
     }
+
+    /// A Join with the views' pattern: hover state kept in the view, read by the click.
+    struct JoinProbe {
+        hovered: bool,
+        /// The old pattern (a `Cell` made in `render`), which the next frame resets.
+        per_render: bool,
+        pressed: Vec<Option<&'static str>>,
+    }
+
+    impl gpui::Render for JoinProbe {
+        fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+            use gpui::{InteractiveElement, ParentElement, StatefulInteractiveElement, Styled};
+            let join = gpui::div().id("join").mt(gpui::px(200.)).ml(gpui::px(200.)).size(gpui::px(100.));
+            let join = if self.per_render {
+                let hovered = std::rc::Rc::new(std::cell::Cell::new(false));
+                let over = hovered.clone();
+                join.on_hover(move |h, _, _| over.set(*h))
+                    .on_click(cx.listener(move |view, event, _, _| view.pressed.push(join_activation(event, hovered.get()))))
+            } else {
+                join.on_hover(cx.listener(|view, h: &bool, _, _| view.hovered = *h))
+                    .on_click(cx.listener(|view, event, _, _| view.pressed.push(join_activation(event, view.hovered))))
+            };
+            gpui::div().size_full().child(join)
+        }
+    }
+
+    /// Boss's "Join does nothing": a frame between the pointer arriving and the click (a timer,
+    /// presence, typing) must not lose the hover, since gpui reports hover changes only.
+    #[test]
+    fn join_click_survives_a_rerender() {
+        let mut app = gpui::TestAppContext::single();
+        for per_render in [false, true] {
+            let (view, cx) = app.add_window_view(|_, _| JoinProbe { hovered: false, per_render, pressed: Vec::new() });
+            let at = gpui::point(gpui::px(250.), gpui::px(250.));
+            let none = gpui::Modifiers::default();
+            // gpui's accessibility press: down and up at the centre in one go, no pointer move.
+            cx.update(|window, cx| {
+                let (button, position, click_count) = (gpui::MouseButton::Left, at, 1);
+                window.dispatch_event(gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button, position, click_count, ..Default::default() }), cx);
+                window.dispatch_event(gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button, position, click_count, ..Default::default() }), cx);
+            });
+            cx.simulate_mouse_move(at, None, none);
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            cx.simulate_click(at, none);
+            let pressed = view.read_with(cx, |v, _| v.pressed.clone());
+            let after_frame = if per_render { None } else { Some("mouse click") };
+            assert_eq!(pressed, vec![None, after_frame], "per_render: {per_render}");
+        }
+    }
 }

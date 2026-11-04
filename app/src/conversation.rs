@@ -1,8 +1,6 @@
 //! Conversation pane: message history of one chat or channel, plus the composer.
 
-use std::cell::Cell;
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -165,6 +163,9 @@ pub struct ConversationView {
     subtitle: Option<SharedString>,
     /// Meeting chats: the header's Join.
     join: Option<MeetingJoin>,
+    /// The pointer is over that Join (gpui's hover state, for `call::join_activation`). Kept here
+    /// because gpui only reports hover changes: state made in `render` would reset on every frame.
+    join_hovered: bool,
     last_read: Option<String>,
     /// Our window is in front (read receipts wait until it is).
     window_active: bool,
@@ -247,6 +248,7 @@ impl ConversationView {
             composer: None,
             subtitle: None,
             join: None,
+            join_hovered: false,
             last_read: None,
             window_active,
             profile_card: None,
@@ -1831,14 +1833,12 @@ impl Render for ConversationView {
                 let button = match join {
                     MeetingJoin::InApp => {
                         let title = self.title.clone();
-                        let hovered = Rc::new(Cell::new(false));
-                        let over = hovered.clone();
-                        button.on_hover(move |h, _, _| over.set(*h)).on_click(cx.listener(move |_, event, _, cx| {
-                            match crate::call::join_activation(event, hovered.get()) {
+                        button.on_hover(cx.listener(|view, h: &bool, _, _| view.join_hovered = *h)).on_click(cx.listener(
+                            move |view, event, _, cx| match crate::call::join_activation(event, view.join_hovered) {
                                 Some(how) => cx.emit(JoinMeeting { title: title.clone(), source: format!("meeting chat Join, {how}") }),
                                 None => log::warn!("call: meeting chat Join ignored: a click without the pointer over the button"),
-                            }
-                        }))
+                            },
+                        ))
                     }
                     MeetingJoin::Browser(url) => button
                         .tooltip("In-app join for other meetings comes with video in")
