@@ -36,6 +36,41 @@ pub fn dev_meeting(backend: &Backend) -> Option<teams_core::calling::MeetingRef>
     })
 }
 
+/// The dev meeting chat's topic (the dev meeting file has no title).
+pub const DEV_MEETING_TITLE: &str = "msteams-rework dev meeting";
+
+/// What a meeting chat's Join button does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MeetingJoin {
+    /// Join in the app (only the dev meeting for now).
+    InApp,
+    /// Open the meeting's join link in the browser.
+    Browser(String),
+}
+
+/// Join for a conversation: only meeting chats (`19:meeting_…`) have one; the dev meeting
+/// joins in the app, every other meeting with a join link opens the browser.
+pub fn meeting_join(conv: &str, join_url: Option<&str>, dev_thread: Option<&str>) -> Option<MeetingJoin> {
+    if !conv.starts_with("19:meeting_") {
+        return None;
+    }
+    if dev_thread == Some(conv) {
+        return Some(MeetingJoin::InApp);
+    }
+    join_url.filter(|u| !u.is_empty()).map(|u| MeetingJoin::Browser(u.to_string()))
+}
+
+/// How a Join button was pressed, for the join log; `None` for a press we don't take: a mouse
+/// click without the pointer over the button. An accessibility press is delivered by gpui as a
+/// synthetic mouse click at the button's centre with no pointer move, so it is refused too.
+pub fn join_activation(event: &gpui::ClickEvent, pointer_over: bool) -> Option<&'static str> {
+    match event {
+        gpui::ClickEvent::Mouse(_) if pointer_over => Some("mouse click"),
+        gpui::ClickEvent::Keyboard(_) => Some("keyboard (Enter/Space on the focused button)"),
+        _ => None,
+    }
+}
+
 // Teams' meeting stage is dark in both themes.
 const STAGE: u32 = 0x141414;
 const BAR: u32 = 0x1f1f1f;
@@ -518,5 +553,32 @@ impl Render for CallView {
         #[cfg(target_os = "macos")]
         let root = root.children(self.picker.clone());
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_in_app_only_for_the_dev_meeting() {
+        let dev = Some("19:meeting_dev@thread.v2");
+        assert_eq!(meeting_join("19:meeting_dev@thread.v2", None, dev), Some(MeetingJoin::InApp));
+        assert_eq!(
+            meeting_join("19:meeting_other@thread.v2", Some("https://teams.microsoft.com/l/meetup-join/x"), dev),
+            Some(MeetingJoin::Browser("https://teams.microsoft.com/l/meetup-join/x".into()))
+        );
+        assert_eq!(meeting_join("19:meeting_other@thread.v2", Some(""), dev), None, "no join link");
+        assert_eq!(meeting_join("19:meeting_other@thread.v2", None, None), None);
+        assert_eq!(meeting_join("19:abc@thread.v2", Some("https://x"), dev), None, "group chat");
+    }
+
+    #[test]
+    fn join_needs_a_real_press() {
+        let mouse = gpui::ClickEvent::Mouse(Default::default());
+        assert_eq!(join_activation(&mouse, true), Some("mouse click"));
+        assert_eq!(join_activation(&mouse, false), None, "no pointer over the button: accessibility press");
+        assert!(join_activation(&gpui::ClickEvent::Keyboard(Default::default()), false).is_some());
+        assert_eq!(join_activation(&gpui::ClickEvent::Touch(Default::default()), true), None);
     }
 }

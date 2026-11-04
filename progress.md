@@ -37,6 +37,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - Clicking a message hit or an Activity item opens the conversation at that exact message (paging older history if needed), tinted briefly, with the search terms marked.
 - **Activity:** feed with filters (Unread, @Mentions, Tag mentions), a text filter, Mark all as read, type badges, and opening the source chat or channel. Read state is stored on the server like Teams (per-item `isread` plus the mark-all bookmark), so it survives restarts.
 - **Calendar:** Day, Work week and Week grids; event details; Open meeting chat; Join (browser for now).
+- **Meeting chats:** a Join in the header (2026-11-04): in the app for the dev meeting (which is also listed on top of Chats), in the browser for other meetings.
 - **Calls (history only):** Calls rail item with a missed-calls badge; History with All / Missed / Incoming / Outgoing, direction and duration, hover Chat. Placing calls comes with M9.
 - **Presence and notifications:** status menu, auto-Away after 5 minutes idle, native macOS notifications (needs the `.app` bundle), notification settings.
 - **Startup:** a pulsing splash until the first chat list is ready (with a timeout fallback).
@@ -116,6 +117,27 @@ These are listed in `plan.md` under "Deferred checks":
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-04: Join from a meeting chat (in-app for the dev meeting), the dev meeting in the chat list
+
+**Why:** Boss couldn't join the dev meeting from the app: Calendar Join only works for calendar events (a Meet now isn't one), and `MSTEAMS_DEBUG_OPEN=call:dev` is a dev aid that leaves after 60 s.
+
+**Code:**
+- `teams-core::csa::Chat.meeting_information.meeting_join_url` (CSA `meetingInformation`, in `docs/protocol.md`).
+- `call::meeting_join` (pure): a `19:meeting_…` chat gets a Join; in the app only for the dev meeting (thread id from `dev_meeting_file()`), otherwise the browser with `meetingJoinUrl` (tooltip "In-app join for other meetings comes with video in"); no Join without a join link. `call::DEV_MEETING_TITLE`.
+- Conversation header: Teams' purple **Join** with the camera icon on the right of meeting chats. No "meeting in progress" state: CSA has no field for it, so Join always shows.
+- Chat list: while the dev meeting file exists and the meeting isn't in the CSA sidebar (a Meet now without messages isn't), a "msteams-rework dev meeting" row goes on top of Chats (also under the Meeting chats filter).
+- Calendar: unchanged (in-app Join for the dev meeting was already there). Joining by click never auto-leaves; only the `call:dev` / `call:echo` env path does (unchanged).
+- **Join safety** (the coordinator asked for it after the unexplained join below): every in-app join logs its source (`call: join requested by meeting chat Join, mouse click` / `calendar Join, …` / `MSTEAMS_DEBUG_OPEN=call:dev`) plus our own stack frames in debug builds. `call::join_activation` accepts a mouse click only with the pointer over the button (gpui hover state), or Enter/Space on the focused button. gpui delivers an accessibility press as a synthetic mouse down/up at the button's centre with no pointer move, so that press is refused and logged (`Join ignored`). Tradeoff: VoiceOver can't press Join for now.
+- **Bug fixed:** the call screen overlay wasn't occluding, so clicks on it also reached the chat underneath. The live run showed it: the Leave click also pressed the meeting chat's Join, which sits at nearly the same spot. No second call started, because the call was still set at that moment. The overlay now uses `.occlude()`.
+- `MSTEAMS_DEBUG_CLICKS` gained `press:x,y` (down and up with no pointer move, like an accessibility press).
+- 3 new unit tests (meeting chat join URL parse, join decision, activation guard). `cargo test --workspace`: 141 pass; `cargo build -p msteams`: no new warnings.
+
+**Verified (private instance, screenshots in `target/tmp/joinui/`; local only, the picker shows Boss's windows):**
+- No call: the dev meeting row in the list (`list-1.png`); clicking it opens the chat with Join in the header (`stub-2.png`). Three repeats with joining stubbed made no join request. `press:` on Join logs `Join ignored` and doesn't join.
+- **Live, 1 approved click test** (dev meeting, alone, 25 s, ended by our leave): click row → click Join → call screen, alone in the roster (`live-4.png`) → Share → "Share content" picker (`live-6.png`) → Escape → Leave → back in the chat, which shows "Meeting ended · 25s" (`live-9.png`). Log: one `join requested by meeting chat Join, mouse click`, one `call: left`. The extra join request from the Leave click-through is the bug above.
+- **Unexplained join, before the guard:** in a setup run whose only scripted click was the dev meeting row, my instance ended up in the dev meeting (alone, under 30 s, left on SIGTERM: `call: left`). It didn't reproduce in 3 stubbed repeats, and I don't know the cause. The click-through bug can't explain it, because no call screen was up before. The log showed an accessibility client attached (`Accessibility activated`), so an external accessibility press on "Join" is possible; the new guard refuses that press, and the source log will show what triggered any future join.
+- **Not verified:** the `.occlude()` fix live (it needs another call); Browser Join for other meetings (would open the browser; logic unit-tested only); the Calendar Join path (the dev meeting isn't a calendar event).
 
 ## 2026-11-04: dev meeting file restored to a stable location; no more accidental Meet now
 
