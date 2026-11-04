@@ -16,8 +16,12 @@
 //!     probe sections-selftest <conv> <conv>   create/rename/add/reorder/delete a throwaway section
 //!     probe nss-selftest <team> <channel>   set a channel to Feed, read back, restore
 //!     probe listen [secs]      print real-time Trouter events
-//!     probe call meetnow [secs] [--audio|--tone]   join the dev Meet now (nobody invited; created once and
-//!                                 kept in target/tmp/m11-meeting.json), toggle mute, leave
+//!     probe call meetnow [secs] [--audio|--tone]   join the dev Meet now (nobody invited), toggle mute, leave;
+//!                                 its join info: $MSTEAMS_DEV_MEETING, else ~/Library/Application Support/
+//!                                 msteams-rework/dev-meeting.json (else the old target/tmp/m11-meeting.json).
+//!                                 Refuses when there is none, unless --create-new; --print-only shows the file
+//!     probe call dev-meeting-restore [--out <path>]  rebuild that file from the existing "msteams-rework dev
+//!                                 meeting" chat (read-only GETs; default path as above)
 //!     probe call meetnow [secs] --share <display|title>  also share the main display or the window whose
 //!                                 title contains <title> (M12), stop 12 s before leaving
 //!     probe call echo [secs] [--audio|--tone]      echo test call, hang up after secs (default 30, max 120)
@@ -174,7 +178,27 @@ fn main() {
             };
             let share = args.iter().position(|a| a == "--share").map(|i| args.get(i + 1).cloned().unwrap_or_default());
             let secs = args[2..].iter().find_map(|s| s.parse().ok()).unwrap_or(30);
+            let file = teams_core::calling::dev_meeting_file();
+            if args[1] == "meetnow" && args.iter().any(|a| a == "--print-only") {
+                // Which dev meeting a run would join; no network.
+                match std::fs::read_to_string(&file) {
+                    Ok(text) => println!("would rejoin the dev meeting from {}:\n{text}", file.display()),
+                    Err(e) => println!("{}: {e}", file.display()),
+                }
+                return;
+            }
+            // Boss (2026-11-04): no new Meet now meetings (each one leaves a chat). Rejoin only.
+            if args[1] == "meetnow" && !file.exists() && !args.iter().any(|a| a == "--create-new") {
+                eprintln!("error: no dev meeting file at {}; run `probe call dev-meeting-restore` to rebuild it \
+                    from the existing \"{}\" chat (or pass --create-new to create another Meet now)",
+                    file.display(), teams_core::calling::DEV_MEETING_TOPIC);
+                std::process::exit(1);
+            }
             rt.block_on(call(&args[1], secs, audio, share))
+        }
+        Some("call") if args.get(1).is_some_and(|a| a == "dev-meeting-restore") => {
+            let out = args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1));
+            rt.block_on(restore_dev_meeting(out.map_or_else(teams_core::calling::dev_meeting_path, Into::into)))
         }
         #[cfg(target_os = "macos")]
         Some("share-bench") if args.len() >= 2 => {
@@ -959,16 +983,18 @@ fn source_title(s: &ShareSource) -> String {
     s.clone()
 }
 
-/// The one dev Meet now (Boss: at most one per task): created on the first run, its join
-/// info kept in `target/tmp/m11-meeting.json` (gitignored) and rejoined on later runs.
+/// The one dev Meet now (Boss: at most one per task): its join info is kept in
+/// `calling::dev_meeting_file()` and rejoined. Creating one is only reached with `--create-new`
+/// (checked before the call starts).
 async fn dev_meeting(session: &Session, account: &teams_core::session::Account, log: &impl Fn(String)) -> Result<teams_core::calling::MeetingRef> {
     use teams_core::calling::{self, MeetingRef};
-    const PATH: &str = "target/tmp/m11-meeting.json";
+    let path = calling::dev_meeting_file();
+    let shown = path.display();
     let field = |v: &serde_json::Value, k: &str| v.get(k).and_then(|v| v.as_str()).map(str::to_string);
-    if let Ok(text) = std::fs::read_to_string(PATH) {
-        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error::Other(format!("{PATH}: {e}")))?;
-        let thread_id = field(&v, "threadId").ok_or(Error::Other(format!("{PATH}: no threadId")))?;
-        log(format!("rejoining the dev Meet now from {PATH}: {thread_id}"));
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error::Other(format!("{shown}: {e}")))?;
+        let thread_id = field(&v, "threadId").ok_or(Error::Other(format!("{shown}: no threadId")))?;
+        log(format!("rejoining the dev Meet now from {shown}: {thread_id}"));
         return Ok(MeetingRef {
             thread_id,
             tenant_id: account.tenant.clone(),
@@ -977,15 +1003,10 @@ async fn dev_meeting(session: &Session, account: &teams_core::session::Account, 
             passcode: field(&v, "passcode"),
         });
     }
-    // Boss (2026-11-04): no new Meet now meetings (each one leaves a chat). Rejoin only.
-    if std::env::var("PROBE_CREATE_DEV_MEETING").is_err() {
-        return Err(Error::Other(format!("{PATH} is missing; copy it from the dev worktree (set PROBE_CREATE_DEV_MEETING=1 to create one)")));
-    }
-    let m = calling::create_meet_now(session, "msteams-rework dev meeting").await?;
-    log(format!("MT schedulingService/create -> {} (code {}), saved to {PATH}", m.thread_id, m.meeting_code));
+    let m = calling::create_meet_now(session, calling::DEV_MEETING_TOPIC).await?;
+    log(format!("MT schedulingService/create -> {} (code {}), saved to {shown}", m.thread_id, m.meeting_code));
     let v = serde_json::json!({"threadId": m.thread_id, "joinUrl": m.join_url, "meetingCode": m.meeting_code, "passcode": m.passcode});
-    let _ = std::fs::create_dir_all("target/tmp");
-    std::fs::write(PATH, serde_json::to_string_pretty(&v).unwrap()).map_err(|e| Error::Other(e.to_string()))?;
+    write_dev_meeting(&path, &v)?;
     Ok(MeetingRef {
         thread_id: m.thread_id,
         tenant_id: account.tenant.clone(),
@@ -993,6 +1014,30 @@ async fn dev_meeting(session: &Session, account: &teams_core::session::Account, 
         meeting_code: Some(m.meeting_code),
         passcode: Some(m.passcode),
     })
+}
+
+fn write_dev_meeting(path: &std::path::Path, v: &serde_json::Value) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    std::fs::write(path, serde_json::to_string_pretty(v).unwrap()).map_err(|e| Error::Other(format!("{}: {e}", path.display())))
+}
+
+/// Rebuilds the dev meeting file from the existing meeting chat, read-only: the chatsvc
+/// conversation list (newest first) gives the thread, `GET /v1/threads/<id>` its join URL.
+async fn restore_dev_meeting(out: std::path::PathBuf) -> Result<()> {
+    use teams_core::calling;
+    let session = Session::restore(http_client())?;
+    let list = teams_core::chat::recent_conversations(&session, 200).await?;
+    let found = calling::find_meeting_threads(&list, calling::DEV_MEETING_TOPIC);
+    let thread_id = found.first().ok_or(Error::Other(format!("no \"{}\" meeting chat in the 200 most recent conversations", calling::DEV_MEETING_TOPIC)))?;
+    if found.len() > 1 {
+        println!("{} meeting chats named \"{}\"; taking the most recent: {}", found.len(), calling::DEV_MEETING_TOPIC, found.join(", "));
+    }
+    let v = calling::dev_meeting_from_thread(&teams_core::chat::thread(&session, thread_id).await?)?;
+    write_dev_meeting(&out, &v)?;
+    println!("wrote {}:\n{}", out.display(), serde_json::to_string_pretty(&v).unwrap());
+    Ok(())
 }
 
 /// Logs one event of the calling Trouter socket and applies it to the call.

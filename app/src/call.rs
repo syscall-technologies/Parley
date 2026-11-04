@@ -21,9 +21,10 @@ use crate::share_picker::{ShareCancelled, SharePicked, SharePicker};
 use teams_media::screen::{self, Source};
 
 /// The one dev test meeting (Boss's rule for M11: the only meeting we join in the app):
-/// `MSTEAMS_DEV_MEETING=<json>` as written by `probe call meetnow` (`target/tmp/m11-meeting.json`).
+/// `calling::dev_meeting_file()` (`MSTEAMS_DEV_MEETING`, else the shared file written by
+/// `probe call dev-meeting-restore`).
 pub fn dev_meeting(backend: &Backend) -> Option<teams_core::calling::MeetingRef> {
-    let path = std::env::var("MSTEAMS_DEV_MEETING").ok()?;
+    let path = teams_core::calling::dev_meeting_file();
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     let field = |k: &str| v.get(k).and_then(|v| v.as_str()).map(str::to_string);
     Some(teams_core::calling::MeetingRef {

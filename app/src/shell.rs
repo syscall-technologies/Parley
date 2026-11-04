@@ -391,7 +391,7 @@ impl Shell {
     fn join_dev_meeting(&mut self, title: SharedString, cx: &mut Context<Self>) {
         match self.backend().and_then(|b| crate::call::dev_meeting(&b)) {
             Some(m) => self.start_call(CallTarget::Meeting(m), title, cx),
-            None => self.notify_error("No dev test meeting (MSTEAMS_DEV_MEETING)", cx),
+            None => self.notify_error("No dev test meeting (run probe call dev-meeting-restore)", cx),
         }
     }
 
