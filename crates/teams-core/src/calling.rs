@@ -1,8 +1,8 @@
 //! Call signaling (NGC, M9): Meet now, joining its conversation, the echo test call,
 //! mute and leave. Requests go to epconv and then to links the server returns; the server
 //! answers by POSTing to our Trouter callback URLs (a second, calling-registered socket,
-//! see [`TROUTER`]). No media yet: the SDP offer is well formed, but nothing answers ICE.
-//! Shapes and sequences: docs/calling.md §4–§7.
+//! see [`TROUTER`]). Media (ICE, DTLS-SRTP) is `teams-media` (M10), which supplies the
+//! offer's ICE credentials and fingerprint. Shapes and sequences: docs/calling.md §4–§7.
 
 use std::net::{IpAddr, UdpSocket};
 
@@ -624,8 +624,8 @@ pub fn media_leg_id() -> String {
     uuid_v4().replace('-', "").to_uppercase()
 }
 
-/// SHA-256 fingerprint (`AA:BB:…`) of a freshly generated self-signed DTLS certificate.
-/// M10's media stack will own the real certificate; nothing completes DTLS yet.
+/// SHA-256 fingerprint (`AA:BB:…`) of a freshly generated self-signed DTLS certificate,
+/// for an offer without a media stack. With media, `teams-media` owns the certificate.
 pub fn dtls_fingerprint() -> Result<String> {
     let cert = rcgen::generate_simple_self_signed(vec!["msteams-rework".to_string()]).map_err(|e| Error::Other(e.to_string()))?;
     Ok(fingerprint(cert.cert.der()))
@@ -650,12 +650,14 @@ pub struct OfferParams {
     pub ufrag: String,
     pub pwd: String,
     pub fingerprint: String,
+    /// Our audio SSRC (mid 0's `x-ssrc-range`), the one the media stack sends with.
+    pub audio_ssrc: u32,
 }
 
 impl OfferParams {
     /// Fresh ICE credentials (4 and 24 characters, like the browser's).
     pub fn new(ip: IpAddr, port: u16, fingerprint: String) -> Self {
-        Self { ip, port, ufrag: ice_chars(4), pwd: ice_chars(24), fingerprint }
+        Self { ip, port, ufrag: ice_chars(4), pwd: ice_chars(24), fingerprint, audio_ssrc: rand::random() }
     }
 }
 
@@ -681,7 +683,7 @@ pub fn offer_sdp(p: &OfferParams) -> String {
         )
     };
     // mid 0: audio, the only line with a candidate.
-    let ssrc: u32 = rand::random();
+    let ssrc = p.audio_ssrc;
     s += &format!("m=audio {port} RTP/SAVP 111 9 0 8 13 126\r\nc=IN IP4 {ip}\r\na=x-signaling-fb:* x-message app recv:dsh\r\na=x-ssrc-range:{ssrc}-{ssrc}\r\n");
     s += "a=rtpmap:111 opus/48000/2\r\na=rtpmap:9 G722/8000\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:8 PCMA/8000\r\na=rtpmap:13 CN/8000\r\na=rtpmap:126 telephone-event/8000\r\n";
     s += &format!("a=fmtp:111 minptime=10;useinbandfec=1\r\na=rtcp:{port}\r\na=rtcp-fb:111 transport-cc\r\n");
@@ -973,6 +975,7 @@ mod tests {
         assert_eq!(sdp_candidates(&sdp).len(), 1);
         assert!(sdp.contains(" udp 2122194687 192.168.1.14 60469 typ host"));
         assert!(sdp.contains("m=audio 60469 RTP/SAVP "));
+        assert!(sdp.contains(&format!("a=x-ssrc-range:{0}-{0}\r\n", p.audio_ssrc)));
         assert!(sdp.contains("m=x-data 60469 RTP/SAVP 127 126\r\n"));
         assert_eq!(sdp.matches("a=label:applicationsharing-video").count(), 1);
         assert_eq!(sdp.matches("a=recvonly").count(), 4);

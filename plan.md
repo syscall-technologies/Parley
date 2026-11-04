@@ -199,10 +199,12 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
 - Done: `teams-core::calling` + `probe call meetnow|echo`, on a separate calling Trouter socket registered as `SkypeSpacesWeb` (values from the startup netlog). Verified live, alone: Meet now create, epconv, join with our MS-SDP offer, `call/acceptance` (MP answer, acked in the Trouter reply), mute/unmute, keepalive, leave; the echo test call. The MP keeps a media-less call for at least 120 s.
 - **Not met: the roster.** Without media the server never lists us (`getAllParticipants` empty, no `rosterUpdate`, no evt 115); in the web capture the roster arrives once ICE+DTLS connect. Coordinator decision: verify it in M10. Admit and hand/reactions are not wired yet (bodies known, `docs/calling.md` §5f/§6e). See `docs/calling.md` §12.
 
-- [ ] **M10 Media transport**
+- [ ] **M10 Media transport** (step 1 done 2026-11-04: media up, in the roster)
 - ICE, SDES and DTLS SRTP, RTP and RTCP, including Microsoft's extensions.
 - Evaluate `str0m` (sans-IO WebRTC in Rust) and extend it, or build on the `webrtc-rs` components.
 - Verify (carried over from M9): after ICE+DTLS connect, our endpoint appears in the Meet now roster (`rosterUpdate`, evt 115, `getAllParticipants`). TURN credentials come from `GET /trap/tokens` (`docs/calling.md` §7).
+- **Step 1 done:** new crate `teams-media` (str0m 0.25, `aws-lc-rs`, Direct API, own thread). The M9 MS-SDP offer carries str0m's ICE credentials and DTLS fingerprint; the MP's answer is parsed by `msdp` and applied directly. Verified live (4 runs, alone): ICE in 40–70 ms from our LAN host candidate, DTLS 1.2 (the MP's certificate is ECDSA, so no `openssl`), our endpoint `in call` in `rosterUpdate`, evt 115, Opus silence out, and the echo bot's audio in (about 1.1–1.4 k RTP packets per 30–40 s). About 1.9 % of a core for the whole probe in release. `getAllParticipants` stays empty, so the roster comes from `rosterUpdate`. See `docs/calling.md` §13.
+- **Left for M10:** TURN fallback (TRAP + UDP 3478 / TCP and TLS 443) and ICE-TCP for UDP-blocked networks; the data channel and MCP `syn` (not needed for the roster); declaring the video receive streams.
 
 - [ ] **M11 Audio and video in**
 - Audio: Opus through `cpal`, with echo cancellation.

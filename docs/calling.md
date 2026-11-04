@@ -1,6 +1,6 @@
 # Calling and meetings: protocol notes (M8 recon)
 
-Status (2026-11-04): **signaling verified on the wire** from Boss's four captures: HTTP requests (§5d–5f), Trouter callbacks (§4, §5g), our offer and the MP's answer (§7). The calling Trouter **registration** and **TRAP** come from the startup netlog (§4, §7 "ICE / TURN"). **M9: our own client signals a Meet now and the echo test call live** (§12); it is not in the roster until media connects. Still not seen: the data-channel (MCP) content. Sections still marked **[capture]** are static-only.
+Status (2026-11-04): **signaling verified on the wire** from Boss's four captures: HTTP requests (§5d–5f), Trouter callbacks (§4, §5g), our offer and the MP's answer (§7). The calling Trouter **registration** and **TRAP** come from the startup netlog (§4, §7 "ICE / TURN"). **M9: our own client signals a Meet now and the echo test call live** (§12). **M10: our media connects (ICE + DTLS-SRTP with str0m) and we appear in the roster; the echo bot's audio is received** (§13). Still not seen: the data-channel (MCP) content. Sections still marked **[capture]** are static-only.
 
 Wire sources (2026-11-04, gitignored `captures/`, Chrome "sanitized" HARs: `Authorization` and `Cookie` headers are stripped, `X-Skypetoken` is kept):
 - `call-a-meetnow.har`: Meet now alone, mute/unmute, camera about 5 s, raise/lower hand, one reaction, leave.
@@ -541,6 +541,13 @@ M10 spike order:
 5. Opus both ways; H.264 send and receive, including screenshare.
 6. Measure CPU and latency on macOS.
 
+**Library risks, as verified in M10 (§13):**
+- **DTLS certificate type: ECDSA, verified.** dimpl (str0m's default DTLS, on the `aws-lc-rs` backend we use) has no RSA, and it completed the handshake with three different MPs. So the MP's certificate is ECDSA and we do not need the `openssl` feature. The MP negotiated DTLS 1.2.
+- **ICE-TCP active (RFC 4571), str0m #699** ("Incoming DTLS data is not being consumed", OpenSSL backend): not exercised; UDP to the MP worked on the first try every time.
+- **SSRCs not tied to a stream (#1090):** we declare the audio streams with the Direct API (`expect_stream_rx` for the answer's `x-ssrc-range`), which is how the echo bot's audio got through. Video (100-SSRC ranges per line) is not declared yet.
+- **turn-client-proto:** not used yet (host candidate only). When TURN is added, pin `>= 0.7.3`, and take the TCP ChannelData padding fix (#116, merged, unreleased) from git for TCP/TLS 443.
+- Later, not checked: low-fps screenshare reorder stall (#1033), RED across reinviteless updates (PR #1122), BWE recovery (#1104).
+
 Sources: crates.io pages for `str0m`, `dimpl`, `is`, `rtc`, `webrtc`, `turn-client-proto`; github.com/algesten/str0m, github.com/webrtc-rs/rtc, webrtc.rs/blog/2026/01/31/async-friendly-webrtc-architecture.html, github.com/firezone/firezone (rust/), github.com/ystreet/turn-proto.
 
 ## 10. Open questions (status after the 2026-11-04 captures a–d)
@@ -556,7 +563,7 @@ Sources: crates.io pages for `str0m`, `dimpl`, `is`, `rtc`, `webrtc`, `turn-clie
 10. **Acks and keepalive: confirmed.** `callAcceptanceAcknowledgement` is the Trouter **reply body**; there is no `mediaAnswer`/`mediaAcknowledgement` for a meeting join; `callKeepAliveInterval` is 2700 s (§5g).
 11. **1:1 call to a person:** probably epconv + `/add` like the test call. **Not verified.**
 
-12. **Roster without media: answered by M9 (live).** The server does not list us until media connects (§12). Moved to M10's verify.
+12. **Roster without media: answered by M9 (live).** The server does not list us until media connects (§12). **Answered by M10 (live):** once ICE+DTLS connect, `rosterUpdate` lists our endpoint `in call` within 0.1–1.5 s (§13). The data channel is not needed for that.
 
 ### Next capture (only if needed)
 The registrar POST and TRAP are answered by `startup-netlog.json`. Nothing else is needed for M9/M10 except the MCP content, which cannot be captured this way.
@@ -636,6 +643,37 @@ Observed sequence (`probe call meetnow 30`, times from start):
 - The callbacks reach the calling socket we registered; the chat socket is not involved. The broker `subscribe` long-poll was kept running; it never carried a message.
 - **Not done by us:** the thread `PUT`s (topic, meeting, alerts), presence `InACall`, `updateEndpointMetadata`, `updateParticipantProperties` (aiVoiceConsent) that the web client sends after joining; joining real scheduled meetings; incoming calls.
 - Side effect: each Meet now run leaves a "msteams-rework probe" meeting chat in the chat list (as Meet now does in Teams).
+
+## 13. M10: media transport, live (2026-11-04)
+Code: `crates/teams-media` (new): `msdp` (pure, unit-tested: the MP's MS-SDP answer → ICE credentials, fingerprint, setup, standard candidates, per-line PTs by codec name, `x-ssrc-range`, `x-source-streamid`) and `Media` (str0m 0.25, `aws-lc-rs` backend, RTP mode, on its own thread with our host-candidate UDP socket). `probe call meetnow|echo` now starts it on `call/acceptance`.
+
+**How the SDP is translated:** our offer is still the M9 MS-SDP builder (`calling::offer_sdp`), which the server accepts as is. It carries str0m's ICE ufrag/pwd, str0m's DTLS fingerprint and the audio SSRC we send with. str0m never sees SDP: the answer is parsed by `msdp::parse_answer` and applied through str0m's **Direct API**:
+- `set_remote_ice_credentials`, `set_remote_fingerprint`, ICE controlling (we are the offerer), `start_dtls(active)` because the MP answers `setup:passive`.
+- The MP's candidates as standard ones: `UDP` → `udp`, `tcp-pass` → `tcp … tcptype passive`, `MTURNID <id>` dropped. Only UDP candidates of our address family are added.
+- Audio: `declare_media("0")`, `declare_stream_tx(<our offer's SSRC>)`, `expect_stream_rx` for the answer's `x-ssrc-range` (1000). The extension ids are the offer's (2 abs-send-time, 3 transport-cc, 4 mid). Opus is PT 111 on both sides. Other PTs (CN 120, telephone-event 101, H.264 107…) are only parsed, matched by codec name.
+- We send one 20 ms Opus silence frame (`F8 FF FE`) every 20 ms from DTLS-up. No real audio is sent. The data channel is not opened.
+
+Observed (`probe call meetnow 30`, run 1, times from start):
+```
+ 3.15 POST conversationController (join + offer)        → 200
+ 3.52 ⇐ call/acceptance: MP answer; candidates UDP 3478 + tcp-pass 3478 (v4, v6); media started
+ 3.52 ICE Checking
+ 3.58 ICE Completed                                      (+0.06 s)
+ 3.69 Connected (ICE + DTLS), DTLS 1.2, MP 52.115.x.x:3478 (+0.17 s after acceptance)
+ 5.23 ⇐ rosterUpdate: 1 participant, our endpoint "in call"
+ 5.28 ⇐ root evt 115 ACTIVE_CALL_STARTED (this call)
+ 9.20 ⇐ rosterUpdate: our endpoint "muted"  (after our updateEndpointState)
+13.20 ⇐ rosterUpdate: "unmuted"
+16.27 POST getAllParticipants → {"participants":[]}   (still empty, see below)
+33.22 POST leave → 204, ⇐ call/end code 0, evt 116
+```
+- **Verified (4 runs: 2 Meet now, 2 echo test calls, each alone, under 1 min, always left):** ICE connects to the MP's public relay address from our LAN host candidate through home NAT, in 40–70 ms. The MP sees us as peer-reflexive; our host candidate alone is enough. DTLS 1.2 with dimpl (so the MP's certificate is ECDSA) completes 100–220 ms after the answer. SRTP works both ways: the MP sends RTCP and the echo bot's audio, and accepts ours. The MP's port was 3478 in two runs and 3480 in two.
+- **Roster:** our endpoint shows up in `rosterUpdate` `in call` 0.1–1.5 s after DTLS, and mute/unmute show in the roster. evt 115 came in 3 of 4 runs (not in the last echo run). **`POST getAllParticipants` stays `{"participants":[]}` even while we are in the roster**, so it is not a roster source for small meetings (probably large-meeting paging). The roster comes from `rosterUpdate`.
+- **Echo test call:** the bot (`28:cf28…`) joins the roster `in call` about 1.9 s after our media is up. It sends audio back on SSRC 1000 / PT 111: **1147–1413 RTP packets, 80–89 KB of payload, in 30–40 s** (not played back). Its `/add` POST took 8.5 s while our media was still down (run 2; M9 saw 8.8 s), and **1.33 s when media was started on `call/acceptance` in parallel** (run 3). So the add waits for our media.
+- Packets: about 25 packets/s out (Opus silence and RTCP/STUN) and 5/s in (RTCP/STUN) when alone. With the echo bot, 40–50/s in.
+- **CPU (whole probe process including Trouter, HTTP and TLS, `/usr/bin/time -l`):** release build, Meet now (run 4): 0.24 s user + 0.56 s sys over 41.8 s wall = **1.9 % of one core**, 25 MB max RSS. Debug build, echo call with incoming audio (run 3): 0.96 + 0.65 s over 36.4 s = 4.4 %, 31 MB. Most of it is system time: the media thread wakes at least every 20 ms (the silence frames) and every 1–50 ms on socket timeouts.
+- **Data channel / MCP: not needed** for the roster or admission (Meet now with no lobby); not opened, so the MCP payloads are still unseen.
+- **Not done:** TURN (TRAP, UDP 3478 / TCP+TLS 443) and ICE-TCP; receiving video; a real audio source; the data channel and MCP `syn`. The direct UDP path never failed, so the fallback was not needed to pass. Networks that block UDP will need it.
 
 ## How to refetch the bundles (tooling, gitignored)
 1. Read the current `runtime-<hash>.js` URL from `https://teams.cloud.microsoft/v2/` (unauthenticated GET).
