@@ -35,9 +35,15 @@ impl EventEmitter<ShareCancelled> for SharePicker {}
 impl SharePicker {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
+            // Dev aid for automated share runs: `MSTEAMS_DEBUG_SHARE_ONLY=<title>` lists that
+            // source alone (the synthetic test window), so a click can never pick anything else.
+            let only = std::env::var("MSTEAMS_DEBUG_SHARE_ONLY").ok();
             let sources = cx
                 .background_executor()
-                .spawn(async { screen::sources().map(|s| s.into_iter().filter(|s| s.pid != std::process::id() as i32).collect::<Vec<_>>()) })
+                .spawn(async move {
+                    let keep = |s: &Source| s.pid != std::process::id() as i32 && only.as_ref().is_none_or(|t| &s.title == t);
+                    screen::sources().map(|s| s.into_iter().filter(keep).collect::<Vec<_>>())
+                })
                 .await;
             let list = sources.as_ref().ok().cloned().unwrap_or_default();
             if this.update(cx, |p, cx| {
@@ -56,6 +62,7 @@ impl SharePicker {
             });
         })
         .detach();
+        drop_thumbnails_on_release(cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Self { focus, sources: None, thumbs: Vec::new() }
@@ -116,6 +123,13 @@ impl SharePicker {
                 .into_any_element()
         })
     }
+}
+
+/// gpui keeps a `RenderImage` in the window's GPU atlas until it is dropped from there by hand
+/// (its image cache does that for files, not for raw images): about 8 MB per opening that
+/// stayed after the call (measured), so the thumbnails go with the picker.
+fn drop_thumbnails_on_release(cx: &mut Context<SharePicker>) {
+    cx.on_release(|picker, cx| picker.thumbs.drain(..).flatten().for_each(|t| cx.drop_image(t, None))).detach();
 }
 
 /// gpui's `RenderImage` holds BGRA, which is what SCK gives us.
@@ -198,5 +212,44 @@ impl Render for SharePicker {
             }))
             .on_click(cx.listener(|_, _, _, cx| cx.emit(ShareCancelled)))
             .child(panel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Host {
+        picker: Option<gpui::Entity<SharePicker>>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().children(self.picker.clone())
+        }
+    }
+
+    /// A closed picker leaves none of its thumbnails in the GPU atlas.
+    #[test]
+    fn thumbnails_leave_the_atlas_with_the_picker() {
+        let mut app = gpui::TestAppContext::single();
+        let thumb = render_image(screen::Thumbnail { width: 4, height: 2, bgra: vec![0x80; 32] }).unwrap();
+        let source = Source { kind: SourceKind::Window, id: 1, title: "test".into(), app: "app".into(), pid: 1, frame: (0., 0., 4., 2.) };
+        let (host, cx) = app.add_window_view(|_, cx| {
+            let thumbs = vec![Some(thumb.clone())];
+            let picker = cx.new(|cx| {
+                drop_thumbnails_on_release(cx);
+                SharePicker { focus: cx.focus_handle(), sources: Some(Ok(vec![source])), thumbs }
+            });
+            Host { picker: Some(picker) }
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&thumb)), "drawn: in the atlas");
+        host.update(cx, |host, cx| {
+            host.picker = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(!cx.update(|window, _| window.has_image_atlas_entry(&thumb)));
     }
 }
