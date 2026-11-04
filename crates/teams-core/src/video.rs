@@ -95,34 +95,6 @@ pub async fn send_request(session: &Session, call: &Call, r: &Request, stream_ms
     post(session, &call.chain_id, url, &source_request_body(&r.mid, next_sequence(), source, stream_msid, fmt_params(r.max_fs, r.fps))).await
 }
 
-/// The older form of the same request (the web client's path when
-/// `useApplyChannelParametersForSourceRequests` is off): POST `callAcceptance.links
-/// .controlVideoStreaming`, `fmtParams` as an fmtp string, `control` start or stop.
-pub fn legacy_request_body(seq: u32, source: i64, stream_msid: u32, max_fs: u32, fps: u32) -> Value {
-    let f = &fmt_params(max_fs, fps)[0];
-    let fmt = format!("max-fs={};max-mbps={};max-fps={}", f["max-fs"], f["max-mbps"], f["max-fps"]);
-    let control = if source < 0 { "stop" } else { "start" };
-    json!({"controlVideoStreaming": {"sequenceNumber": seq, "globalTimeStamp": global_timestamp(),
-        "controlInfo": [{"control": control, "sourceId": source, "streamMsid": stream_msid, "fmtParams": fmt}]}})
-}
-
-/// `Date.toString()`-like, which the web client sends; the MP is not known to read it.
-fn global_timestamp() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    secs.to_string()
-}
-
-/// POSTs `r` in the older form to `callAcceptance.links.controlVideoStreaming`.
-pub async fn send_legacy_request(session: &Session, call: &Call, r: &Request, stream_msid: u32) -> Result<Value> {
-    let url = call
-        .acceptance
-        .as_ref()
-        .and_then(|a| a.links.get("controlVideoStreaming")?.as_str())
-        .ok_or(Error::Other("call: no controlVideoStreaming link".into()))?;
-    let source = r.source.map_or(-1, i64::from);
-    post(session, &call.chain_id, url, &legacy_request_body(next_sequence(), source, stream_msid, r.max_fs, r.fps)).await
-}
-
 /// What the call screen wants to see: a source and the size it is drawn at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Want {

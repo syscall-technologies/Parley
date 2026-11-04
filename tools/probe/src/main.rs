@@ -944,13 +944,12 @@ impl Watch {
         }
     }
 
-    /// MCP `sr` while it works, else (or with PROBE_SR=http|legacy) the HTTP forms.
+    /// MCP `sr` while it works, else (or with PROBE_SR=http) the HTTP form.
     async fn send(&self, session: &Session, call: &teams_core::calling::Call, media: Option<&teams_media::Running>, requests: Vec<teams_core::video::Request>, log: &impl Fn(String)) {
         let how = std::env::var("PROBE_SR").unwrap_or_default();
         for r in requests {
             let Some(&msid) = self.stream_ids.get(&r.mid) else { continue };
             let sent = match (how.as_str(), media) {
-                ("legacy", _) => teams_core::video::send_legacy_request(session, call, &r, msid).await.map(|v| v.to_string()),
                 ("", Some(m)) if !self.http => {
                     m.send_mcp(teams_core::video::sr_message(&r, msid));
                     Ok("(MCP sr)".into())
