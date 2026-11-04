@@ -160,7 +160,7 @@ impl Shared {
         let rate = &self.controls.rate;
         let fps = rate.fps.load(Ordering::Relaxed).clamp(share::MIN_FPS, camera::MAX_FPS);
         let keyframe = rate.keyframe.load(Ordering::Relaxed);
-        if max_fs == 0 || !share::frame_due(st.last_encode.map(|t| now - t), true, fps, keyframe) {
+        if max_fs == 0 || !camera::frame_due(st.last_encode.map(|t| now - t), fps, keyframe) {
             return;
         }
         // The camera's real size (the preset is a wish), scaled down to what the MP asked for.

@@ -3,7 +3,7 @@
 //! the synthetic test pattern. Like the web client, nothing is encoded until the MP asks: it
 //! asks once someone watches, for the size their tile needs (360p for two tiles), and drops
 //! frames larger than that. The capture and the encoder are in `webcam`; the media thread sends
-//! on mid 1. docs/calling.md §16.
+//! on mid 1. docs/calling.md §17.
 
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
@@ -160,6 +160,13 @@ pub fn fps_for(bitrate: u32) -> u32 {
     if bitrate < LOW_BITRATE { MAX_FPS / 2 } else { MAX_FPS }
 }
 
+/// Whether to encode a captured frame `since` the last encode, at a target of `fps`. A quarter
+/// frame of slack: a 30 fps camera delivers frames 33 ms apart give or take a few, and the
+/// share's 2 ms slack dropped every one that came early (19 fps sent from 30 captured, live).
+pub fn frame_due(since: Option<Duration>, fps: u32, keyframe: bool) -> bool {
+    since.is_none_or(|s| keyframe || s >= Duration::from_secs(1) * 3 / (fps.clamp(1, MAX_FPS) * 4))
+}
+
 /// Downscales an NV12 frame (luma `y`, interleaved chroma `uv`, with their row strides) to
 /// `out_w`×`out_h` BGRA, mirrored left to right, by nearest sample. BT.709 limited range, what
 /// cameras and our synthetic source deliver.
@@ -302,6 +309,19 @@ mod tests {
         // A request without caps lifts them again.
         a.on_request(&[Layer::default()]);
         assert_eq!(a.target(), share::Target { bitrate: MAX_BITRATE, fps: 30 });
+    }
+
+    #[test]
+    fn camera_frames_at_the_target_rate() {
+        let ms = Duration::from_millis;
+        assert!(frame_due(None, 30, false));
+        // 30 fps from a 30 fps camera, frames a little early or late: every one goes.
+        assert!(frame_due(Some(ms(31)), 30, false));
+        assert!(frame_due(Some(ms(26)), 30, false));
+        // 15 fps from 30: every other one.
+        assert!(!frame_due(Some(ms(33)), 15, false));
+        assert!(frame_due(Some(ms(66)), 15, false));
+        assert!(frame_due(Some(ms(1)), 15, true), "a keyframe goes at once");
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! standard SDP is exchanged with str0m. Audio (M11, [`audio`]): Opus both ways, a jitter
 //! buffer and the devices through cpal. Screen sharing (M12): [`screen`] captures and encodes,
 //! this thread packetizes ([`h264`]) and adapts ([`share`]) on mid 11. Our camera: [`webcam`]
-//! captures and encodes, [`camera`] adapts, mid 1. docs/calling.md §7, §9, §13–§16.
+//! captures and encodes, [`camera`] adapts, mid 1. docs/calling.md §7, §9, §13–§17.
 
 pub mod audio;
 pub mod camera;
@@ -235,7 +235,7 @@ impl Media {
             log::warn!("media: camera unavailable, mid {CAMERA_MID} answers {:?}", answer.line(CAMERA_MID).map(|l| &l.codecs));
         }
         api.declare_media(CAMERA_MID.into(), MediaKind::Video);
-        // One simulcast layer, RID "1": the MP addresses mid 1's layers by RID (§16).
+        // One simulcast layer, RID "1": the MP addresses mid 1's layers by RID (§17).
         let tx = api.declare_stream_tx(self.camera_ssrc.0.into(), Some(self.camera_ssrc.1.into()), CAMERA_MID.into(), Some(CAMERA_RID.into()));
         tx.set_rtx_cache(1024, Duration::from_secs(3), None);
         self.socket.set_read_timeout(Some(Duration::from_millis(1))).map_err(|e| e.to_string())?;

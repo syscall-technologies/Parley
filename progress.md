@@ -119,6 +119,23 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-04: camera out: our webcam on mid 1, Camera button, self-preview
+
+**What:** our camera in calls (branch `camout`). Signaling as captured (applyChannelParameters `maxVideoSendCapabilities` + updateMediaDescriptions mid 1 `sendrecv`/`main-video`, tag `v_N`; off = mid 1 `recvonly`); AVFoundation capture (NV12 720p, device from Settings → Devices → Camera) or `MSTEAMS_DEBUG_CAMERA=synthetic` (colour bars + moving box); VideoToolbox H.264 with the share's settings; one RTP clock for mid 1 per call; the call bar's Camera button (joins off) and a mirrored self-preview in our tile from the captured frames. Code: `teams-media` `camera.rs`, `webcam.rs`; `calling::Call::start_camera/stop_camera`, `control_video_streaming`; `app/src/self_view.rs`; `probe call meetnow --camera N`. Details: `docs/calling.md` §17, `docs/protocol.md`.
+
+**Found (the reason nobody saw our camera at first):** the MP forwards a camera only after a viewer subscribes, and then tells the sender what to send over the `call/controlVideoStreaming` callback (`max-fs`, `max-fps`, `max-br`, `rid=1`, `KeyFrame`). Frames bigger than `max-fs` are dropped, and mid 1's layers are matched by RID, so we send RID "1" and encode only after a request, at the requested size (360p for two tiles, 180p in a strip, 720p for one big tile), like the web client, which encodes 0 frames while alone.
+
+**Verified live (dev meeting, synthetic camera, every call under 2 min and left):**
+- Roster: our `video` stream (sourceId 202/415) flips `sendrecv` ↔ `recvonly` with each toggle; 3 on → off cycles in one call (probe), all requests 200/202.
+- Joint runs with videoin: its probe decoded our camera 640×360 then 1280×720, 775 frames in 40 s, 0 lost; its app showed our tile (strip 320×180, gallery 640×360). Requests followed live (240 → 920 → 3600 macroblocks); 5 PLI/FIR answered with keyframes.
+- MP RR before the RID change: highest sequence number followed our stream across 3 camera-ons, 0 lost. After it the MP sends no RR for our camera SSRC (it doesn't know that SSRC from the offer, like the browser's), so delivery is checked on the viewer.
+- App (debug, private instance, synthetic): Camera button on → our tile shows the mirrored bars (`target/tmp/shots/camera-on2.png`); leave/SIGTERM went through the existing teardown (`call: left`).
+- Real webcam (Boss's go-ahead): the app opened "FaceTime HD Camera" for 9 s and turned it off again, then left. No prompt (access already granted) and no viewer, so nothing was encoded. **Not verified:** the real-camera preview picture, and that the green light goes out (the code stops the session synchronously); Boss to check.
+
+**Measured:** release probe, 720p synthetic camera on ~66 of 100 s (before request gating, so encoding all the time): 5.6 s user + 4.6 s sys over 112 s = **9 % of one core** for the whole process (12–15 % in `ps` while the camera is on), 52 MB max RSS. Debug app with the synthetic camera at 360p: 26 % CPU and 278 MB by its own resource bar (265 MB before camera-on). The synthetic generator is part of that; a real camera's capture runs in the system.
+
+**Not done / open:** one layer only (no simulcast); no data channel (videoin's MCP would carry `vdclc`); the `sequence-number` counter should become videoin's shared `teams_core::video::next_sequence` at the merge; presence while on camera; mid 1 `declare_media` will also be wanted by videoin's receive side (merge in `Media::start`). Release builds read the real Keychain, so a rebuilt release probe waits on a Keychain prompt; use the debug probe for live runs.
+
 ## 2026-11-04: fix: a second screen share in the same call showed no picture
 
 Boss: share, Stop sharing, share again. We showed "You're sharing", but the official client showed a spinner, then a dark stage. Details: docs/calling.md §15 "Signaling", item 4.
