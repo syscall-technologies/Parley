@@ -119,6 +119,15 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-04: fix: a second screen share in the same call showed no picture
+
+Boss: share, Stop sharing, share again. We showed "You're sharing", but the official client showed a spinner, then a dark stage. Details: docs/calling.md §15 "Signaling", item 4.
+- **Cause:** each share restarted mid 11's RTP sequence number and timestamp at random on the same SSRC and SRTP context. Whenever the new number fell behind the last share's, the MP dropped the whole share (its RR kept the old highest sequence number and it sent no PLI). The bug predates the callmem change and hit about half of the re-shares. Reproduced live with the probe: share 2 restarted at seq ≈10094 after share 1 ended at 33465, and the RR stayed at 33465 throughout; share 3 landed ahead by luck and worked.
+- **Fix (`teams-media`):** `share::RtpClock` lives for the whole call on the media thread, so every share continues the sequence numbers (extended, so the SRTP rollover counter follows) and the 90 kHz timestamps. `Sharing` no longer has its own. Unit test `every_share_continues_the_rtp_numbering` (rollover, an 8 s pause, no step back). The signaling (`sequenceNumber` 1, `ss_<N>`) was already right and is unchanged.
+- **Diagnostics:** `ShareStats` gains `remote_seq` (the MP's RR highest sequence number) and `last_seq`; the probe prints `RR yes (seq <remote> of <ours>)`. `probe call meetnow <secs> --share <title> --shares N`: N stop→start cycles, with an 8 s pause after each.
+- **Verified (probe, dev meeting, alone, synthetic window only, after the fix):** 3 shares in one call, each with RR tracking our sequence numbers (2187→3228, 3330→3725, 3920→4376), 0 lost, and NACKs answered on shares 2 and 3. All signaling calls returned ok. `cargo test --workspace` and `cargo build -p msteams` pass with no new warnings.
+- **Not verified:** the app itself was not run (it uses the same `Running::start_share`/`stop_share` and `Call` code as the probe). The picture on the official client is still to be checked by Boss: share → stop → share → stop → share from the app. The "sharing" state is unchanged: it shows once the signaling succeeds, not once the MP reports packets, and stopping still tears down the capture, mid 11 and the UI.
+
 ## 2026-11-04: memory after a call: share picker thumbnails leaked GPU memory (fixed); no per-call growth
 
 **Why:** Boss saw 288 MB during a call with sharing and 271 MB after leaving (120–160 MB idle before).

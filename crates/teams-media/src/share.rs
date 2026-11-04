@@ -87,6 +87,39 @@ pub struct Encoded {
     pub at: Instant,
 }
 
+/// Our RTP numbering on the sharing SSRC, one for the whole call: each share continues the
+/// previous one's sequence numbers and timestamps (as a browser's sender does). A share that
+/// restarted them at random was dropped by the MP whenever they fell behind the last share's:
+/// its RR kept the old highest sequence number and the viewers saw no picture.
+#[derive(Debug)]
+pub struct RtpClock {
+    seq: u64,
+    ts_base: u32,
+    started: Instant,
+}
+
+impl RtpClock {
+    pub fn new(seq: u16, ts_base: u32, started: Instant) -> Self {
+        Self { seq: seq as u64, ts_base, started }
+    }
+
+    /// The 90 kHz timestamp of a frame captured at `at`.
+    pub fn timestamp(&self, at: Instant) -> u32 {
+        self.ts_base.wrapping_add((at.saturating_duration_since(self.started).as_micros() * 9 / 100) as u32)
+    }
+
+    /// The next sequence number (extended, so the SRTP rollover counter follows).
+    pub fn next_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq - 1
+    }
+
+    /// The last sequence number handed out.
+    pub fn last_seq(&self) -> u64 {
+        self.seq.saturating_sub(1)
+    }
+}
+
 /// Lives on the media thread, fed by str0m's events.
 #[derive(Debug)]
 pub struct Adapter {
@@ -224,6 +257,24 @@ pub fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_share_continues_the_rtp_numbering() {
+        let t0 = Instant::now();
+        let mut rtp = RtpClock::new(65_534, u32::MAX - 899, t0);
+        // Share 1: three packets, the sequence number rolls over into the next ROC.
+        let first: Vec<u64> = (0..3).map(|_| rtp.next_seq()).collect();
+        assert_eq!(first, [65_534, 65_535, 65_536]);
+        let ts1 = rtp.timestamp(t0 + Duration::from_millis(20));
+        assert_eq!(ts1, 900);
+        // Stop, 8 s pause, share 2: same clock, so both only move forward.
+        assert_eq!(rtp.next_seq(), 65_537);
+        assert_eq!(rtp.last_seq(), 65_537);
+        let ts2 = rtp.timestamp(t0 + Duration::from_millis(8_020));
+        assert_eq!(ts2.wrapping_sub(ts1), 8 * 90_000);
+        // A frame stamped before the clock started does not go back.
+        assert_eq!(rtp.timestamp(t0 - Duration::from_millis(5)), u32::MAX - 899);
+    }
 
     #[test]
     fn bitrate_follows_the_lower_estimate() {

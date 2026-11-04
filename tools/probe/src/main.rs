@@ -25,7 +25,8 @@
 //!     probe call meetnow [secs] --share <display|title> [--res 1080p|1440p|native] [--fps 15|30|60]
 //!                                 also share the main display or the window whose title contains <title>
 //!                                 (M12), stop 12 s before leaving; --res/--fps raise the caps (default
-//!                                 1080p, 30 fps, like Teams); secs must come before them
+//!                                 1080p, 30 fps, like Teams); secs must come before them; --shares N
+//!                                 shares N times with an 8 s pause after each (stop → start cycles)
 //!     probe call echo [secs] [--audio|--tone]      echo test call, hang up after secs (default 30, max 120)
 //!     probe share-bench <display|title> [secs] [--bitrate bps] [--ramp] [--dump file.h264] [--res ..] [--fps ..]
 //!                                 capture + encode + packetize locally, no network (M12 CPU/energy
@@ -199,7 +200,7 @@ fn main() {
                     file.display(), teams_core::calling::DEV_MEETING_TOPIC);
                 std::process::exit(1);
             }
-            rt.block_on(call(&args[1], secs, audio, share.map(|s| (s, share_quality(&args)))))
+            rt.block_on(call(&args[1], secs, audio, share.map(|s| (s, share_quality(&args), share_count(&args)))))
         }
         Some("call") if args.get(1).is_some_and(|a| a == "dev-meeting-restore") => {
             let out = args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1));
@@ -591,7 +592,7 @@ async fn presence_cmd(set: Option<&str>) -> Result<()> {
 
 /// A live call (M9 signaling, M10 media: ICE + DTLS-SRTP, Opus silence out): logs the
 /// sequence with timings. Always leaves, also on errors, Ctrl-C and timeout.
-async fn call(kind: &str, secs: u64, audio: teams_media::audio::AudioConfig, share: Option<(String, teams_media::share::Quality)>) -> Result<()> {
+async fn call(kind: &str, secs: u64, audio: teams_media::audio::AudioConfig, share: Option<(String, teams_media::share::Quality, u64)>) -> Result<()> {
     use std::sync::Arc;
     use std::time::Duration;
     use teams_core::calling::{self, Call, Me, OfferParams};
@@ -649,7 +650,7 @@ async fn call(kind: &str, secs: u64, audio: teams_media::audio::AudioConfig, sha
     let mut media = Some(media);
     let mut running = None;
     let share = match share {
-        Some((target, quality)) => Some((share_source(&target)?, quality)),
+        Some((target, quality, n)) => Some((share_source(&target)?, quality, n)),
         None => None,
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| Error::Other(e.to_string()))?;
@@ -696,7 +697,7 @@ async fn run_call(
     media: &mut Option<teams_media::Media>,
     running: &mut Option<teams_media::Running>,
     audio: teams_media::audio::AudioConfig,
-    share: Option<(ShareSource, teams_media::share::Quality)>,
+    share: Option<(ShareSource, teams_media::share::Quality, u64)>,
     log: &impl Fn(String),
 ) -> Result<()> {
     use std::time::Duration;
@@ -761,7 +762,7 @@ async fn in_call(
     running: &mut Option<teams_media::Running>,
     mut add: Option<tokio::task::JoinHandle<Result<std::time::Duration>>>,
     audio: teams_media::audio::AudioConfig,
-    share: Option<(ShareSource, teams_media::share::Quality)>,
+    share: Option<(ShareSource, teams_media::share::Quality, u64)>,
     log: &impl Fn(String),
 ) -> Result<()> {
     // With real or test audio, stay unmuted (an ear test should not go silent for 4 s).
@@ -823,9 +824,12 @@ async fn in_call(
             _ = tick.tick() => {
                 let Some(at) = accepted_at else { continue };
                 let after = at.elapsed().as_secs();
-                // Share from 3 s after acceptance until 12 s before the end.
-                if let (Some((source, quality)), Some(m)) = (&share, running.as_ref()) {
-                    if !sharing && step >= 1 && after >= 3 && after + 15 < secs {
+                // Share from 3 s after acceptance until 12 s before the end; with --shares N,
+                // N shares in that span, each followed by an 8 s pause.
+                if let (Some((source, quality, n)), Some(m)) = (&share, running.as_ref()) {
+                    let cycle = secs.saturating_sub(15) / n;
+                    let pause = (*n > 1 && (after.saturating_sub(3) % cycle) + 8 >= cycle) || after.saturating_sub(3) / cycle >= *n;
+                    if !sharing && step >= 1 && after >= 3 && after + 15 < secs && !pause {
                         sharing = true;
                         let size = start_share(m, source, *quality).map_err(teams_core::Error::Other)?;
                         log(format!("share: capturing {:?} at {}x{}", source_title(source), size.0, size.1));
@@ -833,7 +837,7 @@ async fn in_call(
                             Ok(()) => log("POST updateParticipantProperties (screenSharer) + updateMediaDescriptions (mid 11 sendonly) -> ok".into()),
                             Err(e) => log(format!("start sharing failed: {e}")),
                         }
-                    } else if sharing && ends.saturating_duration_since(std::time::Instant::now()) <= Duration::from_secs(12) {
+                    } else if sharing && (pause || ends.saturating_duration_since(std::time::Instant::now()) <= Duration::from_secs(12)) {
                         sharing = false;
                         m.stop_share();
                         match call.stop_sharing(session).await {
@@ -896,9 +900,9 @@ fn share_stats(s: &teams_media::ShareStats) -> String {
         return String::new();
     }
     format!(
-        " | share: captured {} idle {} encoded {} (key {}, refresh {}) {} pkts {} KB, dropped {} err {} | PLI/FIR {} NACK {} RR {} lost {} rtt {} ms | twcc {} remb {} kbit/s -> target {} kbit/s {} fps",
+        " | share: captured {} idle {} encoded {} (key {}, refresh {}) {} pkts {} KB, dropped {} err {} | PLI/FIR {} NACK {} RR {} (seq {} of {}) lost {} rtt {} ms | twcc {} remb {} kbit/s -> target {} kbit/s {} fps",
         s.captured, s.idle, s.frames, s.keyframes, s.refreshes, s.packets, s.bytes / 1000, s.dropped, s.encode_errors, s.keyframe_requests, s.nacks,
-        if s.remote_reports { "yes" } else { "no" }, s.remote_lost, s.rtt_ms, s.twcc_bps / 1000, s.remb_bps / 1000, s.target_bps / 1000, s.target_fps
+        if s.remote_reports { "yes" } else { "no" }, s.remote_seq, s.last_seq, s.remote_lost, s.rtt_ms, s.twcc_bps / 1000, s.remb_bps / 1000, s.target_bps / 1000, s.target_fps
     )
 }
 
@@ -984,6 +988,11 @@ fn share_source(_: &str) -> Result<ShareSource> {
 }
 
 /// `--res 1080p|1440p|native` and `--fps 15|30|60` (the app's Screen sharing settings).
+/// `--shares N`: stop and start sharing N times in one call (default 1).
+fn share_count(args: &[String]) -> u64 {
+    args.iter().position(|a| a == "--shares").and_then(|i| args.get(i + 1)?.parse().ok()).unwrap_or(1).clamp(1, 5)
+}
+
 fn share_quality(args: &[String]) -> teams_media::share::Quality {
     use teams_media::share::{self, Quality};
     let value = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).map(String::as_str);
