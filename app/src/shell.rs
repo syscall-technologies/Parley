@@ -370,9 +370,11 @@ impl Shell {
             return;
         }
         let mut audio = AudioConfig { source: Source::Mic(self.settings.mic_device.clone()), sink: Sink::Speaker(self.settings.speaker_device.clone()) };
-        // Dev aid for automated runs: a test tone out, nothing played, never the mic.
-        if std::env::var("MSTEAMS_DEBUG_CALL_AUDIO").as_deref() == Ok("tone") {
-            audio = AudioConfig { source: Source::Tone, sink: Sink::Discard };
+        // Dev aid for automated runs: a test tone or silence out, nothing played, never the mic.
+        match std::env::var("MSTEAMS_DEBUG_CALL_AUDIO").as_deref() {
+            Ok("tone") => audio = AudioConfig { source: Source::Tone, sink: Sink::Discard },
+            Ok("silence") => audio = AudioConfig { source: Source::Silence, sink: Sink::Discard },
+            _ => {}
         }
         let (tx, rx) = mpsc::unbounded_channel();
         let handle = backend.start_call(target, audio, self.settings.share_quality(), self.settings.camera_device.clone(), tx);

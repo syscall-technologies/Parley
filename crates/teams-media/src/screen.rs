@@ -430,8 +430,9 @@ impl Shared {
         }
         let props = force.then(|| dictionary(&[(unsafe { kVTEncodeFrameOptionKey_ForceKeyFrame }, CFBoolean::new(true))]));
         let pts = unsafe { CMTime::new((now - self.start).as_micros() as i64, 1_000_000) };
+        // The frame's refcon marks a forced keyframe, so a dropped one is asked for again.
         let status = unsafe {
-            session.encode_frame(&buffer, pts, kCMTimeInvalid, props.as_deref().map(|d| d.as_opaque()), null_mut(), null_mut())
+            session.encode_frame(&buffer, pts, kCMTimeInvalid, props.as_deref().map(|d| d.as_opaque()), force as usize as *mut c_void, null_mut())
         };
         if status != 0 {
             self.stats.encode_errors.fetch_add(1, Ordering::Relaxed);
@@ -478,11 +479,16 @@ pub(crate) fn set_property(session: &VTCompressionSession, key: &CFString, value
 
 /// VideoToolbox's output callback (on its own thread): AVCC data, plus SPS and PPS in front
 /// of keyframes, to the media thread.
-unsafe extern "C-unwind" fn encoded(refcon: *mut c_void, _frame: *mut c_void, status: i32, flags: VTEncodeInfoFlags, sample: *mut CMSampleBuffer) {
+unsafe extern "C-unwind" fn encoded(refcon: *mut c_void, forced: *mut c_void, status: i32, flags: VTEncodeInfoFlags, sample: *mut CMSampleBuffer) {
     // SAFETY: `refcon` is the `Shared` the session was created with; it outlives the session.
     let shared = unsafe { &*(refcon as *const Shared) };
     let sample = unsafe { sample.as_ref() };
     let Some(sample) = sample.filter(|_| status == 0 && !flags.contains(VTEncodeInfoFlags::FrameDropped)) else {
+        // A keyframe the MP asked for (PLI) must come: it may wait for it to start forwarding.
+        if !forced.is_null() {
+            log::info!("share: the forced keyframe was dropped, forcing the next frame");
+            shared.controls.keyframe.store(true, Ordering::Relaxed);
+        }
         // Low-latency rate control drops frames to hold the bitrate: not an error.
         if status == 0 {
             shared.stats.dropped.fetch_add(1, Ordering::Relaxed);

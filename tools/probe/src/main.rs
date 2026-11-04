@@ -31,7 +31,7 @@
 //!                                 pattern (never the real camera), N on → off cycles (default 1)
 //!     probe call meetnow [secs] --watch        also receive video (§16): subscribe to every other endpoint's
 //!                                 camera and share, print decode counters; PROBE_VIDEO_DUMP=<dir> saves the
-//!                                 last frame of each line as a luma PGM at the end (combine with --share)
+//!                                 last frame of each line as a luma PGM every 10 s and at the end (combine with --share)
 //!     probe call echo [secs] [--audio|--tone]      echo test call, hang up after secs (default 30, max 120)
 //!     probe share-bench <display|title> [secs] [--bitrate bps] [--ramp] [--dump file.h264] [--res ..] [--fps ..]
 //!                                 capture + encode + packetize locally, no network (M12 CPU/energy
@@ -797,7 +797,7 @@ async fn in_call(
         tokio::select! {
             _ = &mut deadline => {
                 log(format!("{secs} s elapsed"));
-                video.dump(log);
+                video.dump("", log);
                 return Ok(());
             }
             Some(ev) = media_rx.recv() => log(match ev {
@@ -828,7 +828,7 @@ async fn in_call(
                             for (source, params) in teams_core::calling::control_video_streaming(&p.body) {
                                 log(format!("<= controlVideoStreaming source {source}: {params:?}  {:.400}", p.body.to_string()));
                                 if let Some(m) = running.as_ref() {
-                                    m.camera_request(params.iter().map(|p| teams_media::camera::Layer::parse(p)).collect());
+                                    m.video_request(source, params.iter().map(|p| teams_media::camera::Layer::parse(p)).collect());
                                 }
                             }
                         }
@@ -878,6 +878,9 @@ async fn in_call(
             _ = tick.tick() => {
                 let Some(at) = accepted_at else { continue };
                 let after = at.elapsed().as_secs();
+                if watch && after > 0 && after % 10 == 0 {
+                    video.dump(&format!("-{after}s"), log);
+                }
                 // Share from 3 s after acceptance until 12 s before the end; with --shares N,
                 // N shares in that span, each followed by an 8 s pause.
                 if let (Some((source, quality, n)), Some(m)) = (&share, running.as_ref()) {
@@ -1012,18 +1015,19 @@ impl Watch {
         self.send(session, call, None, self.subs.all(), log).await;
     }
 
-    /// `PROBE_VIDEO_DUMP=<dir>`: the last frame of each line as `mid<N>.pgm`.
-    fn dump(&self, log: &impl Fn(String)) {
+    /// `PROBE_VIDEO_DUMP=<dir>`: the last frame of each line as `mid<N><tag>.pgm` (every 10 s
+    /// with the call's age as the tag, and at the end without).
+    fn dump(&self, tag: &str, log: &impl Fn(String)) {
         let (Some(dir), Some(frames)) = (std::env::var_os("PROBE_VIDEO_DUMP"), &self.frames) else { return };
         for (mid, slot) in frames.take() {
             #[cfg(target_os = "macos")]
             {
-                let path = std::path::Path::new(&dir).join(format!("mid{mid}.pgm"));
+                let path = std::path::Path::new(&dir).join(format!("mid{mid}{tag}.pgm"));
                 let r = std::fs::write(&path, slot.frame.luma_pgm());
                 log(format!("video: mid {mid} frame {:?} (csrc {:?}, {} decoded) -> {} {r:?}", slot.frame.size(), slot.csrc, slot.decoded, path.display()));
             }
             #[cfg(not(target_os = "macos"))]
-            let _ = (&dir, mid, slot);
+            let _ = (&dir, tag, mid, slot);
         }
     }
 }

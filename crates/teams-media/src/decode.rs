@@ -14,7 +14,7 @@ use objc2_core_media::{
     CMVideoFormatDescriptionCreateFromH264ParameterSets, CMVideoFormatDescriptionGetDimensions, kCMTimeInvalid,
 };
 use objc2_core_video::{
-    CVImageBuffer, CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight,
+    CVImageBuffer, CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight,
     CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
     kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
 };
@@ -35,6 +35,14 @@ unsafe impl Send for Frame {}
 unsafe impl Sync for Frame {}
 
 impl Frame {
+    /// A black frame of this size (tests).
+    pub fn blank(width: u32, height: u32) -> Option<Frame> {
+        let mut buffer: *mut CVPixelBuffer = null_mut();
+        let attrs = surface_attributes(&[]);
+        let status = unsafe { CVPixelBufferCreate(None, width as usize, height as usize, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, Some(attrs.as_opaque()), NonNull::from(&mut buffer)) };
+        NonNull::new(buffer).filter(|_| status == 0).map(|b| Frame(unsafe { CFRetained::from_raw(b) }))
+    }
+
     pub fn size(&self) -> (u32, u32) {
         (CVPixelBufferGetWidth(&self.0) as u32, CVPixelBufferGetHeight(&self.0) as u32)
     }
@@ -56,6 +64,20 @@ impl Frame {
         }
         out
     }
+}
+
+/// Pixel buffer attributes for frames gpui draws: full-range NV12 in IOSurfaces Metal can
+/// sample, what its surface shader wants; `extra` adds e.g. a size.
+pub(crate) fn surface_attributes(extra: &[(&CFString, &CFType)]) -> CFRetained<CFDictionary<CFString, CFType>> {
+    let pixel_format = CFNumber::new_i32(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange as i32);
+    let iosurface: CFRetained<CFDictionary<CFString, CFType>> = CFDictionary::from_slices(&[], &[]);
+    let mut pairs = vec![
+        (unsafe { kCVPixelBufferPixelFormatTypeKey }, &*pixel_format as &CFType),
+        (unsafe { kCVPixelBufferIOSurfacePropertiesKey }, &iosurface),
+        (unsafe { kCVPixelBufferMetalCompatibilityKey }, CFBoolean::new(true)),
+    ];
+    pairs.extend_from_slice(extra);
+    dictionary(&pairs)
 }
 
 impl std::fmt::Debug for Frame {
@@ -160,14 +182,7 @@ impl Decoder {
                 .ok_or(format!("CMVideoFormatDescriptionCreateFromH264ParameterSets: {status}"))?;
             let format = CFRetained::from_raw(format);
             let dims = CMVideoFormatDescriptionGetDimensions(&format);
-            // Full-range NV12 in IOSurfaces Metal can sample: what gpui's surface shader wants.
-            let pixel_format = CFNumber::new_i32(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange as i32);
-            let iosurface: CFRetained<CFDictionary<CFString, CFType>> = CFDictionary::from_slices(&[], &[]);
-            let attrs = dictionary(&[
-                (kCVPixelBufferPixelFormatTypeKey, &pixel_format),
-                (kCVPixelBufferIOSurfacePropertiesKey, &iosurface),
-                (kCVPixelBufferMetalCompatibilityKey, CFBoolean::new(true)),
-            ]);
+            let attrs = surface_attributes(&[]);
             let callback = VTDecompressionOutputCallbackRecord {
                 decompressionOutputCallback: Some(decoded),
                 decompressionOutputRefCon: &*self.out as *const Mutex<Option<Frame>> as *mut c_void,

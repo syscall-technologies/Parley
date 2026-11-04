@@ -72,12 +72,16 @@ pub struct Mcp {
     heartbeat: bool,
     next_heartbeat: Option<Instant>,
     queue: Vec<String>,
+    /// The last `bwe`, to log only changes.
+    bwe: Option<Value>,
+    /// The MP's latest dominant speaker history (`dsh`), not yet taken.
+    dominant: Option<Vec<u32>>,
 }
 
 impl Mcp {
     /// `source`: our data line's roster `sourceId` (the answer's mid 12 `x-source-streamid`).
     pub fn new(source: Option<u32>) -> Self {
-        Self { seq: 0, source: source.unwrap_or(UNKNOWN_SOURCE), opened: None, ready: false, failed: false, heartbeat: false, next_heartbeat: None, queue: vec![] }
+        Self { seq: 0, source: source.unwrap_or(UNKNOWN_SOURCE), opened: None, ready: false, failed: false, heartbeat: false, next_heartbeat: None, queue: vec![], bwe: None, dominant: None }
     }
 
     fn next(&mut self, messages: &[String]) -> Vec<u8> {
@@ -119,12 +123,28 @@ impl Mcp {
                     }
                 }
                 Some("heartbeat") => log::trace!("mcp: {m}"),
-                Some("bwe") => log::debug!("mcp: {m}"),
+                // The dominant speakers, newest first, as roster audio `sourceId`s.
+                Some("dsh") => {
+                    log::info!("mcp: {m}");
+                    let history = m.get("history").and_then(Value::as_array).map(|h| h.iter().filter_map(|v| v.as_u64().map(|v| v as u32)).collect());
+                    self.dominant = history.or(self.dominant.take());
+                }
+                // The MP's estimate of our downlink, which caps the video it forwards to us.
+                Some("bwe") if self.bwe.as_ref() != Some(&m) => {
+                    log::info!("mcp: {m}");
+                    self.bwe = Some(m);
+                }
+                Some("bwe") => {}
                 Some(_) => log::info!("mcp: {m}"),
                 None => {}
             }
         }
         (out, event)
+    }
+
+    /// The dominant speaker history from the last `dsh`, once.
+    pub fn take_dominant(&mut self) -> Option<Vec<u32>> {
+        self.dominant.take()
     }
 
     /// Queues or sends one `sr` message (its JSON object); `None` when MCP is unavailable.
@@ -215,5 +235,15 @@ mod tests {
         m.on_open(t0);
         let ack = frame(0, 1, r#"[{"type":"ack","send_capabilities":[],"receive_capabilities":["dsh"]}]"#);
         assert!(matches!(m.on_data(&ack, t0).1, Some(McpEvent::Unavailable(_))));
+    }
+
+    #[test]
+    fn dominant_speaker_history() {
+        let t0 = Instant::now();
+        let mut m = Mcp::new(Some(426));
+        assert_eq!(m.take_dominant(), None);
+        m.on_data(&frame(0, 1, r#"[{"type":"dsh","history":[840,201]}]"#), t0);
+        assert_eq!(m.take_dominant(), Some(vec![840, 201]));
+        assert_eq!(m.take_dominant(), None, "taken once");
     }
 }
