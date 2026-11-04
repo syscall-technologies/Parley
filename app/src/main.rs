@@ -17,10 +17,15 @@ mod shell;
 mod stats;
 mod theme;
 
-use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui::{App, AppContext, Bounds, KeyBinding, Menu, MenuItem, WindowBounds, WindowOptions, actions, px, size};
 use gpui_component::Root;
 use teams_core::auth::{self, Pkce, Redirect};
 use teams_core::session::{Session, http_client};
+
+/// The app's name as macOS shows it (app identity, menu bar). One place for the Parley rename.
+const APP_NAME: &str = "msteams";
+
+actions!(msteams, [Quit, Hide, HideOthers, ShowAll]);
 
 fn main() {
     env_logger::init();
@@ -34,8 +39,9 @@ fn main() {
         });
     }
     gpui_platform::application().with_assets(gpui_kit_assets::AllAssets).run(|cx: &mut App| {
-        cx.set_app_identity("dev.msteams-rework.app", "msteams");
+        cx.set_app_identity("dev.msteams-rework.app", APP_NAME);
         gpui_component::init(cx);
+        app_menu(cx);
         theme::apply(settings::ThemePref::System, None, cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
         // Dev aid for screenshots: the share picker alone, no call.
@@ -63,6 +69,23 @@ fn main() {
         .expect("open window");
         cx.activate(true);
     });
+}
+
+/// The application menu. Quit goes through `cx.quit()`, whose quit hook leaves a running
+/// call first (`Shell::watch_window`); closing the window keeps the app running.
+fn app_menu(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Hide, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("cmd-h", Hide, None), KeyBinding::new("alt-cmd-h", HideOthers, None)]);
+    cx.set_menus([Menu::new(APP_NAME).items([
+        MenuItem::action(format!("Hide {APP_NAME}"), Hide),
+        MenuItem::action("Hide Others", HideOthers),
+        MenuItem::action("Show All", ShowAll),
+        MenuItem::separator(),
+        MenuItem::action(format!("Quit {APP_NAME}"), Quit),
+    ])]);
 }
 
 /// `msteams --login`: sign-in window in its own process (the webview needs the

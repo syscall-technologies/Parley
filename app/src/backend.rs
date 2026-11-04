@@ -798,13 +798,16 @@ impl CallHandle {
         let _ = self.cmd.send(CallCmd::Share(source));
     }
 
-    /// Leaves and waits, at most 3 s, until the server has our leave: for window close
-    /// and quit, where the process may end right after.
+    /// Leaves and waits, at most [`LEAVE_TIMEOUT`], until the server has our leave: for
+    /// window close and quit, where the process may end right after.
     pub fn leave_blocking(&self) {
         self.leave();
-        let _ = self.done.recv_timeout(std::time::Duration::from_secs(3));
+        let _ = self.done.recv_timeout(LEAVE_TIMEOUT);
     }
 }
+
+/// How long quit and window close wait for a call to be left (hangup sent, media stopped).
+const LEAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// One call, start to end. Whatever happens in [`call_loop`] (error, server end, leave
 /// command, handle dropped), we leave if we joined, stop media and unregister.
@@ -1401,6 +1404,32 @@ impl AvatarCache {
 mod tests {
     use super::*;
     use teams_core::csa::ConversationFolders;
+
+    /// Quit with a call: Leave is sent, and we go on as soon as the call task is done.
+    #[test]
+    fn leave_blocking_returns_once_the_call_is_left() {
+        let (cmd, mut cmds) = mpsc::unbounded_channel();
+        let (done_tx, done) = std::sync::mpsc::channel::<()>();
+        let task = std::thread::spawn(move || {
+            assert!(matches!(cmds.blocking_recv(), Some(CallCmd::Leave)));
+            drop(done_tx);
+        });
+        let start = std::time::Instant::now();
+        CallHandle { cmd, done }.leave_blocking();
+        assert!(start.elapsed() < LEAVE_TIMEOUT);
+        task.join().unwrap();
+    }
+
+    /// A call task that never finishes (network down) doesn't hang quit past the bound.
+    #[test]
+    fn leave_blocking_gives_up_after_the_timeout() {
+        let (cmd, _cmds) = mpsc::unbounded_channel();
+        let (_done_tx, done) = std::sync::mpsc::channel::<()>();
+        let start = std::time::Instant::now();
+        CallHandle { cmd, done }.leave_blocking();
+        let waited = start.elapsed();
+        assert!(waited >= LEAVE_TIMEOUT && waited < LEAVE_TIMEOUT + std::time::Duration::from_secs(1));
+    }
 
     fn folders(json: &str) -> ConversationFolders {
         serde_json::from_str(json).unwrap()

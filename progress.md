@@ -119,6 +119,20 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-04: macOS menu bar with Quit (⌘Q); Quit leaves a running call first
+
+Before this, the app had no menus, so the only way to quit was the Dock's right-click menu.
+- **Menu (`app/src/main.rs` `app_menu`):** one application menu named after `APP_NAME` (one constant, also passed to `set_app_identity`; change it there for the Parley rename). Items: Hide msteams (⌘H), Hide Others (⌥⌘H), Show All, a separator, Quit msteams (⌘Q). Each one is a gpui action with a key binding, and `set_menus` shows the binding as the menu shortcut. Quit calls `cx.quit()`. Closing the window still keeps the app running, unchanged.
+- **Quit during a call:** `cx.quit()` runs the existing quit hook (`Shell::watch_window` → `CallHandle::leave_blocking`). It sends the same `Leave` as the call screen and the SIGTERM path, and `run_call` does the usual teardown (hangup, then media stops). The wait is bounded by the new `LEAVE_TIMEOUT` (3 s, the value used before). Unit tests: `leave_blocking_returns_once_the_call_is_left` and `leave_blocking_gives_up_after_the_timeout`.
+- **No Edit menu:** none is needed. Text inputs bind ⌘C/⌘X/⌘V/⌘A themselves (gpui-base `input/base/state.rs` key bindings), and gpui handles key equivalents without a menu. This was checked in the code, not with a live clipboard test.
+- **Verified (private release bundle run from the worktree binary, Boss's instance untouched):**
+  - Through System Events: the menu bar shows "msteams" with the five items, with ⌘H, ⌥⌘H and ⌘Q as shortcuts.
+  - Clicking the red close button left the process running with 0 windows. Clicking Quit msteams then ended it.
+  - ⌘Q, sent through gpui with `MSTEAMS_DEBUG_CLICKS="wait:3;key:cmd-q"`, quit the app.
+  - Dev meeting (`MSTEAMS_DEBUG_OPEN=call:dev`, tone audio, alone, about 40 s): clicking Quit msteams logged `call: left` (the leave request succeeded) and the process exited within about a second.
+  - `cargo test --workspace` and `cargo build -p msteams` pass with no new warnings.
+- **Not verified:** a physical ⌘Q keypress (it was sent through gpui's dispatch, and the menu shortcut was checked through AX). It was not checked from the official client's side that we left the roster, though `call: left` means the server accepted the leave. Other "msteams" strings in the UI (the sidebar title, the Welcome screen, the notification title) still use literals and are left for the rename.
+
 ## 2026-11-04: fix: a second screen share in the same call showed no picture
 
 Boss: share, Stop sharing, share again. We showed "You're sharing", but the official client showed a spinner, then a dark stage. Details: docs/calling.md §15 "Signaling", item 4.
