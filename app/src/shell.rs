@@ -2896,11 +2896,11 @@ fn chat_row(c: &Chat, data: &SidebarData, me: &str, favorite: bool) -> ChatRow {
             .into(),
         unread: !c.is_read,
         muted: c.is_muted,
-        partner: c.is_one_on_one.then(|| c.members.iter().find(|m| !m.mri.ends_with(me)).map(|m| m.mri.clone())).flatten(),
+        partner: one_on_one_partner(c, me).map(str::to_string),
         favorite,
         section: None,
         kind: if c.chat_type == "meeting" { RowKind::Meeting } else { RowKind::Chat },
-        picture: if c.chat_type == "chat" && !c.is_one_on_one {
+        picture: if c.chat_type == "chat" && one_on_one_partner(c, me).is_none() {
             RowPicture::Group(
                 c.members
                     .iter()
@@ -2964,17 +2964,26 @@ fn last_activity(c: &Chat) -> &str {
     c.last_message.as_ref().and_then(|m| m.original_arrival_time.as_deref()).unwrap_or("")
 }
 
+/// Members other than me, leaving out apps and bots (`28:`, e.g. Jira) unless only bots are left.
+fn others<'a>(c: &'a Chat, me: &str) -> Vec<&'a str> {
+    let others: Vec<&str> = c.members.iter().map(|m| m.mri.as_str()).filter(|m| !m.ends_with(me)).collect();
+    let people: Vec<&str> = others.iter().copied().filter(|m| !m.starts_with("28:")).collect();
+    if people.is_empty() { others } else { people }
+}
+
+/// The other person of a 1:1 chat; a chat with one other person plus apps counts as 1:1.
+fn one_on_one_partner<'a>(c: &'a Chat, me: &str) -> Option<&'a str> {
+    let others = others(c, me);
+    let one_person = c.chat_type == "chat" && others.len() == 1 && c.members.iter().filter(|m| !m.mri.ends_with(me)).count() > 1;
+    (c.is_one_on_one || one_person).then(|| others.first().copied()).flatten()
+}
+
 /// Title, or the other members' names for untitled chats (like Teams does).
 fn chat_name(c: &Chat, data: &SidebarData, me: &str) -> String {
     if let Some(t) = c.title.as_deref().filter(|t| !t.is_empty()) {
         return t.to_string();
     }
-    let names: Vec<&str> = c
-        .members
-        .iter()
-        .filter(|m| !m.mri.ends_with(me))
-        .filter_map(|m| data.names.get(&m.mri).map(String::as_str))
-        .collect();
+    let names: Vec<&str> = others(c, me).into_iter().filter_map(|m| data.names.get(m).map(String::as_str)).collect();
     if names.is_empty() { "Unnamed chat".into() } else { names.join(", ") }
 }
 
@@ -3141,6 +3150,33 @@ mod tests {
         assert_eq!(run("C", Some("A")), "CAB", "up");
         assert_eq!(run("B", Some("A")), "BAC", "up one");
         assert_eq!(run("A", None), "BCA", "dropped on the section header");
+    }
+
+    fn chat(one_on_one: bool, members: &[&str]) -> Chat {
+        let members = members.iter().map(|m| teams_core::csa::Member { mri: m.to_string(), role: None }).collect();
+        Chat { chat_type: "chat".into(), is_one_on_one: one_on_one, members, ..Default::default() }
+    }
+
+    /// An app installed into a chat (Jira) stays out of its name and doesn't make it a group.
+    #[test]
+    fn bots_stay_out_of_chat_names_and_one_on_one() {
+        let names = [("8:orgid:me", "Me"), ("8:orgid:jan", "Jan Winter"), ("8:orgid:karim", "Karim Barth"), ("28:jira", "Jira")];
+        let data = SidebarData { sidebar: Default::default(), names: names.map(|(m, n)| (m.to_string(), n.to_string())).into() };
+        let me = "orgid:me";
+        let with_jira = chat(true, &["28:jira", "8:orgid:jan", "8:orgid:me"]);
+        assert_eq!(chat_name(&with_jira, &data, me), "Jan Winter");
+        assert_eq!(one_on_one_partner(&with_jira, me), Some("8:orgid:jan"));
+        let thread = chat(false, &["28:jira", "8:orgid:me", "8:orgid:karim"]);
+        assert_eq!(chat_name(&thread, &data, me), "Karim Barth");
+        assert_eq!(one_on_one_partner(&thread, me), Some("8:orgid:karim"), "one person plus an app is a 1:1");
+        let group = chat(false, &["8:orgid:me", "8:orgid:jan", "8:orgid:karim", "28:jira"]);
+        assert_eq!(chat_name(&group, &data, me), "Jan Winter, Karim Barth");
+        assert_eq!(one_on_one_partner(&group, me), None);
+        let bot_only = chat(true, &["8:orgid:me", "28:jira"]);
+        assert_eq!(chat_name(&bot_only, &data, me), "Jira");
+        assert_eq!(one_on_one_partner(&bot_only, me), Some("28:jira"));
+        let alone = chat(false, &["8:orgid:me", "8:orgid:jan"]);
+        assert_eq!(one_on_one_partner(&alone, me), None, "a group everyone else left stays a group");
     }
 
     /// A push-triggered resync started before a drag lands after it: its result is dropped.
