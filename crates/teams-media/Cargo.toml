@@ -1,0 +1,10 @@
+[package]
+name = "teams-media"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+log = "0.4.34"
+rand = "0.10.3"
+str0m = { version = "0.25.0", default-features = false, features = ["aws-lc-rs"] }

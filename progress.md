@@ -104,6 +104,7 @@ These are listed in `plan.md` under "Deferred checks":
   - Chat data: `chat`, `csa`, `mt`, `ams`, `richtext`, `activity`, `calls`.
   - Other services: `calendar`, `presence`, `notifications` (NSS), `search` (Substrate), `trouter`.
   - Calls: `calling` (M9 signaling: Meet now, join, test call, mute, leave, MS-SDP offer, calling Trouter callbacks).
+- `crates/teams-media`: call media (M10): str0m ICE + DTLS-SRTP on its own thread (`Media`), the MP's MS-SDP answer parser (`msdp`).
 - `crates/teams-store`: SQLite cache (sidebar, messages, profiles, cursors, kv) and sync.
 - `crates/teams-login`: webview sign-in.
 - `app/`: the gpui desktop app.
@@ -113,6 +114,27 @@ These are listed in `plan.md` under "Deferred checks":
 - `tools/probe`: CLI for protocol work.
 - `docs/protocol.md`: every endpoint we use, as observed and verified.
 - `captures/`: HAR files (gitignored, never committed).
+
+---
+
+## 2026-11-04: M10 step 1: media connects to the MP, we are in the roster
+
+**Code:**
+- `crates/teams-media` (new crate). Deps: `str0m` 0.25 (default features off, `aws-lc-rs` backend, already in the lockfile through rustls), `rand`, `log`.
+  - `msdp::parse_answer`: the MP's MS-SDP answer → ICE ufrag/pwd, fingerprint, setup, ice-lite, standard candidates (`tcp-pass` → `tcp … tcptype passive`, `MTURNID` dropped), and per m-line the mid, kind, direction, label, `x-source-streamid`, `x-ssrc-range` and PTs, matched by codec name.
+  - `Media`: owns the host-candidate UDP socket and a str0m `Rtc` (RTP mode, the offer's extension ids). `local()` gives the offer its ICE credentials and fingerprint. `start(answer)` applies the answer through the Direct API (ICE controlling, DTLS client because the MP is `passive`, audio mid 0 tx/rx streams) and runs the canonical str0m loop on a `media` thread: Opus silence every 20 ms once connected, events (ICE state, connected + DTLS version, stats every 5 s) through a callback.
+- `calling::OfferParams` gained `audio_ssrc` (the offer's mid 0 `x-ssrc-range`, which the media stack sends with).
+- `probe call`: the offer is built from `Media::local()`; media starts on `call/acceptance`; the echo bot's `/add` now runs in the background (it only returns once our media is up); leave, then stop media and print its counters.
+- 3 new unit tests (the capture-d answer, trimmed and redacted: credentials, PTs by name, ranges, stream ids, candidates accepted by str0m; invalid answers; candidate conversion), plus an SSRC check in the offer test.
+
+**Live (4 runs, Boss's tenant, alone, each under 1 min, each ended by our leave → 204 and `call/end`):** 2 Meet now (30 s), 2 echo test calls (40 s, 30 s).
+- **Verified:** ICE Checking → Completed in 40–70 ms from our LAN host candidate (192.168.x, home NAT) to the MP's public relay address on UDP 3478 or 3480. DTLS 1.2 completes 100–220 ms after `call/acceptance`. That works with dimpl, so the MP's certificate is ECDSA and we stay on `aws-lc-rs`. **Our endpoint appears in `rosterUpdate` `in call`** 0.1–1.5 s later, and mute/unmute show in the roster. Root evt 115 arrived in 3 of 4 runs, evt 116 after leave.
+- **Echo test call:** the bot joins the roster and its audio comes back on SSRC 1000 / PT 111: 1413 RTP packets (88.7 KB) in 40 s, 1147 (79.7 KB) in 30 s. Received only, not decoded or played. With media started on acceptance, the bot's `/add` took 1.33 s instead of 8.5 s.
+- **CPU:** release probe, Meet now 30 s: 0.80 s CPU over 41.8 s = 1.9 % of one core, 25 MB RSS (whole process). Debug, echo with incoming audio: 4.4 %, 31 MB.
+- **Not as expected:** `POST getAllParticipants` still returns `{"participants":[]}` while we are in the roster, so the roster must come from `rosterUpdate`.
+- **Not done:** TURN (TRAP) and ICE-TCP fallback (UDP worked every time, so they were never needed); the data channel and MCP `syn` (not needed for the roster); video receive streams; real audio. The app is unchanged.
+- Side effect: two more "msteams-rework probe" Meet now chats in Boss's chat list (nothing posted, nobody invited).
+- **Tests:** `cargo test --workspace` passes (116, of which 3 in teams-media), `cargo build -p msteams` has no new warnings.
 
 ---
 

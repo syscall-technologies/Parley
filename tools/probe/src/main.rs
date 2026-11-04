@@ -16,8 +16,8 @@
 //!     probe sections-selftest <conv> <conv>   create/rename/add/reorder/delete a throwaway section
 //!     probe nss-selftest <team> <channel>   set a channel to Feed, read back, restore
 //!     probe listen [secs]      print real-time Trouter events
-//!     probe call meetnow [secs]   create a Meet now (nobody invited), join it, toggle mute, leave
-//!     probe call echo [secs]      echo test call, hang up after secs (default 30, max 120)
+//!     probe call meetnow [secs]   create a Meet now (nobody invited), join it with media (silence), toggle mute, leave
+//!     probe call echo [secs]      echo test call with media (silence out, counts the bot's audio), hang up after secs (default 30, max 120)
 //!     probe sync               refresh sidebar (teams, channels, chats) + profiles into the cache
 //!     probe chats [n]          list cached chats, most recent first (* = unread)
 //!     probe history <n|id> [--older]   sync and print a conversation (n = index from `chats`)
@@ -517,8 +517,8 @@ async fn presence_cmd(set: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// A live call with no media (M9): logs the signaling sequence with timings. Always leaves,
-/// also on errors, Ctrl-C and timeout.
+/// A live call (M9 signaling, M10 media: ICE + DTLS-SRTP, Opus silence out): logs the
+/// sequence with timings. Always leaves, also on errors, Ctrl-C and timeout.
 async fn call(kind: &str, secs: u64) -> Result<()> {
     use std::sync::Arc;
     use std::time::Duration;
@@ -565,18 +565,19 @@ async fn call(kind: &str, secs: u64) -> Result<()> {
         participant_id: trouter::uuid_v4(),
     };
     let mut call = Call::new(me, &surl);
-    let sock = tokio::net::UdpSocket::from_std({
-        let s = calling::host_candidate_socket().map_err(|e| Error::Other(e.to_string()))?;
-        s.set_nonblocking(true).map_err(|e| Error::Other(e.to_string()))?;
-        s
-    })
-    .map_err(|e| Error::Other(e.to_string()))?;
-    let local = sock.local_addr().map_err(|e| Error::Other(e.to_string()))?;
-    let offer = calling::offer_sdp(&OfferParams::new(local.ip(), local.port(), calling::dtls_fingerprint()?));
-    log(format!("offer: 13 m-lines, host candidate {local}, chain id {}", call.chain_id));
+    // M10: str0m owns the host candidate socket, the ICE credentials and the DTLS certificate.
+    let sock = calling::host_candidate_socket().map_err(|e| Error::Other(e.to_string()))?;
+    let mut params = OfferParams::new(sock.local_addr().map_err(|e| Error::Other(e.to_string()))?.ip(), 0, String::new());
+    let mut media = teams_media::Media::new(sock, params.audio_ssrc).map_err(Error::Other)?;
+    let local = media.local();
+    (params.port, params.ufrag, params.pwd, params.fingerprint) = (local.addr.port(), local.ufrag, local.pwd, local.fingerprint);
+    let offer = calling::offer_sdp(&params);
+    log(format!("offer: 13 m-lines, host candidate {}, chain id {}", local.addr, call.chain_id));
 
+    let mut media = Some(media);
+    let mut running = None;
     let result = tokio::select! {
-        r = run_call(kind, secs, &session, &account, &mut call, &offer, &mut rx, &sock, &log) => r,
+        r = run_call(kind, secs, &session, &account, &mut call, &offer, &mut rx, &mut media, &mut running, &log) => r,
         _ = tokio::signal::ctrl_c() => Err(Error::Other("interrupted".into())),
     };
     if let Err(e) = &result {
@@ -595,6 +596,9 @@ async fn call(kind: &str, secs: u64) -> Result<()> {
         })
         .await;
     }
+    if let Some(r) = running.take() {
+        log(format!("media stopped: {:?}", r.stop()));
+    }
     trouter_task.abort();
     if let Err(e) = trouter::unregister(&session, &epid).await {
         log(format!("registrar DELETE failed: {e}"));
@@ -611,12 +615,14 @@ async fn run_call(
     call: &mut teams_core::calling::Call,
     offer: &str,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<(f32, teams_core::trouter::Event)>,
-    sock: &tokio::net::UdpSocket,
+    media: &mut Option<teams_media::Media>,
+    running: &mut Option<teams_media::Running>,
     log: &impl Fn(String),
 ) -> Result<()> {
     use std::time::Duration;
     use teams_core::calling::{self, MeetingRef};
 
+    let mut add = None;
     match kind {
         "meetnow" => {
             let m = calling::create_meet_now(session, "msteams-rework probe").await?;
@@ -640,9 +646,12 @@ async fn run_call(
             call.start_test_call(session, offer).await?;
             let c = call.conversation.as_ref().unwrap();
             log(format!("POST epconv (test call + offer) -> {} conversation, {} links", c.conversation_type, c.links.len()));
-            let sent = Instant::now();
-            call.add_echo_bot(session).await?;
-            log(format!("POST add (echo bot) -> ok after {:.2} s", sent.elapsed().as_secs_f32()));
+            // In the background: the add only returns once our media is up, and the
+            // call/acceptance with the MP's answer arrives meanwhile.
+            let url = c.link("addParticipantAndModality").ok_or(Error::Other("no addParticipantAndModality link".into()))?.to_string();
+            let body = calling::add_bot_body(&call.me, &call.cb, calling::ECHO_BOT);
+            let (session, chain, sent) = (session.clone(), call.chain_id.clone(), Instant::now());
+            add = Some(tokio::spawn(async move { calling::post(&session, &chain, &url, &body).await.map(|_| sent.elapsed()) }));
         }
     }
 
@@ -661,21 +670,23 @@ async fn run_call(
             }
         })
     });
-    let result = in_call(secs, &session, call, rx, sock, log).await;
+    let result = in_call(secs, &session, call, rx, media, running, add, log).await;
     if let Some(p) = poll {
         p.abort();
     }
     result
 }
 
-/// Until the deadline or the call ends: print callbacks, then mute, unmute and send one
-/// keepalive once the call is accepted.
+/// Until the deadline or the call ends: print callbacks, start media on the MP's answer,
+/// then mute, unmute and send one keepalive once the call is accepted.
 async fn in_call(
     secs: u64,
     session: &Session,
     call: &mut teams_core::calling::Call,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<(f32, teams_core::trouter::Event)>,
-    sock: &tokio::net::UdpSocket,
+    media: &mut Option<teams_media::Media>,
+    running: &mut Option<teams_media::Running>,
+    mut add: Option<tokio::task::JoinHandle<Result<std::time::Duration>>>,
     log: &impl Fn(String),
 ) -> Result<()> {
     use std::time::Duration;
@@ -686,27 +697,36 @@ async fn in_call(
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut accepted_at: Option<std::time::Instant> = None;
     let mut step = 0;
-    let mut udp = [0u8; 2048];
-    let mut udp_packets = 0;
+    let (media_tx, mut media_rx) = tokio::sync::mpsc::unbounded_channel();
     loop {
         tokio::select! {
             _ = &mut deadline => {
-                log(format!("{secs} s elapsed; {udp_packets} UDP packets reached our host candidate"));
+                log(format!("{secs} s elapsed"));
                 return Ok(());
             }
-            r = sock.recv_from(&mut udp) => if let Ok((n, from)) = r {
-                udp_packets += 1;
-                if udp_packets <= 3 {
-                    log(format!("UDP {n} bytes from {from} on our host candidate"));
+            Some(ev) = media_rx.recv() => log(format!("media: {ev:?}")),
+            r = async { add.as_mut().unwrap().await }, if add.is_some() => {
+                add = None;
+                match r.map_err(|e| teams_core::Error::Other(e.to_string()))? {
+                    Ok(took) => log(format!("POST add (echo bot) -> ok after {:.2} s", took.as_secs_f32())),
+                    Err(e) => return Err(e),
                 }
-            },
+            }
             ev = rx.recv() => match ev {
                 Some((at, ev)) => match print_trouter_event(call, at, ev) {
-                    Some(CallEvent::Accepted(_)) => {
+                    Some(CallEvent::Accepted(a)) => {
                         accepted_at.get_or_insert_with(std::time::Instant::now);
+                        if let Some(m) = media.take() {
+                            let answer = teams_media::msdp::parse_answer(&a.answer_sdp).map_err(teams_core::Error::Other)?;
+                            let tx = media_tx.clone();
+                            *running = Some(m.start(&answer, move |ev| {
+                                let _ = tx.send(ev);
+                            }).map_err(teams_core::Error::Other)?);
+                            log(format!("media: started, {} MP candidates, setup {}", answer.candidates.len(), answer.setup));
+                        }
                     }
                     Some(CallEvent::Ended { .. }) => {
-                        log(format!("the server ended the call; {udp_packets} UDP packets reached our host candidate"));
+                        log("the server ended the call".into());
                         return Ok(());
                     }
                     _ => {}
