@@ -648,7 +648,7 @@ async fn call(kind: &str, secs: u64, audio: teams_media::audio::AudioConfig, sha
     let local = media.local();
     (params.port, params.ufrag, params.pwd, params.fingerprint) = (local.addr.port(), local.ufrag, local.pwd, local.fingerprint);
     let offer = calling::offer_sdp(&params);
-    log(format!("offer: 13 m-lines, host candidate {}, chain id {}", local.addr, call.chain_id));
+    log(format!("offer: 13 m-lines, host candidate {}, chain id {}, camera SSRC {}", local.addr, call.chain_id, params.camera_ssrc));
 
     let mut media = Some(media);
     let mut running = None;

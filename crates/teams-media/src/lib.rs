@@ -50,6 +50,7 @@ const SHARE_PT: u8 = 107;
 const SHARE_RTX_PT: u8 = 99;
 /// Our camera's m-line; the MP answers the same H.264 PT 107 on it.
 const CAMERA_MID: &str = "1";
+const CAMERA_RID: &str = "1";
 /// RTP payload budget per packet: under str0m's 1150-byte datagram target, after the RTP
 /// header, extensions and the SRTP tag.
 const VIDEO_MTU: usize = 1000;
@@ -157,6 +158,8 @@ impl Media {
             .set_extension(2, Extension::AbsoluteSendTime)
             .set_extension(3, Extension::TransportSequenceNumber)
             .set_extension(4, Extension::RtpMid)
+            .set_extension(10, Extension::RtpStreamId)
+            .set_extension(11, Extension::RepairedRtpStreamId)
             .set_local_ice_credentials(IceCreds::new())
             .enable_bwe(Some(Bitrate::bps(share::START_BITRATE as u64)))
             .set_stats_interval(Some(STATS_EVERY))
@@ -232,7 +235,8 @@ impl Media {
             log::warn!("media: camera unavailable, mid {CAMERA_MID} answers {:?}", answer.line(CAMERA_MID).map(|l| &l.codecs));
         }
         api.declare_media(CAMERA_MID.into(), MediaKind::Video);
-        let tx = api.declare_stream_tx(self.camera_ssrc.0.into(), Some(self.camera_ssrc.1.into()), CAMERA_MID.into(), None);
+        // One simulcast layer, RID "1": the MP addresses mid 1's layers by RID (§16).
+        let tx = api.declare_stream_tx(self.camera_ssrc.0.into(), Some(self.camera_ssrc.1.into()), CAMERA_MID.into(), Some(CAMERA_RID.into()));
         tx.set_rtx_cache(1024, Duration::from_secs(3), None);
         self.socket.set_read_timeout(Some(Duration::from_millis(1))).map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -397,6 +401,9 @@ impl Media {
                 }
                 Ok(CameraCmd::Request(layers)) => {
                     stats.camera.requests += 1;
+                    if let Some(other) = layers.iter().filter_map(|l| l.ssrc).find(|s| *s != self.camera_ssrc.0) {
+                        log::warn!("media: the MP asks for our camera on SSRC {other}, we send {}", self.camera_ssrc.0);
+                    }
                     if let Some(c) = &mut cam {
                         c.adapter.on_request(&layers);
                     }
@@ -412,10 +419,11 @@ impl Media {
             }
             if let Some(c) = &mut cam {
                 let target = c.adapter.target();
-                c.controls.bitrate.store(target.bitrate, Ordering::Relaxed);
-                c.controls.fps.store(target.fps, Ordering::Relaxed);
+                c.controls.max_fs.store(c.adapter.max_fs(), Ordering::Relaxed);
+                c.controls.rate.bitrate.store(target.bitrate, Ordering::Relaxed);
+                c.controls.rate.fps.store(target.fps, Ordering::Relaxed);
                 if c.adapter.take_keyframe(now) {
-                    c.controls.keyframe.store(true, Ordering::Relaxed);
+                    c.controls.rate.keyframe.store(true, Ordering::Relaxed);
                 }
                 (stats.camera.target_bps, stats.camera.target_fps) = (target.bitrate, target.fps);
                 if let Ok(frame) = c.frames.try_recv() {
@@ -595,7 +603,7 @@ struct Camera {
     #[cfg(target_os = "macos")]
     capture: webcam::Capture,
     frames: Receiver<share::Encoded>,
-    controls: Arc<share::Controls>,
+    controls: Arc<camera::Controls>,
     adapter: camera::Adapter,
 }
 
@@ -657,7 +665,7 @@ impl Running {
         if !self.camera_ok {
             return Err("the media processor did not accept H.264 on the camera line".into());
         }
-        let controls = Arc::new(share::Controls::default());
+        let controls = Arc::new(camera::Controls::default());
         let (tx, frames) = std::sync::mpsc::channel();
         let capture = webcam::Capture::start(source, controls.clone(), tx, preview)?;
         let cam = Camera { capture, frames, controls, adapter: camera::Adapter::default() };

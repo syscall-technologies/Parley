@@ -940,15 +940,18 @@ pub fn offer_sdp(p: &OfferParams) -> String {
         s += "a=fmtp:103 apt=102\r\na=fmtp:106 apt=108\r\na=fmtp:117 apt=116\r\n";
         s += &format!("a=rtcp:{port}\r\na=rtcp-fb:* goog-remb\r\na=rtcp-fb:* transport-cc\r\na=rtcp-fb:* ccm fir\r\na=rtcp-fb:* nack\r\na=rtcp-fb:* nack pli\r\n");
         s += "a=extmap:2 http:\\\\www.webrtc.org\\experiments\\rtp-hdrext\\abs-send-time\r\na=extmap:3 http:\\\\www.ietf.org\\id\\draft-holmer-rmcat-transport-wide-cc-extensions-01\r\na=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\n";
+        // The web client's ids: simulcast layers on mid 1 are told apart by RID, not SSRC.
+        s += "a=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id\r\na=extmap:11 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id\r\n";
         s += &common(mid, dir, label);
-        s += &format!("a=rtcp-rsize\r\na=ssrc:{first} cname:{cname}\r\n");
-        let rtx = match mid {
-            1 => Some(p.camera_rtx_ssrc()),
-            11 => Some(p.share_rtx_ssrc),
-            _ => None,
-        };
-        if let Some(rtx) = rtx {
-            s += &format!("a=ssrc:{rtx} cname:{cname}\r\na=ssrc-group:FID {first} {rtx}\r\n");
+        s += "a=rtcp-rsize\r\n";
+        match mid {
+            // Like the browser, whose rid layers have no SSRC in its SDP: a placeholder.
+            1 => s += &format!("a=ssrc:{first} fake_attribute:fake_value\r\n"),
+            11 => {
+                let rtx = p.share_rtx_ssrc;
+                s += &format!("a=ssrc:{first} cname:{cname}\r\na=ssrc:{rtx} cname:{cname}\r\na=ssrc-group:FID {first} {rtx}\r\n");
+            }
+            _ => s += &format!("a=ssrc:{first} cname:{cname}\r\n"),
         }
     }
     let ssrc: u32 = rand::random();
@@ -1312,9 +1315,10 @@ mod tests {
         // Sharing: our SSRC on mid 11 and its RTX in an FID group, like the browser.
         assert!(sdp.contains(&format!("a=x-ssrc-range:{0}-{0}\r\n", p.share_ssrc)));
         assert!(sdp.contains(&format!("a=ssrc-group:FID {} {}\r\n", p.share_ssrc, p.share_rtx_ssrc)));
-        // Camera: mid 1's 100-SSRC range starts at our stream, its RTX inside it.
+        // Camera: mid 1's 100-SSRC range starts at our stream; RIDs tell layers apart.
         assert!(sdp.contains(&format!("a=x-ssrc-range:{}-{}\r\n", p.camera_ssrc, p.camera_ssrc + 99)));
-        assert!(sdp.contains(&format!("a=ssrc-group:FID {} {}\r\n", p.camera_ssrc, p.camera_ssrc + 50)));
+        assert!(sdp.contains(&format!("a=ssrc:{} fake_attribute:fake_value\r\n", p.camera_ssrc)));
+        assert_eq!(sdp.matches("a=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id\r\n").count(), 11);
         assert_eq!(sdp.matches("a=recvonly").count(), 4);
         assert!(!sdp.contains("SAVPF") && !sdp.contains("a=crypto"));
         // The mids in mediaDescriptions (1–6, 11) must exist as video lines.

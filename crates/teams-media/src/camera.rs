@@ -1,8 +1,11 @@
-//! Our camera (pure): the encoder's bitrate and frame rate from the bandwidth estimates and the
-//! MP's layer requests (`call/controlVideoStreaming`), the mirrored self-preview, and the
-//! synthetic test pattern. The capture and the encoder are in `webcam`; the media thread sends
+//! Our camera (pure): the encoder's size, bitrate and frame rate from the MP's layer requests
+//! (`call/controlVideoStreaming`) and the bandwidth estimates, the mirrored self-preview, and
+//! the synthetic test pattern. Like the web client, nothing is encoded until the MP asks: it
+//! asks once someone watches, for the size their tile needs (360p for two tiles), and drops
+//! frames larger than that. The capture and the encoder are in `webcam`; the media thread sends
 //! on mid 1. docs/calling.md §16.
 
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,6 +37,32 @@ pub struct Preview {
 /// The newest preview, written by the capture and read by the UI.
 pub type PreviewSlot = Arc<Mutex<Option<Preview>>>;
 
+/// From the media thread to the encoder: the share's rate controls, plus the largest frame
+/// the MP asked for, in macroblocks (0: nobody watches, encode nothing).
+#[derive(Debug, Default)]
+pub struct Controls {
+    pub rate: share::Controls,
+    pub max_fs: AtomicU32,
+}
+
+/// The web client's 16:9 ladder (`max-fs` = 16×16 macroblocks per frame): 720p 3600, 540p
+/// 2040, 360p 920, 270p 510, 180p 240.
+const LADDER: [(u32, u32); 5] = [(1280, 720), (960, 540), (640, 360), (480, 270), (320, 180)];
+
+fn macroblocks(w: u32, h: u32) -> u32 {
+    w.div_ceil(16) * h.div_ceil(16)
+}
+
+/// The encoded size for a `w`×`h` camera when the MP allows `max_fs` macroblocks: the largest
+/// ladder height that fits, with the camera's own aspect ratio, never upscaled.
+pub fn size_for(max_fs: u32, w: u32, h: u32) -> (u32, u32) {
+    let fit = |lh: u32| {
+        let lh = lh.min(h);
+        (((w as u64 * lh as u64 / h.max(1) as u64) as u32) & !1, lh & !1)
+    };
+    LADDER.iter().map(|&(_, lh)| fit(lh)).find(|&(fw, fh)| macroblocks(fw, fh) <= max_fs).unwrap_or_else(|| fit(LADDER[4].1))
+}
+
 /// One layer the MP asks for (`fmtParams`, P:77748): frame size in macroblocks, frame rate,
 /// bitrate and the SSRC to send it on. Missing fields are `None`.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -52,7 +81,8 @@ impl Layer {
     pub fn parse(params: &str) -> Self {
         let mut l = Layer::default();
         for (k, v) in params.split(';').filter_map(|kv| kv.trim().split_once('=')) {
-            let n = v.trim().parse::<u64>().ok();
+            // The MP writes some as decimals (`max-fps=3000.000000`).
+            let n = v.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0).map(|n| n as u64);
             match k.trim() {
                 "max-fs" => l.max_fs = n.map(|n| n as u32),
                 "max-fps" => l.max_fps = n.map(|n| (n / 100).max(1) as u32),
@@ -74,11 +104,13 @@ pub struct Adapter {
     inner: share::Adapter,
     max_fps: u32,
     max_bitrate: u32,
+    /// The requested frame size; 0 before any request.
+    max_fs: u32,
 }
 
 impl Default for Adapter {
     fn default() -> Self {
-        Self { inner: share::Adapter::new(MAX_BITRATE, MAX_FPS), max_fps: MAX_FPS, max_bitrate: MAX_BITRATE }
+        Self { inner: share::Adapter::new(MAX_BITRATE, MAX_FPS), max_fps: MAX_FPS, max_bitrate: MAX_BITRATE, max_fs: 0 }
     }
 }
 
@@ -99,15 +131,21 @@ impl Adapter {
         self.inner.take_keyframe(now)
     }
 
-    /// The MP's request for our camera: the highest layer's frame rate and bitrate cap ours
-    /// (we send one layer), and `KeyFrame=1` asks for a keyframe.
+    /// The MP's request for our camera: the highest layer's size, frame rate and bitrate cap
+    /// ours (we send one layer), and `KeyFrame=1` asks for a keyframe.
     pub fn on_request(&mut self, layers: &[Layer]) {
         let top = |f: fn(&Layer) -> Option<u32>| layers.iter().filter_map(f).max();
+        self.max_fs = top(|l| l.max_fs).unwrap_or(macroblocks(SIZE.0, SIZE.1));
         self.max_fps = top(|l| l.max_fps).unwrap_or(MAX_FPS).clamp(share::MIN_FPS, MAX_FPS);
         self.max_bitrate = top(|l| l.max_br).unwrap_or(MAX_BITRATE).clamp(MIN_BITRATE, MAX_BITRATE);
         if layers.iter().any(|l| l.keyframe) {
             self.inner.request_keyframe();
         }
+    }
+
+    /// The largest frame to encode, in macroblocks; 0 = nobody asked yet, send nothing.
+    pub fn max_fs(&self) -> u32 {
+        self.max_fs
     }
 
     pub fn target(&self) -> share::Target {
@@ -151,24 +189,38 @@ pub fn preview_bgra(y: &[u8], y_stride: usize, uv: &[u8], uv_stride: usize, w: u
 pub fn synthetic_frame(n: u64, y: &mut [u8], y_stride: usize, uv: &mut [u8], uv_stride: usize, w: u32, h: u32) {
     // BT.709 limited-range bars: white, yellow, cyan, green, magenta, red, blue, black.
     const BARS: [(u8, u8, u8); 8] = [(235, 128, 128), (219, 16, 138), (188, 154, 16), (173, 42, 26), (78, 214, 230), (63, 102, 240), (32, 240, 118), (16, 128, 128)];
+    const WHITE: (u8, u8, u8) = (235, 128, 128);
     let (w, h) = (w as usize, h as usize);
     let box_w = w / 8;
-    let box_x = (n as usize * 8) % (w - box_w);
+    let box_x = (n as usize * 8) % (w - box_w) & !1;
     let (box_y, box_h) = (h / 3, h / 3);
+    // A bottom strip: one notch per frame, wrapping, so frames always differ.
+    let counter = ((n as usize % 60 + 1) * w / 60) & !1;
+    // Each row is the bars with white spans over them; built once per kind of row.
+    let row_of = |white: &[std::ops::Range<usize>]| -> (Vec<u8>, Vec<u8>) {
+        let px = |col: usize| if white.iter().any(|r| r.contains(&col)) { WHITE } else { BARS[col * 8 / w] };
+        let luma = (0..w).map(|c| px(c).0).collect();
+        let chroma = (0..w / 2).flat_map(|c| [px(c * 2).1, px(c * 2).2]).collect();
+        (luma, chroma)
+    };
+    let plain = row_of(&[]);
+    let boxed = row_of(&[box_x..box_x + box_w]);
+    let counted = row_of(&[0..counter]);
     for row in 0..h {
-        for col in 0..w {
-            let in_box = (box_x..box_x + box_w).contains(&col) && (box_y..box_y + box_h).contains(&row);
-            // A bottom strip: one notch per frame, wrapping, so frames always differ.
-            let in_counter = row >= h - h / 12 && col < (n as usize % 60 + 1) * w / 60;
-            let (l, cb, cr) = if in_box || in_counter { (235, 128, 128) } else { BARS[col * 8 / w] };
-            if let Some(p) = y.get_mut(row * y_stride + col) {
-                *p = l;
-            }
-            if row % 2 == 0 && col % 2 == 0 {
-                let c = (row / 2) * uv_stride + col;
-                if let Some(p) = uv.get_mut(c..c + 2) {
-                    p.copy_from_slice(&[cb, cr]);
-                }
+        let (luma, chroma) = if (box_y..box_y + box_h).contains(&row) {
+            &boxed
+        } else if row >= h - h / 12 {
+            &counted
+        } else {
+            &plain
+        };
+        if let Some(dst) = y.get_mut(row * y_stride..row * y_stride + w) {
+            dst.copy_from_slice(luma);
+        }
+        if row % 2 == 0 {
+            let at = (row / 2) * uv_stride;
+            if let Some(dst) = uv.get_mut(at..at + w) {
+                dst.copy_from_slice(chroma);
             }
         }
     }
@@ -209,13 +261,31 @@ mod tests {
         assert_eq!(l, Layer { max_fs: Some(3600), max_fps: Some(30), max_br: Some(2_400_000), ssrc: Some(1001), rid: None, keyframe: true });
         let l = Layer::parse("rid=2;max-fs=920;max-fps=1500");
         assert_eq!((l.rid.as_deref(), l.max_fs, l.max_fps, l.keyframe), (Some("2"), Some(920), Some(15), false));
+        // Live (2026-11-04), a viewer with two tiles, then with a share on the stage.
+        let l = Layer::parse("KeyFrame=1;max-br=397;max-fps=3000.000000;max-fs=920;max-mbps=27600;rid=1;sequence-number=0;ssrc=765418620;profile-level-id=42C02A;packetization-mode=1");
+        assert_eq!(l, Layer { max_fs: Some(920), max_fps: Some(30), max_br: Some(476_400), ssrc: Some(765_418_620), rid: Some("1".into()), keyframe: true });
+        let l = Layer::parse("KeyFrame=0;max-br=33;max-fps=750.000000;max-fs=240;rid=1");
+        assert_eq!((l.max_fs, l.max_fps, l.max_br, l.keyframe), (Some(240), Some(7), Some(39_600), false));
         assert_eq!(Layer::parse(""), Layer::default());
         assert_eq!(Layer::parse("max-fs=x;junk").max_fs, None);
     }
 
     #[test]
+    fn sizes_follow_the_requested_frame_size() {
+        assert_eq!(size_for(3600, 1280, 720), (1280, 720));
+        assert_eq!(size_for(2040, 1280, 720), (960, 540));
+        assert_eq!(size_for(920, 1280, 720), (640, 360));
+        assert_eq!(size_for(240, 1280, 720), (320, 180));
+        assert_eq!(size_for(10, 1280, 720), (320, 180), "never below the ladder");
+        assert_eq!(size_for(8160, 1280, 720), (1280, 720), "never upscaled");
+        // A 4:3 camera keeps its shape: 480×360 is 30×23 = 690 macroblocks.
+        assert_eq!(size_for(920, 640, 480), (480, 360));
+    }
+
+    #[test]
     fn rate_follows_estimates_and_requests() {
         let mut a = Adapter::default();
+        assert_eq!(a.max_fs(), 0, "nothing until the MP asks");
         // Before any estimate: the 600 kbit/s seed, 85 %.
         assert_eq!(a.target(), share::Target { bitrate: 510_000, fps: 30 });
         a.on_twcc(10_000_000);
@@ -228,6 +298,7 @@ mod tests {
         a.on_remb(10_000_000);
         a.on_request(&[Layer::parse("max-fs=920;max-fps=1500;max-br=500")]);
         assert_eq!(a.target(), share::Target { bitrate: 600_000, fps: 15 });
+        assert_eq!(a.max_fs(), 920);
         // A request without caps lifts them again.
         a.on_request(&[Layer::default()]);
         assert_eq!(a.target(), share::Target { bitrate: MAX_BITRATE, fps: 30 });

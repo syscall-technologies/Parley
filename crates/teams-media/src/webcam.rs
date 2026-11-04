@@ -1,7 +1,7 @@
 //! Our camera on macOS: AVFoundation captures one camera at 1280×720 NV12 (or the synthetic
 //! pattern of [`camera::synthetic_frame`] for automated runs), VideoToolbox encodes it with the
-//! share's H.264 settings ([`screen::configure_h264`]), and every ~66 ms a small mirrored BGRA
-//! copy goes to the self-preview. Dropping the [`Capture`] stops the session, so the camera's
+//! share's H.264 settings ([`screen::configure_h264`]) at the size the MP asked for (it scales
+//! on the way in), and every ~66 ms a small mirrored BGRA copy goes to the self-preview. Dropping the [`Capture`] stops the session, so the camera's
 //! light goes out. The rate policy is [`crate::camera`].
 
 use std::ffi::c_void;
@@ -36,7 +36,8 @@ use objc2_video_toolbox::{
 
 use crate::camera::{self, PREVIEW_EVERY, PREVIEW_SIZE, Preview, PreviewSlot};
 use crate::screen::{CaptureStats, SendBox, configure_h264, create_session, dictionary, not_sync, parameter_sets, set_property};
-use crate::share::{self, Controls, Encoded};
+use crate::camera::Controls;
+use crate::share::{self, Encoded};
 
 /// `MSTEAMS_DEBUG_CAMERA=synthetic` swaps every camera for the moving test pattern.
 pub const SYNTHETIC_ENV: &str = "MSTEAMS_DEBUG_CAMERA";
@@ -153,14 +154,23 @@ impl Shared {
                 *self.preview.lock().unwrap() = Some(p);
             }
         }
-        let fps = self.controls.fps.load(Ordering::Relaxed).clamp(share::MIN_FPS, camera::MAX_FPS);
-        let keyframe = self.controls.keyframe.load(Ordering::Relaxed);
-        if !share::frame_due(st.last_encode.map(|t| now - t), true, fps, keyframe) {
+        // Nobody watches yet: the MP asks before it forwards anything (and so does the web
+        // client before it encodes).
+        let max_fs = self.controls.max_fs.load(Ordering::Relaxed);
+        let rate = &self.controls.rate;
+        let fps = rate.fps.load(Ordering::Relaxed).clamp(share::MIN_FPS, camera::MAX_FPS);
+        let keyframe = rate.keyframe.load(Ordering::Relaxed);
+        if max_fs == 0 || !share::frame_due(st.last_encode.map(|t| now - t), true, fps, keyframe) {
             return;
         }
-        let size = (CVPixelBufferGetWidth(buffer) as u32, CVPixelBufferGetHeight(buffer) as u32);
+        // The camera's real size (the preset is a wish), scaled down to what the MP asked for.
+        let size = camera::size_for(max_fs, CVPixelBufferGetWidth(buffer) as u32, CVPixelBufferGetHeight(buffer) as u32);
         if st.session.is_none() || st.size != size {
-            // The first frame tells the camera's real size (the preset is a wish).
+            // A new session starts with a keyframe.
+            if let Some(old) = st.session.take() {
+                unsafe { old.invalidate() };
+            }
+            log::info!("camera: encoding {}x{} (max-fs {max_fs})", size.0, size.1);
             match create_session(size.0, size.1, Some(encoded), self as *const Shared as *mut c_void) {
                 Ok(s) => {
                     configure_h264(&s);
@@ -174,7 +184,7 @@ impl Shared {
             }
         }
         let Some(session) = st.session.clone() else { return };
-        let bitrate = self.controls.bitrate.load(Ordering::Relaxed);
+        let bitrate = rate.bitrate.load(Ordering::Relaxed);
         if bitrate != st.bitrate {
             st.bitrate = bitrate;
             set_property(&session, unsafe { kVTCompressionPropertyKey_AverageBitRate }, &CFNumber::new_i32(bitrate as i32));
@@ -183,7 +193,7 @@ impl Shared {
             st.fps = fps;
             set_property(&session, unsafe { kVTCompressionPropertyKey_ExpectedFrameRate }, &CFNumber::new_i32(fps as i32));
         }
-        let force = self.controls.keyframe.swap(false, Ordering::Relaxed);
+        let force = rate.keyframe.swap(false, Ordering::Relaxed);
         let props = force.then(|| dictionary(&[(unsafe { kVTEncodeFrameOptionKey_ForceKeyFrame }, CFBoolean::new(true))]));
         let pts = unsafe { CMTime::new((now - self.start).as_micros() as i64, 1_000_000) };
         let status = unsafe { session.encode_frame(buffer, pts, kCMTimeInvalid, props.as_deref().map(|d| d.as_opaque()), null_mut(), null_mut()) };
