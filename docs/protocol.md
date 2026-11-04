@@ -277,8 +277,13 @@ Call history, `48:calllogs` (checked live 2026-11-03, read-only; the HARs have n
 - Works for 1:1 and group chats. The web client only asks for 1:1 chats and group chats up to `maxRosterSizeInGroupChatChatServiceLimit` members (Teams: 20). It does not ask for channels.
 - No push seen: in `teams2.har` and `teams3.har` the web client re-fetches this endpoint about every 10 s while a 1:1 chat is open. Live, our own horizon PUT on `48:notes` produced no Trouter push either. Whether another member's read is pushed is **not verified**, because no one read a message during the listen window.
 
-## Calling and meetings (M8 recon, 2026-11-03)
-Full notes, sequences and the capture checklist are in `docs/calling.md`. The only part verified live is the call history:
+## Calling and meetings (M8 recon 2026-11-03, captures 2026-11-04)
+Full notes, sequences and the capture checklist are in `docs/calling.md`. Seen on the wire in Boss's web-client captures (2026-11-04, not called by us):
+- **Meet now:** `POST {middleTier}/beta/me/calendarEvents/privateMeeting/schedulingService/create` with `{"meetingType":"MeetNow","isStreamEnabled":false,"subject":…,"unhideChatThread":true}`. It returns 201 with `value{groupContext.threadId (19:meeting_…), links{join, shortJoinUrl (/meet/<meetingCode>?p=<passcode>)}, meetingUrl, expiryTime}`. After joining, the web client sets `PUT {chatService}/v1/threads/{thread}/properties?name=topic` (`{"topic":…}`) and `?name=meeting` (`{"meeting":"<JSON string>"}`), plus `PUT …/users/ME/conversations/{thread}/properties?name=alerts` (`{"alerts":"true"}`).
+- **Calling signaling:** `POST regionGtms.calling_conversationServiceUrl` (epconv), then server links on `api.flightproxy.teams.microsoft.com/api/v2/ep/{conv,cc,broker}-…skype.com/…`. All take `X-Skypetoken` plus `X-Microsoft-Skype-Client`, `X-Microsoft-Skype-Chain-ID`, `X-Microsoft-Skype-Message-ID`, `X-MS-Migration: True` and `MS-Teams-Ring/Region/Partition`.
+- **Presence during a call:** `PUT {ups}/v1/me/endpoints/` with `Busy`/`InACall`, `DoNotDisturb`/`Presenting` while sharing, and `Available` after leaving (`deviceType:"Web"` there).
+
+Verified live by us (read-only), the call history:
 - `GET {chatService}/v1/users/ME/conversations/48:calllogs/messages?view=msnp24Equivalent&pageSize=N` (skypetoken) returns ordinary messages with `messagetype:"Text"` and `s2spartnername:"concore_gvc"`. The content is `Call Logs for Call <callId>`.
 - The record is a JSON string in `properties["call-log"]`, with fields `startTime`, `connectTime`, `endTime`, `callDirection` (incoming|outgoing), `callType` (twoParty|multiParty), `callState`, `originatorParticipant`, `targetParticipant`, `participantList`, `callId` and `threadId`.
 - Calling hosts come from `regionGtms` `calling_*`. Signaling enters through `calling_conversationServiceUrl` (flightproxy `epconv`); everything after that follows server-returned links (not verified).

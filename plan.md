@@ -181,11 +181,18 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
   - Media: MS-SDP dialect, standard TURN via TRAP, DTLS-SRTP, H.264 + Opus, screenshare as an extra `m=video`.
   - The `48:calllogs` format (verified live).
   - A Rust stack recommendation: str0m plus a TURN client crate.
-- Next: Boss records the three captures in `docs/calling.md` §11 (Meet now alone, test call, screenshare alone). Then fill the [capture] gaps: calling Trouter registration, token type, `X-Microsoft-Skype-Client`, TRAP URL, wire SDP.
+- **Captures analysed (2026-11-04):** Boss's Meet now, test call and screenshare HARs confirm the HTTP side.
+  - Skypetoken is accepted; the exact client header and capability values are known.
+  - Meet now = MT `schedulingService/create`, then epconv (no SDP), then a join POST with the SDP to `conversationController`.
+  - Test call = epconv with SDP, then `/add` the echo bot.
+  - Camera and screenshare are reinviteless `updateMediaDescriptions` on fixed mids (1 and 11).
+  - Our 13-m-line multi-stream offer is documented.
+- Still missing: the Trouter callbacks (the MP's SDP answer, `callAcceptance` links), the calling registrar POST and TRAP. They live in the calling worker. Next: one more capture from the worker's DevTools (`docs/calling.md` §10 "Next capture").
 
 - [ ] **M9 Signaling**
 - Conversation and call-controller messages: join, roster, admit, mute and hang-up.
 - Verify: our client shows up in a meeting's roster, with no media yet.
+- Ready from the captures: the epconv/join/leave bodies, updateEndpointState (mute), publishState/removeState (hand) and sendMessage (reactions); the headers; the Meet now creation. M9 can start with Meet now: send an offer with the same 13-line shape (media will not connect yet), then log every `callAgent/…` Trouter push our chat socket receives. That also answers whether the chat registration is enough.
 
 - [ ] **M10 Media transport**
 - ICE, SDES and DTLS SRTP, RTP and RTCP, including Microsoft's extensions.

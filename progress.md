@@ -9,7 +9,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - M0–M4 and M6 are done.
   - **M5** (compose) is implemented, with its API verified live; the UI click-through is deferred.
   - **M7** (non-call features) is about two-thirds done.
-- **Phase 2** (meetings and screenshare): M8 static recon done 2026-11-03 (`docs/calling.md`); waiting on Boss's captures. Calls tab with call history done 2026-11-03. **Phase 3** (Linux and Windows) hasn't started.
+- **Phase 2** (meetings and screenshare): M8 static recon done 2026-11-03, and Boss's call captures analysed 2026-11-04 (`docs/calling.md`). The HTTP signaling is verified; the Trouter callbacks and the MP's SDP answer still need one worker-side capture. Calls tab with call history done 2026-11-03. **Phase 3** (Linux and Windows) hasn't started.
 - 100 tests pass (`cargo test --workspace`). The ponytail quality review's must/should findings are all fixed (`ponytail-review-2026-11-02.md` and `review-fixes-report-2026-11-02.md` sit next to the repo, in `/Users/seb/orca/workspaces/msteams-rework/`). The working tree is committed. The full history is in `git log` and the dated entries below.
 
 ### What works today, against Boss's real tenant
@@ -114,6 +114,26 @@ These are listed in `plan.md` under "Deferred checks":
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-04: M8 part 2, call captures analysed (research and docs only, no app code)
+
+Boss's web-client captures `call-a-meetnow.har`, `call-b-testcall.har` and `call-c-screenshare.har` (plus the `call-*-webrtc.txt` dumps) were parsed offline with throwaway Python scripts in the session scratchpad. Nothing was replayed or called. `docs/calling.md` is updated (§3–§7 confirmed or corrected inline, new §5d–5f, "Our offer on the wire", §10 statuses and a "Next capture" recipe), with short notes in `docs/protocol.md` and `plan.md`.
+
+- **Confirmed:**
+  - epconv, conv, cc and broker all accept `X-Skypetoken` (no 401). The exact `X-Microsoft-Skype-Client`, `endpointCapabilities 73463`, `clientEndpointCapabilities 114259690` and `endpointMetadata {holographicCapabilities:3}` are known.
+  - Callback URLs are `<surl>callAgent/<session>/<8hex>/…` on a normal `/v4/f/` surl.
+  - Screenshare is reinviteless (`updateParticipantProperties` + `updateMediaDescriptions` mid 11 `sendonly`, tag `<participantId>;ss_N`). The camera works the same way on mid 1, plus `applyChannelParameters`.
+  - Mute, raise/lower hand, reactions and leave bodies are known. There is one host candidate and no trickle.
+- **Corrected:**
+  - Meet now = MT `privateMeeting/schedulingService/create`, then epconv **without** `callInvitation`, then a join POST with the SDP to `conversationController`. The test call = epconv with SDP, then `/add` the `28:` echo bot.
+  - There is no `applicationType`. The SDP has `b=CT:4000`, `RTP/SAVP` on video, no Opus `usedtx`, `SATINFB` offered first and AV1 offered. The offer has 13 m-lines: audio, 6 send/recv video, 4 recv-only video, sharing, x-data.
+- **Broker `subscribe`** is a 20 s long-poll that only ever returned an empty `message`. It is not the callback channel.
+- **Still open:**
+  - The MP's SDP answer and every Trouter callback payload: no websocket in the HARs, and `PeerConnections` is empty in the dumps.
+  - The calling registrar values, TRAP, the ack and keepalive requests, and the MCP schemas.
+  - Cheapest next step: one capture from the calling worker's DevTools (`chrome://inspect/#workers`), or a console hook on `setRemoteDescription`.
+- **Safety:** offline only. No calling endpoint was contacted, no Trouter was opened and nothing from the captures was copied into the repo (ids, names, tokens redacted in the docs).
+- **Tests:** no Rust code changed, so `cargo test` / `cargo build` were not re-run.
 
 ## 2026-11-03: Calls app, call history (no media)
 
