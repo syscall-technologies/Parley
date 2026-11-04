@@ -27,6 +27,8 @@ pub mod speakers;
 pub mod video;
 #[cfg(target_os = "macos")]
 pub mod webcam;
+#[cfg(target_os = "macos")]
+mod vpio;
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
@@ -838,6 +840,11 @@ impl Running {
     /// Muted, we send silence (the server learns it from `updateEndpointState`).
     pub fn set_muted(&self, muted: bool) {
         self.controls.muted.store(muted, Ordering::Relaxed);
+    }
+
+    /// Echo cancellation reopens the devices on the next frame; noise suppression is instant.
+    pub fn set_processing(&self, p: audio::Processing) {
+        self.controls.set_processing(p);
     }
 
     pub fn stop(mut self) -> Stats {

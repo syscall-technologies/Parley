@@ -369,11 +369,12 @@ impl Shell {
             cx.notify();
             return;
         }
-        let mut audio = AudioConfig { source: Source::Mic(self.settings.mic_device.clone()), sink: Sink::Speaker(self.settings.speaker_device.clone()) };
+        let processing = self.settings.audio_processing();
+        let mut audio = AudioConfig { source: Source::Mic(self.settings.mic_device.clone()), sink: Sink::Speaker(self.settings.speaker_device.clone()), processing };
         // Dev aid for automated runs: a test tone or silence out, nothing played, never the mic.
         match std::env::var("MSTEAMS_DEBUG_CALL_AUDIO").as_deref() {
-            Ok("tone") => audio = AudioConfig { source: Source::Tone, sink: Sink::Discard },
-            Ok("silence") => audio = AudioConfig { source: Source::Silence, sink: Sink::Discard },
+            Ok("tone") => audio = AudioConfig { source: Source::Tone, sink: Sink::Discard, processing },
+            Ok("silence") => audio = AudioConfig { source: Source::Silence, sink: Sink::Discard, processing },
             _ => {}
         }
         let (tx, rx) = mpsc::unbounded_channel();
@@ -1510,6 +1511,14 @@ impl Shell {
         cx.notify();
     }
 
+    /// Saves the change and applies it to the running call, if any.
+    fn set_audio_processing(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
+        self.update_settings(cx, f);
+        if let Some(call) = &self.call {
+            call.read(cx).handle.set_processing(self.settings.audio_processing());
+        }
+    }
+
     fn set_show_resource_bar(&mut self, show: bool, cx: &mut Context<Self>) {
         self.settings.show_resource_bar = show;
         if let Some(backend) = self.backend() {
@@ -1617,6 +1626,24 @@ impl Shell {
                     .child(setting("Speaker", "Used from the next call on.", picker("speaker", outputs, self.settings.speaker_device.as_ref()), theme))
                     .child(setting("Camera", "Used from the next call on.", picker("camera", &self.cameras, self.settings.camera_device.as_ref()), theme))
             }))
+            .child(setting(
+                "Echo cancellation",
+                "Lets you use speakers without the others hearing an echo.",
+                Switch::new("echo-cancellation")
+                    .checked(self.settings.echo_cancellation)
+                    .on_change(cx.listener(|shell, v: &bool, _, cx| shell.set_audio_processing(cx, |s| s.echo_cancellation = *v)))
+                    .into_any_element(),
+                theme,
+            ))
+            .child(setting(
+                "Noise suppression",
+                "Reduces background noise from your microphone.",
+                Switch::new("noise-suppression")
+                    .checked(self.settings.noise_suppression)
+                    .on_change(cx.listener(|shell, v: &bool, _, cx| shell.set_audio_processing(cx, |s| s.noise_suppression = *v)))
+                    .into_any_element(),
+                theme,
+            ))
             .child(setting(
                 "Test call",
                 "Call the Teams echo bot: record a short message and hear it played back.",
