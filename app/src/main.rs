@@ -16,6 +16,7 @@ mod links;
 mod shell;
 mod stats;
 mod theme;
+mod video_tile;
 
 use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
