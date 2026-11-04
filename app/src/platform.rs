@@ -1,4 +1,4 @@
-//! Small OS integrations gpui doesn't cover: dock badge and user idle time.
+//! Small OS integrations gpui doesn't cover: dock badge, user idle time, the share outline.
 
 /// Shows `count` on the app's dock icon (hidden at 0). Must run on the main thread.
 #[cfg(target_os = "macos")]
@@ -31,4 +31,109 @@ pub fn idle_seconds() -> f64 {
 #[cfg(not(target_os = "macos"))]
 pub fn idle_seconds() -> f64 {
     0.0
+}
+
+/// The red outline Teams draws around what we share: a borderless, transparent, click-through
+/// window over the display or window. Our own windows are excluded from the capture, so it
+/// never shows in the shared picture. Main thread only; closes on drop.
+#[cfg(target_os = "macos")]
+pub struct ShareOutline {
+    window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+    /// `CGWindowID` to follow, for a shared window.
+    follow: Option<u32>,
+}
+
+#[cfg(target_os = "macos")]
+impl ShareOutline {
+    const BORDER: f64 = 4.;
+
+    pub fn new(source: &teams_media::screen::Source) -> Option<Self> {
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::{NSBackingStoreType, NSBox, NSBoxType, NSColor, NSFloatingWindowLevel, NSTitlePosition, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask};
+
+        let mtm = MainThreadMarker::new()?;
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                mtm.alloc(),
+                objc2_foundation::NSRect::ZERO,
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        // SAFETY: we own the window through `Retained` and close it in `drop`.
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.setOpaque(false);
+        window.setBackgroundColor(Some(&NSColor::clearColor()));
+        window.setHasShadow(false);
+        window.setIgnoresMouseEvents(true);
+        window.setLevel(NSFloatingWindowLevel);
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::Stationary | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+        let frame = NSBox::new(mtm);
+        frame.setBoxType(NSBoxType::Custom);
+        frame.setTitlePosition(NSTitlePosition::NoTitle);
+        frame.setBorderWidth(Self::BORDER);
+        frame.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(0xc4 as f64 / 255., 0x31 as f64 / 255., 0x4b as f64 / 255., 1.));
+        frame.setFillColor(&NSColor::clearColor());
+        window.setContentView(Some(&frame));
+        let follow = (source.kind == teams_media::screen::SourceKind::Window).then_some(source.id);
+        let outline = Self { window, follow };
+        outline.place(source.frame);
+        outline.window.orderFrontRegardless();
+        Some(outline)
+    }
+
+    /// Moves onto the shared window's current frame (call every ~250 ms); no-op for a display.
+    pub fn follow(&self) {
+        if let Some(rect) = self.follow.and_then(window_bounds) {
+            self.place(rect);
+        }
+    }
+
+    /// `frame`: global points, top-left origin, as ScreenCaptureKit and CGWindowList give it.
+    fn place(&self, (x, y, w, h): (f64, f64, f64, f64)) {
+        use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+        let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+        // AppKit's origin is the bottom-left of the primary display.
+        let Some(primary) = objc2_app_kit::NSScreen::screens(mtm).firstObject() else { return };
+        let flipped = primary.frame().size.height - (y + h);
+        // A window gets the outline around it; a display has it along its edges.
+        let pad = if self.follow.is_some() { Self::BORDER } else { 0. };
+        let rect = NSRect::new(NSPoint::new(x - pad, flipped - pad), NSSize::new(w + 2. * pad, h + 2. * pad));
+        if self.window.frame() != rect {
+            self.window.setFrame_display(rect, true);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ShareOutline {
+    fn drop(&mut self) {
+        self.window.close();
+    }
+}
+
+/// A window's frame from the window server: global points, top-left origin.
+#[cfg(target_os = "macos")]
+fn window_bounds(id: u32) -> Option<(f64, f64, f64, f64)> {
+    use objc2_core_foundation::{CFDictionary, CGRect};
+    use objc2_core_graphics::{CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowBounds};
+
+    let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionIncludingWindow, id)?;
+    if list.count() == 0 {
+        return None;
+    }
+    let mut rect = CGRect::default();
+    // SAFETY: the list holds CFDictionaries, and kCGWindowBounds is a CFDictionary rect.
+    unsafe {
+        let info = &*(list.value_at_index(0) as *const CFDictionary);
+        let bounds = info.value((kCGWindowBounds as *const objc2_core_foundation::CFString).cast()) as *const CFDictionary;
+        if bounds.is_null() || !CGRectMakeWithDictionaryRepresentation(Some(&*bounds), &mut rect) {
+            return None;
+        }
+    }
+    Some((rect.origin.x, rect.origin.y, rect.size.width, rect.size.height))
 }

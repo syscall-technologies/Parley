@@ -5,19 +5,27 @@
 //! it carries str0m's ICE credentials and DTLS fingerprint ([`Media::local`]). The MP's
 //! answer is read by [`msdp::parse_answer`] and applied through str0m's Direct API, so no
 //! standard SDP is exchanged with str0m. Audio (M11, [`audio`]): Opus both ways, a jitter
-//! buffer and the devices through cpal. docs/calling.md §7, §9, §13 and §14.
+//! buffer and the devices through cpal. Screen sharing (M12): [`screen`] captures and encodes,
+//! this thread packetizes ([`h264`]) and adapts ([`share`]) on mid 11. docs/calling.md §7,
+//! §9, §13–§15.
 
 pub mod audio;
+pub mod h264;
 pub mod jitter;
 pub mod msdp;
 pub mod opus;
+#[cfg(target_os = "macos")]
+pub mod screen;
+pub mod share;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use str0m::bwe::{Bitrate, BweKind};
 use str0m::ice::IceCreds;
 use str0m::media::{MediaKind, Pt};
 use str0m::net::{Protocol, Receive};
@@ -31,6 +39,15 @@ const OPUS_PT: u8 = 111;
 /// A 20 ms Opus frame of silence (TOC 0xF8: CELT fullband 20 ms, mono, one frame).
 pub(crate) const OPUS_SILENCE: [u8; 3] = [0xF8, 0xFF, 0xFE];
 const FRAME: Duration = Duration::from_millis(20);
+/// The sharing m-line, and the MP's H.264 and RTX payload types on it (the MP answers with
+/// its own PTs, the same in every answer so far: §7). str0m's codec config is fixed when the
+/// engine is built, before the answer, so they are registered up front and checked later.
+const SHARE_MID: &str = "11";
+const SHARE_PT: u8 = 107;
+const SHARE_RTX_PT: u8 = 99;
+/// RTP payload budget per packet: under str0m's 1150-byte datagram target, after the RTP
+/// header, extensions and the SRTP tag.
+const VIDEO_MTU: usize = 1000;
 const STATS_EVERY: Duration = Duration::from_secs(5);
 
 /// What goes in our offer.
@@ -55,6 +72,34 @@ pub struct Stats {
     pub other_rtp_in: u64,
     pub audio_out: u64,
     pub audio: audio::AudioStats,
+    pub share: ShareStats,
+}
+
+/// Screen sharing counters (cumulative while a share runs) and the latest estimates.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ShareStats {
+    pub active: bool,
+    /// Frames SCK delivered with new content, and unchanged (idle) ones.
+    pub captured: u64,
+    pub idle: u64,
+    pub frames: u64,
+    pub keyframes: u64,
+    pub packets: u64,
+    pub bytes: u64,
+    pub encode_errors: u64,
+    pub dropped: u64,
+    /// PLI and FIR received for our sharing SSRC (all, before throttling).
+    pub keyframe_requests: u64,
+    /// From str0m's egress stats of mid 11: NACKs received, and whether the MP's RTCP
+    /// receiver reports for our SSRC arrive (`remote_packets` is what it says it got).
+    pub nacks: u64,
+    pub remote_reports: bool,
+    pub remote_lost: u64,
+    pub rtt_ms: u32,
+    pub twcc_bps: u64,
+    pub remb_bps: u64,
+    pub target_bps: u32,
+    pub target_fps: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +113,8 @@ pub enum MediaEvent {
     Speaking(bool),
     /// A device could not be opened; the call goes on without it.
     AudioError(String),
+    /// The capture stopped by itself (the shared window closed, permission revoked).
+    ShareStopped(String),
     /// The engine stopped on its own (an error or ICE gave up).
     Closed(String),
 }
@@ -78,24 +125,36 @@ pub struct Media {
     socket: UdpSocket,
     local: SocketAddr,
     audio_ssrc: u32,
+    /// Our mid 11 SSRC and its RTX SSRC (the offer's `ssrc-group:FID`).
+    share_ssrc: (u32, u32),
+    /// The answer has our H.264 PT on mid 11.
+    share_ok: bool,
 }
 
 impl Media {
-    /// `socket` is our host candidate; `audio_ssrc` is the one in the offer's `x-ssrc-range`.
-    pub fn new(socket: UdpSocket, audio_ssrc: u32) -> Result<Self, String> {
+    /// `socket` is our host candidate; `audio_ssrc` is the one in the offer's `x-ssrc-range`,
+    /// `share_ssrc` the mid 11 SSRC and its RTX SSRC.
+    pub fn new(socket: UdpSocket, audio_ssrc: u32, share_ssrc: (u32, u32)) -> Result<Self, String> {
         let local = socket.local_addr().map_err(|e| e.to_string())?;
-        // RTP mode: we write and count packets ourselves (no codecs yet). Extension ids
-        // as in our offer (§7).
-        let mut rtc = Rtc::builder()
+        // RTP mode: we write and count packets ourselves. Extension ids as in our offer
+        // (§7). BWE (TWCC) starts at the web client's `sendSideBWSeed`.
+        let mut config = Rtc::builder()
             .set_rtp_mode(true)
             .clear_extension_map()
             .set_extension(2, Extension::AbsoluteSendTime)
             .set_extension(3, Extension::TransportSequenceNumber)
             .set_extension(4, Extension::RtpMid)
             .set_local_ice_credentials(IceCreds::new())
-            .build(Instant::now());
+            .enable_bwe(Some(Bitrate::bps(share::START_BITRATE as u64)))
+            .set_stats_interval(Some(STATS_EVERY))
+            .clear_codecs()
+            .enable_opus(true, false);
+        config.codec_config().add_h264(SHARE_PT.into(), Some(SHARE_RTX_PT.into()), true, 0x42e01f);
+        let mut rtc = config.build(Instant::now());
+        // No video yet: keep the estimator from probing for bandwidth nobody uses.
+        rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::kbps(64));
         rtc.add_local_candidate(Candidate::host(local, "udp").map_err(|e| e.to_string())?);
-        Ok(Self { rtc, socket, local, audio_ssrc })
+        Ok(Self { rtc, socket, local, audio_ssrc, share_ssrc, share_ok: false })
     }
 
     pub fn local(&mut self) -> Local {
@@ -144,23 +203,43 @@ impl Media {
                 api.expect_stream_rx(ssrc.into(), None, AUDIO_MID.into(), None);
             }
         }
+        // Sharing: our stream on mid 11, sent only while sharing (§5f: the server learns it
+        // from updateMediaDescriptions, the SDP line is negotiated up front).
+        let share = answer.line(SHARE_MID);
+        self.share_ok = share.is_some_and(|l| l.pt("H264") == Some(SHARE_PT));
+        if !self.share_ok {
+            log::warn!("media: sharing unavailable, mid {SHARE_MID} answers {:?}", share.map(|l| &l.codecs));
+        }
+        api.declare_media(SHARE_MID.into(), MediaKind::Video);
+        let tx = api.declare_stream_tx(self.share_ssrc.0.into(), Some(self.share_ssrc.1.into()), SHARE_MID.into(), None);
+        tx.set_rtx_cache(1024, Duration::from_secs(3), None);
         self.socket.set_read_timeout(Some(Duration::from_millis(1))).map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
         let controls = Arc::new(audio::Controls::default());
+        let (share_tx, share_rx) = std::sync::mpsc::channel();
+        let share_ok = self.share_ok;
         let thread = std::thread::Builder::new()
             .name("media".into())
             .spawn({
                 let (stop, controls) = (stop.clone(), controls.clone());
-                move || self.run(&stop, audio, controls, on_event)
+                move || self.run(&stop, audio, controls, share_rx, on_event)
             })
             .map_err(|e| e.to_string())?;
-        Ok(Running { stop, controls, thread: Some(thread) })
+        Ok(Running { stop, controls, share: share_tx, share_ok, thread: Some(thread) })
     }
 
     /// The canonical str0m loop: drain `poll_output` to a timeout, then wait for one input
     /// (a packet, the timeout or our next audio frame) and feed it.
-    fn run(mut self, stop: &AtomicBool, config: audio::AudioConfig, controls: Arc<audio::Controls>, mut on_event: impl FnMut(MediaEvent)) -> Stats {
+    fn run(
+        mut self,
+        stop: &AtomicBool,
+        config: audio::AudioConfig,
+        controls: Arc<audio::Controls>,
+        share_cmds: Receiver<ShareCmd>,
+        mut on_event: impl FnMut(MediaEvent),
+    ) -> Stats {
         let mut stats = Stats::default();
+        let mut sharing: Option<Sharing> = None;
         let mut pipeline = match audio::Pipeline::new(&config, controls) {
             Ok((p, errors)) => {
                 errors.into_iter().for_each(|e| on_event(MediaEvent::AudioError(e)));
@@ -196,6 +275,30 @@ impl Media {
                             let dtls = self.rtc.direct_api().dtls_protocol_version().map(|v| format!("{v:?}")).unwrap_or_default();
                             on_event(MediaEvent::Connected { remote, dtls });
                         }
+                        Event::KeyframeRequest(r) if r.mid == SHARE_MID.into() => {
+                            stats.share.keyframe_requests += 1;
+                            if let Some(sh) = &mut sharing {
+                                sh.adapter.request_keyframe();
+                            }
+                        }
+                        Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
+                            stats.share.twcc_bps = estimate.as_u64();
+                            if let Some(sh) = &mut sharing {
+                                sh.adapter.on_twcc(estimate.as_u64());
+                            }
+                        }
+                        Event::EgressBitrateEstimate(BweKind::Remb { estimate, mid }) if mid == SHARE_MID.into() => {
+                            stats.share.remb_bps = estimate.as_u64();
+                            if let Some(sh) = &mut sharing {
+                                sh.adapter.on_remb(estimate.as_u64());
+                            }
+                        }
+                        Event::MediaEgressStats(e) if e.mid == SHARE_MID.into() => {
+                            stats.share.nacks = e.nacks;
+                            stats.share.remote_reports |= e.remote.is_some();
+                            stats.share.remote_lost = e.remote.map(|r| r.packets_lost).unwrap_or(0);
+                            stats.share.rtt_ms = e.rtt.map(|d| d.as_millis() as u32).unwrap_or(0);
+                        }
                         Event::RtpPacket(p) => {
                             if p.header.payload_type == Pt::from(OPUS_PT) || self.audio_rx(p.header.ssrc) {
                                 stats.audio_in += 1;
@@ -220,10 +323,51 @@ impl Media {
                 return stats;
             }
             let now = Instant::now();
+            match share_cmds.try_recv() {
+                Ok(ShareCmd::Start(sh)) => {
+                    // Probe up to the sharing ceiling; the estimate drives the encoder.
+                    self.rtc.bwe().set_bitrate(Bitrate::bps(share::MIN_BITRATE as u64), Bitrate::bps(share::MAX_BITRATE as u64));
+                    stats.share = ShareStats { active: true, ..Default::default() };
+                    sharing = Some(*sh);
+                }
+                Ok(ShareCmd::Stop) => {
+                    sharing = None;
+                    stats.share.active = false;
+                    self.rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::kbps(64));
+                }
+                Err(_) => {}
+            }
+            if let Some(sh) = &mut sharing {
+                let target = sh.adapter.target();
+                sh.controls.bitrate.store(target.bitrate, Ordering::Relaxed);
+                sh.controls.fps.store(target.fps, Ordering::Relaxed);
+                if sh.adapter.take_keyframe(now) {
+                    sh.controls.keyframe.store(true, Ordering::Relaxed);
+                }
+                (stats.share.target_bps, stats.share.target_fps) = (target.bitrate, target.fps);
+                if let Some(why) = sh.capture_stopped() {
+                    on_event(MediaEvent::ShareStopped(why));
+                    sharing = None;
+                    stats.share.active = false;
+                    continue;
+                }
+                // One encoded frame per drain, like the audio frame below.
+                if let Ok(frame) = sh.frames.try_recv() {
+                    let n = sh.send(&mut self.rtc, self.share_ssrc.0, &frame, now);
+                    stats.share.frames += 1;
+                    stats.share.keyframes += frame.keyframe as u64;
+                    stats.share.packets += n as u64;
+                    stats.share.bytes += frame.data.len() as u64;
+                    continue;
+                }
+            }
             if now >= next_stats {
                 next_stats = now + STATS_EVERY;
                 if let Some(p) = &mut pipeline {
                     stats.audio = p.take_stats();
+                }
+                if let Some(sh) = &sharing {
+                    sh.capture_stats(&mut stats.share);
                 }
                 on_event(MediaEvent::Stats(stats));
             }
@@ -253,6 +397,10 @@ impl Media {
             let mut wake = timeout.min(next_stats);
             if connected {
                 wake = wake.min(next_frame);
+            }
+            if sharing.is_some() {
+                // Encoded frames arrive on a channel: look again within 5 ms.
+                wake = wake.min(now + Duration::from_millis(5));
             }
             let wait = wake.saturating_duration_since(now).clamp(Duration::from_millis(1), Duration::from_millis(50));
             let _ = self.socket.set_read_timeout(Some(wait));
@@ -285,14 +433,99 @@ impl Media {
     }
 }
 
+enum ShareCmd {
+    Start(Box<Sharing>),
+    Stop,
+}
+
+/// One share on the media thread: the capture (macOS), its encoded frames, the adapter and
+/// our RTP state on mid 11.
+struct Sharing {
+    #[cfg(target_os = "macos")]
+    capture: screen::Capture,
+    frames: Receiver<share::Encoded>,
+    controls: Arc<share::Controls>,
+    adapter: share::Adapter,
+    seq: u64,
+    ts_base: u32,
+    started: Instant,
+}
+
+impl Sharing {
+    /// Packetizes one access unit onto our mid 11 stream; returns the packet count.
+    fn send(&mut self, rtc: &mut Rtc, ssrc: u32, frame: &share::Encoded, now: Instant) -> usize {
+        let nalus = h264::avcc_nalus(&frame.data);
+        let payloads = h264::packetize(&nalus, VIDEO_MTU);
+        let ts = self.ts_base.wrapping_add((frame.at.saturating_duration_since(self.started).as_micros() * 9 / 100) as u32);
+        let mut api = rtc.direct_api();
+        let Some(tx) = api.stream_tx(&Ssrc::from(ssrc)) else { return 0 };
+        let n = payloads.len();
+        for (i, p) in payloads.into_iter().enumerate() {
+            tx.write_rtp(RtpWrite::new(SHARE_PT.into(), self.seq.into(), ts, now, p).marker(i + 1 == n).nackable(true));
+            self.seq += 1;
+        }
+        n
+    }
+
+    fn capture_stopped(&self) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        return self.capture.stopped();
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
+    #[allow(unused_variables)]
+    fn capture_stats(&self, s: &mut ShareStats) {
+        #[cfg(target_os = "macos")]
+        {
+            let c = self.capture.stats();
+            s.captured = c.complete.load(Ordering::Relaxed);
+            s.idle = c.idle.load(Ordering::Relaxed);
+            s.encode_errors = c.encode_errors.load(Ordering::Relaxed);
+            s.dropped = c.dropped.load(Ordering::Relaxed);
+        }
+    }
+}
+
 /// The media thread; stopping it closes DTLS and returns the final counters.
 pub struct Running {
     stop: Arc<AtomicBool>,
     controls: Arc<audio::Controls>,
+    share: Sender<ShareCmd>,
+    share_ok: bool,
     thread: Option<JoinHandle<Stats>>,
 }
 
 impl Running {
+    /// Starts capturing and sending `source` on mid 11 and returns the encoded size. The
+    /// signaling (`Call::start_sharing`) follows once this succeeds.
+    #[cfg(target_os = "macos")]
+    pub fn start_share(&self, source: &screen::Source) -> Result<(u32, u32), String> {
+        if !self.share_ok {
+            return Err("the media processor did not accept H.264 on the sharing line".into());
+        }
+        let controls = Arc::new(share::Controls::default());
+        let (tx, frames) = std::sync::mpsc::channel();
+        let capture = screen::Capture::start(source, controls.clone(), tx)?;
+        let size = capture.size;
+        let sharing = Sharing {
+            capture,
+            frames,
+            controls,
+            adapter: share::Adapter::new(share::MAX_BITRATE),
+            seq: rand::random::<u16>() as u64,
+            ts_base: rand::random(),
+            started: Instant::now(),
+        };
+        self.share.send(ShareCmd::Start(Box::new(sharing))).map_err(|_| "media stopped".to_string())?;
+        Ok(size)
+    }
+
+    /// Stops the capture (on the media thread, which drops it).
+    pub fn stop_share(&self) {
+        let _ = self.share.send(ShareCmd::Stop);
+    }
+
     /// Muted, we send silence (the server learns it from `updateEndpointState`).
     pub fn set_muted(&self, muted: bool) {
         self.controls.muted.store(muted, Ordering::Relaxed);

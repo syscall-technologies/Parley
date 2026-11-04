@@ -1,0 +1,65 @@
+// A synthetic window to share in automated runs (Boss's privacy rule: never share real
+// windows). Title "msteams share test". A static test pattern by default; `--moving` scrolls
+// text and moves a bar at 60 fps (worst case for the encoder); `--fullscreen` covers the
+// main display (for the 60 s measurement, so a display share shows only this pattern).
+//   swift tools/share-test-window.swift [--moving] [--fullscreen]
+import AppKit
+
+let args = CommandLine.arguments
+let moving = args.contains("--moving")
+let fullscreen = args.contains("--fullscreen")
+
+final class Pattern: NSView {
+    var t = 0.0
+    override var isFlipped: Bool { true }
+    override func draw(_ dirty: NSRect) {
+        NSColor.white.setFill()
+        bounds.fill()
+        // Colour bars along the top.
+        let colors: [NSColor] = [.white, .yellow, .cyan, .green, .magenta, .red, .blue, .black]
+        let w = bounds.width / CGFloat(colors.count)
+        for (i, c) in colors.enumerated() {
+            c.setFill()
+            NSRect(x: CGFloat(i) * w, y: 0, width: w + 1, height: 120).fill()
+        }
+        // Lines of text, like a document or a code editor.
+        let font = NSFont.monospacedSystemFont(ofSize: 16, weight: .regular)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
+        let offset = moving ? Int(t * 30) : 0
+        var y: CGFloat = 140
+        var line = offset
+        while y < bounds.height {
+            let s = String(format: "%05d  fn share_frame(ctx: &mut Encoder, frame: &Frame) -> Result<Packet, Error> { /* test pattern */ }", line)
+            (s as NSString).draw(at: NSPoint(x: 24, y: y), withAttributes: attrs)
+            y += 22
+            line += 1
+        }
+        if moving {
+            NSColor.systemRed.setFill()
+            let x = (sin(t * 2) * 0.5 + 0.5) * (bounds.width - 200)
+            NSRect(x: x, y: 130, width: 200, height: bounds.height - 130).fill()
+        }
+    }
+}
+
+// Keep animating when the window is behind others (App Nap would slow the timer).
+let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "share test pattern")
+let app = NSApplication.shared
+app.setActivationPolicy(.regular)
+let screen = NSScreen.main!.frame
+let rect = fullscreen ? screen : NSRect(x: 200, y: 200, width: 960, height: 600)
+let style: NSWindow.StyleMask = fullscreen ? [.borderless] : [.titled, .closable, .resizable]
+let window = NSWindow(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
+window.title = "msteams share test"
+if fullscreen { window.level = .screenSaver }
+let view = Pattern(frame: rect)
+window.contentView = view
+window.makeKeyAndOrderFront(nil)
+app.activate(ignoringOtherApps: true)
+if moving {
+    Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { _ in
+        view.t += 1.0 / 60.0
+        view.needsDisplay = true
+    }
+}
+app.run()

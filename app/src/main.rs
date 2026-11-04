@@ -9,6 +9,8 @@ mod emoji_picker;
 mod platform;
 mod search;
 mod settings;
+#[cfg(target_os = "macos")]
+mod share_picker;
 mod conversation;
 mod links;
 mod shell;
@@ -36,6 +38,17 @@ fn main() {
         gpui_component::init(cx);
         theme::apply(settings::ThemePref::System, None, cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
+        // Dev aid for screenshots: the share picker alone, no call.
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("MSTEAMS_DEBUG_SHARE_PICKER").is_some() {
+            cx.open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() }, |window, cx| {
+                let picker = cx.new(|cx| share_picker::SharePicker::new(window, cx));
+                cx.new(|cx| Root::new(picker, window, cx))
+            })
+            .expect("open window");
+            cx.activate(true);
+            return;
+        }
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

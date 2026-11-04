@@ -17,6 +17,8 @@ pub const CLIENT: &str = "SkypeSpaces/1415/26101515216/os=macos; osVer=10.15.7; 
 const ENDPOINT_CAPABILITIES: u64 = 73463;
 const CLIENT_ENDPOINT_CAPABILITIES: u64 = 114259690;
 const LANGUAGE: &str = "en-us";
+/// The screen sharing m-line (`applicationsharing-video`) of our offer.
+pub const SHARE_MID: &str = "11";
 /// The echo bot behind Settings → Devices → Make a test call.
 pub const ECHO_BOT: &str = "28:cf28171e-fcfd-47e4-a1d6-79460b0b3ca0";
 
@@ -294,6 +296,30 @@ pub fn leave_body(me: &Me) -> Value {
     })
 }
 
+/// Screenshare, step 1 (`links.updateParticipantProperties`, capture c): we become the screen
+/// sharer. `sequenceNumber` was 1 for every share in the capture.
+pub fn screen_sharer_body(me: &Me, cb: &Callbacks) -> Value {
+    json!({
+        "from": {"id": me.mri, "endpointId": me.endpoint_id, "participantId": me.participant_id},
+        "to": [{"id": me.mri, "propertyBag": {"screenSharerAttributes": {"sequenceNumber": 1, "value": {"source": 1}}}}],
+        "links": {"updateParticipantPropertiesStatus": cb.link("conversation/updateParticipantPropertiesStatus")},
+        "operationId": uuid_v4(),
+    })
+}
+
+/// Screenshare, step 2 (`callAcceptance.links.updateMediaDescriptions`, reinviteless): the
+/// intent per video mid. Camera off: mids 1–6 receive only; sharing flips mid 11 to
+/// `sendonly`. `tag` is `<participantId>;ss_<N>` (N counts shares, the stop reuses it).
+pub fn media_descriptions_body(sharing: bool, tag: &str, request_id: u32) -> Value {
+    let mut descriptions: Vec<Value> = ["1", "2", "3", "4", "5", "6"].iter().map(|mid| json!({"mid": mid, "direction": "recvonly"})).collect();
+    descriptions.push(if sharing {
+        json!({"mid": SHARE_MID, "direction": "sendonly", "label": "applicationsharing-video"})
+    } else {
+        json!({"mid": SHARE_MID, "direction": "recvonly"})
+    });
+    json!({"UpdateMediaDescriptions": {"mediaDescriptions": {"descriptions": descriptions, "negotiationTag": tag, "requestId": request_id}}})
+}
+
 /// `links.callLeg` keepalive, every 0.9 × `callKeepAliveInterval`.
 pub fn keepalive_body() -> Value {
     json!({"callParticipantUpdate": {}})
@@ -362,6 +388,9 @@ pub struct Endpoint {
     pub in_lobby: bool,
     /// `endpointState.state.isMuted`, present after the first mute toggle.
     pub muted: Option<bool>,
+    /// A `call.mediaStreams` entry of type `applicationsharing-video` that sends: this
+    /// endpoint is sharing its screen.
+    pub sharing: bool,
 }
 
 impl Participant {
@@ -390,6 +419,12 @@ pub fn parse_roster(v: &Value) -> Vec<Participant> {
                             in_call: e.get("call").is_some(),
                             in_lobby: e.get("lobby").is_some(),
                             muted: e.pointer("/endpointState/state/isMuted").and_then(Value::as_bool),
+                            sharing: e.pointer("/call/mediaStreams").and_then(Value::as_array).is_some_and(|streams| {
+                                streams.iter().any(|s| {
+                                    s.get("type").and_then(Value::as_str) == Some("applicationsharing-video")
+                                        && s.get("direction").and_then(Value::as_str).is_some_and(|d| d.starts_with("send"))
+                                })
+                            }),
                         })
                         .collect()
                 })
@@ -445,12 +480,16 @@ pub struct Call {
     pub conversation: Option<Conversation>,
     pub acceptance: Option<Acceptance>,
     state_seq: u32,
+    /// `updateMediaDescriptions` request ids (the join's offer used 1).
+    md_request: u32,
+    /// Shares so far, for the `ss_<N>` negotiation tag.
+    shares: u32,
 }
 
 impl Call {
     pub fn new(me: Me, surl: &str) -> Self {
         let session_id = uuid_v4();
-        Self { cb: Callbacks::new(surl, &session_id), me, chain_id: uuid_v4(), session_id, conversation: None, acceptance: None, state_seq: 0 }
+        Self { cb: Callbacks::new(surl, &session_id), me, chain_id: uuid_v4(), session_id, conversation: None, acceptance: None, state_seq: 0, md_request: 1, shares: 0 }
     }
 
     /// Applies a Trouter request to this call; `None` if it belongs to another call.
@@ -535,6 +574,36 @@ impl Call {
         let url = self.link("updateEndpointState")?;
         post(session, &self.chain_id, &url, &endpoint_state_body(&self.me, self.state_seq, muted)).await?;
         Ok(())
+    }
+
+    /// Starts sharing (reinviteless, §5f): we become the screen sharer, then mid 11 goes
+    /// `sendonly`. The media must already be sending on mid 11.
+    pub async fn start_sharing(&mut self, session: &Session) -> Result<()> {
+        let url = self.link("updateParticipantProperties")?;
+        post(session, &self.chain_id, &url, &screen_sharer_body(&self.me, &self.cb)).await?;
+        self.shares += 1;
+        self.update_media_descriptions(session, true).await
+    }
+
+    /// Stops sharing: mid 11 back to `recvonly`, same negotiation tag.
+    pub async fn stop_sharing(&mut self, session: &Session) -> Result<()> {
+        self.update_media_descriptions(session, false).await
+    }
+
+    async fn update_media_descriptions(&mut self, session: &Session, sharing: bool) -> Result<()> {
+        let url = self
+            .acceptance
+            .as_ref()
+            .and_then(|a| a.links.get("updateMediaDescriptions")?.as_str())
+            .ok_or(Error::Other("call: no updateMediaDescriptions link".into()))?
+            .to_string();
+        self.md_request += 1;
+        let tag = format!("{};ss_{}", self.me.participant_id, self.shares.max(1));
+        let resp = post(session, &self.chain_id, &url, &media_descriptions_body(sharing, &tag, self.md_request)).await?;
+        match resp.get("code").and_then(Value::as_i64) {
+            Some(0) | None => Ok(()),
+            Some(code) => Err(Error::Other(format!("updateMediaDescriptions: {code} {}", resp.get("phrase").and_then(Value::as_str).unwrap_or("")))),
+        }
     }
 
     pub async fn keepalive(&self, session: &Session) -> Result<()> {
@@ -663,12 +732,15 @@ pub struct OfferParams {
     pub fingerprint: String,
     /// Our audio SSRC (mid 0's `x-ssrc-range`), the one the media stack sends with.
     pub audio_ssrc: u32,
+    /// Our screenshare SSRC on mid 11 and its RTX SSRC (`ssrc-group:FID`, like the browser).
+    pub share_ssrc: u32,
+    pub share_rtx_ssrc: u32,
 }
 
 impl OfferParams {
     /// Fresh ICE credentials (4 and 24 characters, like the browser's).
     pub fn new(ip: IpAddr, port: u16, fingerprint: String) -> Self {
-        Self { ip, port, ufrag: ice_chars(4), pwd: ice_chars(24), fingerprint, audio_ssrc: rand::random() }
+        Self { ip, port, ufrag: ice_chars(4), pwd: ice_chars(24), fingerprint, audio_ssrc: rand::random(), share_ssrc: rand::random(), share_rtx_ssrc: rand::random() }
     }
 }
 
@@ -715,6 +787,7 @@ pub fn offer_sdp(p: &OfferParams) -> String {
                 let base = rand::random::<u32>() / 2;
                 (base, base + 99) // simulcast range for our camera
             }
+            11 => (p.share_ssrc, p.share_ssrc),
             _ => {
                 let x = rand::random::<u32>();
                 (x, x)
@@ -728,6 +801,10 @@ pub fn offer_sdp(p: &OfferParams) -> String {
         s += "a=extmap:2 http:\\\\www.webrtc.org\\experiments\\rtp-hdrext\\abs-send-time\r\na=extmap:3 http:\\\\www.ietf.org\\id\\draft-holmer-rmcat-transport-wide-cc-extensions-01\r\na=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\n";
         s += &common(mid, dir, label);
         s += &format!("a=rtcp-rsize\r\na=ssrc:{first} cname:{cname}\r\n");
+        if mid == 11 {
+            let rtx = p.share_rtx_ssrc;
+            s += &format!("a=ssrc:{rtx} cname:{cname}\r\na=ssrc-group:FID {first} {rtx}\r\n");
+        }
     }
     let ssrc: u32 = rand::random();
     s += &format!("m=x-data {port} RTP/SAVP 127 126\r\nc=IN IP4 {ip}\r\na=x-data-protocol:sctp\r\na=x-ssrc-range:{ssrc}-{ssrc}\r\n");
@@ -894,6 +971,26 @@ mod tests {
     }
 
     #[test]
+    fn share_bodies() {
+        // Capture c: start share = updateParticipantProperties, then mid 11 sendonly.
+        let b = screen_sharer_body(&me(), &Callbacks::new(SURL, "sess"));
+        assert_eq!(b["from"], json!({"id": me().mri, "endpointId": me().endpoint_id, "participantId": me().participant_id}));
+        assert_eq!(b["to"][0]["propertyBag"], json!({"screenSharerAttributes": {"sequenceNumber": 1, "value": {"source": 1}}}));
+        assert!(is_link(&b["links"]["updateParticipantPropertiesStatus"], "conversation/updateParticipantPropertiesStatus"));
+        assert_eq!(b["operationId"].as_str().unwrap().len(), 36);
+        let on = media_descriptions_body(true, "p1;ss_1", 2);
+        let md = &on["UpdateMediaDescriptions"]["mediaDescriptions"];
+        assert_eq!(md["negotiationTag"], "p1;ss_1");
+        assert_eq!(md["requestId"], 2);
+        let d = md["descriptions"].as_array().unwrap();
+        assert_eq!(d.len(), 7);
+        assert_eq!(d[0], json!({"mid": "1", "direction": "recvonly"}));
+        assert_eq!(d[6], json!({"mid": "11", "direction": "sendonly", "label": "applicationsharing-video"}));
+        let off = media_descriptions_body(false, "p1;ss_1", 3);
+        assert_eq!(off["UpdateMediaDescriptions"]["mediaDescriptions"]["descriptions"][6], json!({"mid": "11", "direction": "recvonly"}));
+    }
+
+    #[test]
     fn parses_conversation_and_acceptance() {
         // Join 200, redacted.
         let conv = json!({"conversationController": "https://fp/conv/X?i=1&e=2", "state": {"conversationType": "scheduledMeeting"},
@@ -924,14 +1021,15 @@ mod tests {
         // rosterUpdate (capture d), redacted.
         let r = json!({"type": "Delta", "sequenceNumber": 2, "participants": {
             "8:orgid:a": {"version": 2, "state": "active", "details": {"id": "8:orgid:a", "displayName": "Test User"},
-                "endpoints": {"e1": {"call": {"mediaStreams": [{"type": "audio", "sourceId": 201, "direction": "sendrecv"}]},
+                "endpoints": {"e1": {"call": {"mediaStreams": [{"type": "audio", "sourceId": 201, "direction": "sendrecv"},
+                        {"type": "applicationsharing-video", "sourceId": 212, "direction": "sendonly"}]},
                     "participantId": "p1", "endpointState": {"endpointStateSequenceNumber": 2, "state": {"isMuted": true}}}}},
             "8:orgid:b": {"details": {"displayName": "Gone"}, "endpoints": {"e2": {"participantId": "p2"}}}}});
         let mut p = parse_roster(&r);
         p.sort_by(|a, b| a.mri.cmp(&b.mri));
         assert_eq!(p.len(), 2);
         assert_eq!(p[0].name, "Test User");
-        assert_eq!(p[0].endpoints[0], Endpoint { id: "e1".into(), participant_id: "p1".into(), in_call: true, in_lobby: false, muted: Some(true) });
+        assert_eq!(p[0].endpoints[0], Endpoint { id: "e1".into(), participant_id: "p1".into(), in_call: true, in_lobby: false, muted: Some(true), sharing: true });
         assert!(p[0].present());
         assert!(!p[1].present());
         assert!(parse_roster(&json!({})).is_empty());
@@ -943,7 +1041,7 @@ mod tests {
             mri: mri.into(),
             name: mri.to_uppercase(),
             state: "active".into(),
-            endpoints: vec![Endpoint { id: "e".into(), participant_id: "p".into(), in_call, in_lobby: false, muted }],
+            endpoints: vec![Endpoint { id: "e".into(), participant_id: "p".into(), in_call, in_lobby: false, muted, sharing: false }],
         };
         let mut roster = vec![];
         merge_roster(&mut roster, vec![p("8:me", true, None)]);
@@ -1007,6 +1105,9 @@ mod tests {
         assert!(sdp.contains(&format!("a=x-ssrc-range:{0}-{0}\r\n", p.audio_ssrc)));
         assert!(sdp.contains("m=x-data 60469 RTP/SAVP 127 126\r\n"));
         assert_eq!(sdp.matches("a=label:applicationsharing-video").count(), 1);
+        // Sharing: our SSRC on mid 11 and its RTX in an FID group, like the browser.
+        assert!(sdp.contains(&format!("a=x-ssrc-range:{0}-{0}\r\n", p.share_ssrc)));
+        assert!(sdp.contains(&format!("a=ssrc-group:FID {} {}\r\n", p.share_ssrc, p.share_rtx_ssrc)));
         assert_eq!(sdp.matches("a=recvonly").count(), 4);
         assert!(!sdp.contains("SAVPF") && !sdp.contains("a=crypto"));
         // The mids in mediaDescriptions (1–6, 11) must exist as video lines.
