@@ -135,6 +135,9 @@ impl CallView {
             CallUpdate::Roster(r) => self.roster = r,
             CallUpdate::Speaking(on) => self.speaking = on,
             CallUpdate::AudioError(e) => self.audio_error = Some(e),
+            #[cfg(target_os = "macos")]
+            CallUpdate::Sharing(_) => {}
+            CallUpdate::ShareError(_) => {}
             CallUpdate::Ended(reason) => {
                 let left = matches!(self.phase, Phase::Leaving);
                 self.phase = Phase::Ended(reason.clone());

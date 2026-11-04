@@ -758,12 +758,19 @@ pub enum CallUpdate {
     /// We started or stopped talking (mic level, unmuted).
     Speaking(bool),
     AudioError(String),
+    /// We started sharing this source (`Some`) or stopped (`None`).
+    #[cfg(target_os = "macos")]
+    Sharing(Option<teams_media::screen::Source>),
+    /// Sharing could not start, or stopped by itself (the window closed...).
+    ShareError(String),
     /// The call is over; `Some` = why, when it was not our own leave.
     Ended(Option<String>),
 }
 
 enum CallCmd {
     Mute(bool),
+    #[cfg(target_os = "macos")]
+    Share(Option<teams_media::screen::Source>),
     Leave,
 }
 
@@ -781,6 +788,12 @@ impl CallHandle {
 
     pub fn leave(&self) {
         let _ = self.cmd.send(CallCmd::Leave);
+    }
+
+    /// Share a display or window (`Some`), or stop sharing (`None`).
+    #[cfg(target_os = "macos")]
+    pub fn share(&self, source: Option<teams_media::screen::Source>) {
+        let _ = self.cmd.send(CallCmd::Share(source));
     }
 
     /// Leaves and waits, at most 3 s, until the server has our leave: for window close
@@ -854,7 +867,7 @@ async fn call_loop(
     // str0m owns the host candidate socket, the ICE credentials and the DTLS certificate.
     let sock = calling::host_candidate_socket().map_err(|e| e.to_string())?;
     let mut params = calling::OfferParams::new(sock.local_addr().map_err(|e| e.to_string())?.ip(), 0, String::new());
-    let mut media = teams_media::Media::new(sock, params.audio_ssrc)?;
+    let mut media = teams_media::Media::new(sock, params.audio_ssrc, (params.share_ssrc, params.share_rtx_ssrc))?;
     let local = media.local();
     (params.port, params.ufrag, params.pwd, params.fingerprint) = (local.addr.port(), local.ufrag, local.pwd, local.fingerprint);
     let offer = calling::offer_sdp(&params);
@@ -895,6 +908,36 @@ async fn call_loop(
                         Ok(()) => log::info!("call: muted {muted}"),
                         Err(e) => log::warn!("call: mute: {e}"),
                     }
+                }
+                #[cfg(target_os = "macos")]
+                Some(CallCmd::Share(Some(source))) => {
+                    let started = match running.as_ref() {
+                        Some(m) => m.start_share(&source),
+                        None => Err("not connected yet".into()),
+                    };
+                    match started {
+                        Ok(_) => match c.start_sharing(session).await {
+                            Ok(()) => {
+                                log::info!("call: sharing {:?} {}", source.kind, source.title);
+                                let _ = updates.send(CallUpdate::Sharing(Some(source)));
+                            }
+                            Err(e) => {
+                                running.as_ref().inspect(|m| m.stop_share());
+                                let _ = updates.send(CallUpdate::ShareError(e.to_string()));
+                            }
+                        },
+                        Err(e) => {
+                            let _ = updates.send(CallUpdate::ShareError(e));
+                        }
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                Some(CallCmd::Share(None)) => {
+                    running.as_ref().inspect(|m| m.stop_share());
+                    if let Err(e) = c.stop_sharing(session).await {
+                        log::warn!("call: stop sharing: {e}");
+                    }
+                    let _ = updates.send(CallUpdate::Sharing(None));
                 }
                 Some(CallCmd::Leave) | None => return Ok(()),
             },
@@ -941,6 +984,14 @@ async fn call_loop(
                 }
                 teams_media::MediaEvent::AudioError(e) => {
                     let _ = updates.send(CallUpdate::AudioError(e));
+                }
+                teams_media::MediaEvent::ShareStopped(why) => {
+                    if let Err(e) = c.stop_sharing(session).await {
+                        log::warn!("call: stop sharing: {e}");
+                    }
+                    #[cfg(target_os = "macos")]
+                    let _ = updates.send(CallUpdate::Sharing(None));
+                    let _ = updates.send(CallUpdate::ShareError(format!("Sharing stopped: {why}")));
                 }
                 teams_media::MediaEvent::Closed(e) => return Err(format!("media: {e}")),
                 teams_media::MediaEvent::Stats(s) => log::debug!("call media: {s:?}"),

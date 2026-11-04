@@ -1,0 +1,210 @@
+//! Screen sharing control (pure): the encoder's bitrate and frame rate from the bandwidth
+//! estimates (TWCC, REMB), keyframe requests (PLI/FIR) with a floor between keyframes, and
+//! when a captured frame is worth encoding. The capture and the encoder are in `screen`.
+
+use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::time::{Duration, Instant};
+
+/// The web client's `sendSideBWSeed` (600 kbit/s) is where the estimate starts.
+pub const START_BITRATE: u32 = 600_000;
+/// Teams' sharing ladder spans 80 kbit/s to 3 Mbit/s; the MP answers `b=AS:2400` per video line.
+pub const MIN_BITRATE: u32 = 100_000;
+pub const MAX_BITRATE: u32 = 2_400_000;
+pub const MIN_FPS: u32 = 5;
+pub const MAX_FPS: u32 = 30;
+/// At most one keyframe per this, however many PLI/FIR arrive (no keyframe storm).
+pub const KEYFRAME_GAP: Duration = Duration::from_millis(500);
+/// Unchanged content is re-sent this often, so the stream never looks dead (Chrome's
+/// zero-hertz screencast mode does the same).
+pub const IDLE_REPEAT: Duration = Duration::from_secs(1);
+
+/// What the encoder should do now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target {
+    pub bitrate: u32,
+    pub fps: u32,
+}
+
+/// From the media thread (which sees the estimates and PLI/FIR) to the encoder.
+#[derive(Debug)]
+pub struct Controls {
+    pub bitrate: AtomicU32,
+    pub fps: AtomicU32,
+    /// Force the next encoded frame to be a keyframe.
+    pub keyframe: AtomicBool,
+}
+
+impl Default for Controls {
+    fn default() -> Self {
+        Self { bitrate: AtomicU32::new(START_BITRATE), fps: AtomicU32::new(fps_for(START_BITRATE)), keyframe: AtomicBool::new(true) }
+    }
+}
+
+/// One encoded access unit, from the encoder to the media thread.
+#[derive(Debug, Clone)]
+pub struct Encoded {
+    /// AVCC (4-byte lengths); a keyframe starts with its SPS and PPS.
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+    /// When the frame was captured (the RTP timestamp follows it).
+    pub at: Instant,
+}
+
+/// Lives on the media thread, fed by str0m's events.
+#[derive(Debug)]
+pub struct Adapter {
+    twcc: Option<u64>,
+    remb: Option<u64>,
+    max_bitrate: u32,
+    keyframe_wanted: bool,
+    last_keyframe: Option<Instant>,
+}
+
+impl Adapter {
+    pub fn new(max_bitrate: u32) -> Self {
+        Self { twcc: None, remb: None, max_bitrate: max_bitrate.clamp(MIN_BITRATE, MAX_BITRATE), keyframe_wanted: true, last_keyframe: None }
+    }
+
+    pub fn on_twcc(&mut self, bps: u64) {
+        self.twcc = Some(bps);
+    }
+
+    /// The MP's own estimate of what it receives from us.
+    pub fn on_remb(&mut self, bps: u64) {
+        self.remb = Some(bps);
+    }
+
+    /// The lower of the two estimates, with headroom for audio and RTX.
+    pub fn target(&self) -> Target {
+        let estimate = match (self.twcc, self.remb) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(e), None) | (None, Some(e)) => e,
+            (None, None) => START_BITRATE as u64,
+        };
+        let bitrate = ((estimate * 85 / 100).min(u32::MAX as u64) as u32).clamp(MIN_BITRATE, self.max_bitrate);
+        Target { bitrate, fps: fps_for(bitrate) }
+    }
+
+    /// A PLI or FIR for our sharing stream.
+    pub fn request_keyframe(&mut self) {
+        self.keyframe_wanted = true;
+    }
+
+    /// Whether to force a keyframe now; consumes the request.
+    pub fn take_keyframe(&mut self, now: Instant) -> bool {
+        let gap_ok = self.last_keyframe.is_none_or(|t| now.duration_since(t) >= KEYFRAME_GAP);
+        if self.keyframe_wanted && gap_ok {
+            self.keyframe_wanted = false;
+            self.last_keyframe = Some(now);
+            return true;
+        }
+        false
+    }
+}
+
+/// Screen content trades frame rate for sharpness: the frame rate drops first when
+/// bandwidth is short, like Teams' 15 → 7.5 → 3.75 ladder.
+pub fn fps_for(bitrate: u32) -> u32 {
+    match bitrate {
+        ..300_000 => MIN_FPS,
+        ..700_000 => 10,
+        ..1_500_000 => 15,
+        ..2_200_000 => 24,
+        _ => MAX_FPS,
+    }
+}
+
+/// Whether to encode the newest captured frame now. `dirty`: it changed since the last
+/// encode; `since_last`: time since the last encode (`None` before the first).
+pub fn frame_due(since_last: Option<Duration>, dirty: bool, fps: u32, keyframe: bool) -> bool {
+    let Some(since) = since_last else { return true };
+    if keyframe {
+        return true;
+    }
+    if dirty {
+        since >= Duration::from_secs(1) / fps.clamp(MIN_FPS, MAX_FPS) - Duration::from_millis(2)
+    } else {
+        since >= IDLE_REPEAT
+    }
+}
+
+/// The encoded size for a source of `w`×`h` pixels: fits in `max_w`×`max_h` with the same
+/// aspect ratio, never upscaled, even dimensions (4:2:0).
+pub fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 {
+        return (2, 2);
+    }
+    let scale = (max_w as f64 / w as f64).min(max_h as f64 / h as f64).min(1.0);
+    let even = |v: f64| ((v.round() as u32) & !1).max(2);
+    (even(w as f64 * scale), even(h as f64 * scale))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitrate_follows_the_lower_estimate() {
+        let mut a = Adapter::new(MAX_BITRATE);
+        assert_eq!(a.target(), Target { bitrate: 510_000, fps: 10 });
+        a.on_twcc(2_000_000);
+        assert_eq!(a.target(), Target { bitrate: 1_700_000, fps: 24 });
+        a.on_remb(400_000);
+        assert_eq!(a.target(), Target { bitrate: 340_000, fps: 10 });
+        a.on_remb(50_000);
+        assert_eq!(a.target(), Target { bitrate: MIN_BITRATE, fps: MIN_FPS });
+        a.on_remb(100_000_000);
+        a.on_twcc(100_000_000);
+        assert_eq!(a.target(), Target { bitrate: MAX_BITRATE, fps: MAX_FPS });
+        // The MP's own cap.
+        let mut b = Adapter::new(1_000_000);
+        b.on_twcc(100_000_000);
+        assert_eq!(b.target(), Target { bitrate: 1_000_000, fps: 15 });
+    }
+
+    #[test]
+    fn fps_ladder() {
+        assert_eq!([100_000, 299_999, 300_000, 1_000_000, 2_000_000, 3_000_000].map(fps_for), [5, 5, 10, 15, 24, 30]);
+    }
+
+    #[test]
+    fn keyframes_are_throttled() {
+        let t = Instant::now();
+        let mut a = Adapter::new(MAX_BITRATE);
+        // The first frame is a keyframe.
+        assert!(a.take_keyframe(t));
+        assert!(!a.take_keyframe(t));
+        // A PLI storm: one keyframe per gap.
+        a.request_keyframe();
+        assert!(!a.take_keyframe(t + Duration::from_millis(100)));
+        a.request_keyframe();
+        assert!(!a.take_keyframe(t + Duration::from_millis(400)));
+        assert!(a.take_keyframe(t + KEYFRAME_GAP));
+        assert!(!a.take_keyframe(t + KEYFRAME_GAP * 3));
+    }
+
+    #[test]
+    fn frames_worth_encoding() {
+        let ms = Duration::from_millis;
+        assert!(frame_due(None, false, 15, false));
+        // Changed content at the target rate.
+        assert!(!frame_due(Some(ms(30)), true, 15, false));
+        assert!(frame_due(Some(ms(66)), true, 15, false));
+        assert!(frame_due(Some(ms(33)), true, 30, false));
+        // Unchanged content: only the 1 s repeat.
+        assert!(!frame_due(Some(ms(500)), false, 30, false));
+        assert!(frame_due(Some(IDLE_REPEAT), false, 30, false));
+        // A keyframe request goes out at once.
+        assert!(frame_due(Some(ms(1)), false, 5, true));
+    }
+
+    #[test]
+    fn fits_the_ladder_top() {
+        // Retina 16:10 (MacBook Pro 14") → 1080p box.
+        assert_eq!(fit(3024, 1964, 1920, 1080), (1662, 1080));
+        assert_eq!(fit(5120, 2880, 1920, 1080), (1920, 1080));
+        // Small windows are not upscaled; odd sizes become even.
+        assert_eq!(fit(801, 601, 1920, 1080), (800, 600));
+        assert_eq!(fit(0, 10, 1920, 1080), (2, 2));
+    }
+}

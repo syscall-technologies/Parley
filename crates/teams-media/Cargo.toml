@@ -10,3 +10,16 @@ log = "0.4.34"
 opusic-sys = { version = "0.7", default-features = false }
 rand = "0.10.3"
 str0m = { version = "0.25.0", default-features = false, features = ["aws-lc-rs"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-foundation = "0.3"
+objc2-io-surface = "0.3"
+objc2-screen-capture-kit = "0.3"
+objc2-video-toolbox = "0.3"
+dispatch2 = "0.3"

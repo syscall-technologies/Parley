@@ -18,6 +18,8 @@
 //!     probe listen [secs]      print real-time Trouter events
 //!     probe call meetnow [secs] [--audio|--tone]   join the dev Meet now (nobody invited; created once and
 //!                                 kept in target/tmp/m11-meeting.json), toggle mute, leave
+//!     probe call meetnow [secs] --share <display|title>  also share the main display or the window whose
+//!                                 title contains <title> (M12), stop 5 s before leaving
 //!     probe call echo [secs] [--audio|--tone]      echo test call, hang up after secs (default 30, max 120)
 //!                                 audio: silence out by default; --tone sends a 440 Hz tone and decodes
 //!                                 the bot (nothing played); --audio sends the mic and plays to the speaker
@@ -168,8 +170,9 @@ fn main() {
             } else {
                 AudioConfig::default()
             };
-            let secs = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(30);
-            rt.block_on(call(&args[1], secs, audio))
+            let share = args.iter().position(|a| a == "--share").map(|i| args.get(i + 1).cloned().unwrap_or_default());
+            let secs = args[2..].iter().find_map(|s| s.parse().ok()).unwrap_or(30);
+            rt.block_on(call(&args[1], secs, audio, share))
         }
         Some("audio-devices") => {
             for (what, list) in [("input", teams_media::audio::input_devices()), ("output", teams_media::audio::output_devices())] {
@@ -550,7 +553,7 @@ async fn presence_cmd(set: Option<&str>) -> Result<()> {
 
 /// A live call (M9 signaling, M10 media: ICE + DTLS-SRTP, Opus silence out): logs the
 /// sequence with timings. Always leaves, also on errors, Ctrl-C and timeout.
-async fn call(kind: &str, secs: u64, audio: teams_media::audio::AudioConfig) -> Result<()> {
+async fn call(kind: &str, secs: u64, audio: teams_media::audio::AudioConfig, share: Option<String>) -> Result<()> {
     use std::sync::Arc;
     use std::time::Duration;
     use teams_core::calling::{self, Call, Me, OfferParams};
@@ -599,7 +602,7 @@ async fn call(kind: &str, secs: u64, audio: teams_media::audio::AudioConfig) -> 
     // M10: str0m owns the host candidate socket, the ICE credentials and the DTLS certificate.
     let sock = calling::host_candidate_socket().map_err(|e| Error::Other(e.to_string()))?;
     let mut params = OfferParams::new(sock.local_addr().map_err(|e| Error::Other(e.to_string()))?.ip(), 0, String::new());
-    let mut media = teams_media::Media::new(sock, params.audio_ssrc).map_err(Error::Other)?;
+    let mut media = teams_media::Media::new(sock, params.audio_ssrc, (params.share_ssrc, params.share_rtx_ssrc)).map_err(Error::Other)?;
     let local = media.local();
     (params.port, params.ufrag, params.pwd, params.fingerprint) = (local.addr.port(), local.ufrag, local.pwd, local.fingerprint);
     let offer = calling::offer_sdp(&params);
@@ -607,9 +610,15 @@ async fn call(kind: &str, secs: u64, audio: teams_media::audio::AudioConfig) -> 
 
     let mut media = Some(media);
     let mut running = None;
+    let share = match share.as_deref() {
+        Some(target) => Some(share_source(target)?),
+        None => None,
+    };
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| Error::Other(e.to_string()))?;
     let result = tokio::select! {
-        r = run_call(kind, secs, &session, &account, &mut call, &offer, &mut rx, &mut media, &mut running, audio, &log) => r,
+        r = run_call(kind, secs, &session, &account, &mut call, &offer, &mut rx, &mut media, &mut running, audio, share, &log) => r,
         _ = tokio::signal::ctrl_c() => Err(Error::Other("interrupted".into())),
+        _ = term.recv() => Err(Error::Other("terminated".into())),
     };
     if let Err(e) = &result {
         log(format!("error: {e}"));
@@ -649,6 +658,7 @@ async fn run_call(
     media: &mut Option<teams_media::Media>,
     running: &mut Option<teams_media::Running>,
     audio: teams_media::audio::AudioConfig,
+    share: Option<ShareSource>,
     log: &impl Fn(String),
 ) -> Result<()> {
     use std::time::Duration;
@@ -694,7 +704,7 @@ async fn run_call(
             }
         })
     });
-    let result = in_call(secs, &session, call, rx, media, running, add, audio, log).await;
+    let result = in_call(secs, &session, call, rx, media, running, add, audio, share, log).await;
     if let Some(p) = poll {
         p.abort();
     }
@@ -713,13 +723,16 @@ async fn in_call(
     running: &mut Option<teams_media::Running>,
     mut add: Option<tokio::task::JoinHandle<Result<std::time::Duration>>>,
     audio: teams_media::audio::AudioConfig,
+    share: Option<ShareSource>,
     log: &impl Fn(String),
 ) -> Result<()> {
     // With real or test audio, stay unmuted (an ear test should not go silent for 4 s).
-    let toggle_mute = audio == teams_media::audio::AudioConfig::default();
+    let toggle_mute = audio == teams_media::audio::AudioConfig::default() && share.is_none();
+    let mut sharing = false;
     use std::time::Duration;
     use teams_core::calling::CallEvent;
 
+    let ends = std::time::Instant::now() + Duration::from_secs(secs);
     let deadline = tokio::time::sleep(Duration::from_secs(secs));
     tokio::pin!(deadline);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -760,6 +773,11 @@ async fn in_call(
                         log("the server ended the call".into());
                         return Ok(());
                     }
+                    Some(CallEvent::Roster(r)) if share.is_some() => {
+                        for p in r.iter().filter(|p| p.mri == call.me.mri) {
+                            log(format!("roster: we are {}sharing", if p.endpoints.iter().any(|e| e.sharing) { "" } else { "not " }));
+                        }
+                    }
                     _ => {}
                 },
                 None => return Err(teams_core::Error::Other("trouter stopped".into())),
@@ -767,6 +785,25 @@ async fn in_call(
             _ = tick.tick() => {
                 let Some(at) = accepted_at else { continue };
                 let after = at.elapsed().as_secs();
+                // Share from 3 s after acceptance until 5 s before the end.
+                if let (Some(source), Some(m)) = (&share, running.as_ref()) {
+                    if !sharing && step >= 1 && after >= 3 && after + 8 < secs {
+                        sharing = true;
+                        let size = start_share(m, source).map_err(teams_core::Error::Other)?;
+                        log(format!("share: capturing {:?} at {}x{}", source_title(source), size.0, size.1));
+                        match call.start_sharing(session).await {
+                            Ok(()) => log("POST updateParticipantProperties (screenSharer) + updateMediaDescriptions (mid 11 sendonly) -> ok".into()),
+                            Err(e) => log(format!("start sharing failed: {e}")),
+                        }
+                    } else if sharing && ends.saturating_duration_since(std::time::Instant::now()) <= Duration::from_secs(5) {
+                        sharing = false;
+                        m.stop_share();
+                        match call.stop_sharing(session).await {
+                            Ok(()) => log("POST updateMediaDescriptions (mid 11 recvonly) -> ok".into()),
+                            Err(e) => log(format!("stop sharing failed: {e}")),
+                        }
+                    }
+                }
                 // Post-join state, mute, unmute, one keepalive: like the web client, compressed.
                 let action = match (step, after) {
                     (0, 1..) => Some(None),
@@ -813,7 +850,65 @@ fn media_stats(s: &teams_media::Stats) -> String {
         "media: udp in {} out {}, audio in {} ({} B) out {}, other rtp {} | decoded {} fec {} plc {} late {} overflow {} underruns {} | mic peak {} dBFS, rx peak {} dBFS",
         s.udp_in, s.udp_out, s.audio_in, s.audio_in_bytes, s.audio_out, s.other_rtp_in,
         a.decoded, a.fec, a.concealed, a.late, a.overflow, a.underruns, db(a.mic_peak), db(a.rx_peak)
+    ) + &share_stats(&s.share)
+}
+
+fn share_stats(s: &teams_media::ShareStats) -> String {
+    if !s.active && s.frames == 0 {
+        return String::new();
+    }
+    format!(
+        " | share: captured {} idle {} encoded {} (key {}) {} pkts {} KB, err {} | PLI/FIR {} NACK {} RR {} lost {} rtt {} ms | twcc {} remb {} kbit/s -> target {} kbit/s {} fps",
+        s.captured, s.idle, s.frames, s.keyframes, s.packets, s.bytes / 1000, s.encode_errors, s.keyframe_requests, s.nacks,
+        if s.remote_reports { "yes" } else { "no" }, s.remote_lost, s.rtt_ms, s.twcc_bps / 1000, s.remb_bps / 1000, s.target_bps / 1000, s.target_fps
     )
+}
+
+#[cfg(target_os = "macos")]
+type ShareSource = teams_media::screen::Source;
+#[cfg(not(target_os = "macos"))]
+type ShareSource = String;
+
+/// `display` is the main display; anything else is a window title (substring). Boss's rule
+/// for automated runs: only a synthetic window we created (`tools/share-test-window.swift`).
+#[cfg(target_os = "macos")]
+fn share_source(target: &str) -> Result<ShareSource> {
+    use teams_media::screen::{self, SourceKind};
+    if !screen::has_permission() && !screen::request_permission() {
+        return Err(Error::Other("Screen Recording permission is not granted to this terminal".into()));
+    }
+    let sources = screen::sources().map_err(Error::Other)?;
+    let found = if target == "display" {
+        sources.into_iter().find(|s| s.kind == SourceKind::Display)
+    } else {
+        sources.into_iter().find(|s| s.kind == SourceKind::Window && s.title.contains(target))
+    };
+    found.ok_or_else(|| Error::Other(format!("no source matches {target:?}")))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn share_source(_: &str) -> Result<ShareSource> {
+    Err(Error::Other("sharing needs macOS".into()))
+}
+
+#[cfg(target_os = "macos")]
+fn start_share(m: &teams_media::Running, source: &ShareSource) -> std::result::Result<(u32, u32), String> {
+    m.start_share(source)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn start_share(_: &teams_media::Running, _: &ShareSource) -> std::result::Result<(u32, u32), String> {
+    Err("sharing needs macOS".into())
+}
+
+#[cfg(target_os = "macos")]
+fn source_title(s: &ShareSource) -> String {
+    format!("{:?} {}", s.kind, s.title)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn source_title(s: &ShareSource) -> String {
+    s.clone()
 }
 
 /// The one dev Meet now (Boss: at most one per task): created on the first run, its join
@@ -833,6 +928,10 @@ async fn dev_meeting(session: &Session, account: &teams_core::session::Account, 
             meeting_code: field(&v, "meetingCode"),
             passcode: field(&v, "passcode"),
         });
+    }
+    // Boss (2026-11-04): no new Meet now meetings (each one leaves a chat). Rejoin only.
+    if std::env::var("PROBE_CREATE_DEV_MEETING").is_err() {
+        return Err(Error::Other(format!("{PATH} is missing; copy it from the dev worktree (set PROBE_CREATE_DEV_MEETING=1 to create one)")));
     }
     let m = calling::create_meet_now(session, "msteams-rework dev meeting").await?;
     log(format!("MT schedulingService/create -> {} (code {}), saved to {PATH}", m.thread_id, m.meeting_code));
