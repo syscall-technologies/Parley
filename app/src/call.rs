@@ -1,16 +1,24 @@
 //! The in-call screen (M11): Teams' dark meeting stage with the title and timer, a tile per
-//! participant (ours rings while we talk), the participants list, Mute and Leave.
+//! participant (ours rings while we talk), the participants list, Mute, Share (M12) and Leave.
 //! The call itself runs in `Backend::start_call`; this view only shows its updates.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{AnyElement, Context, EventEmitter, FontWeight, Hsla, SharedString, Window, div, prelude::*, px, rgb};
+#[cfg(target_os = "macos")]
+use gpui::Entity;
 use gpui_component::{Icon, Sizable as _};
 use teams_core::calling::Participant;
 use tokio::sync::mpsc;
 
 use crate::backend::{Backend, CallHandle, CallUpdate};
+#[cfg(target_os = "macos")]
+use crate::platform::ShareOutline;
+#[cfg(target_os = "macos")]
+use crate::share_picker::{ShareCancelled, SharePicked, SharePicker};
+#[cfg(target_os = "macos")]
+use teams_media::screen::{self, Source};
 
 /// The one dev test meeting (Boss's rule for M11: the only meeting we join in the app):
 /// `MSTEAMS_DEV_MEETING=<json>` as written by `probe call meetnow` (`target/tmp/m11-meeting.json`).
@@ -35,6 +43,9 @@ const TEXT: u32 = 0xffffff;
 const MUTED_TEXT: u32 = 0xadadad;
 const TALKING: u32 = 0x7f85f5;
 const LEAVE: u32 = 0xc4314b;
+const ERROR_STRIP: u32 = 0x3d1f24;
+#[cfg(target_os = "macos")]
+const SCREEN_RECORDING_SETTINGS: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
 
 /// The call is over and its screen should go away.
 pub struct CallClosed;
@@ -59,6 +70,13 @@ pub struct CallView {
     muted: bool,
     speaking: bool,
     audio_error: Option<String>,
+    share_error: Option<String>,
+    /// Screen Recording is not granted: the status strip explains and links to Settings.
+    share_permission_needed: bool,
+    #[cfg(target_os = "macos")]
+    picker: Option<Entity<SharePicker>>,
+    #[cfg(target_os = "macos")]
+    sharing: Option<(Source, Option<ShareOutline>)>,
 }
 
 impl EventEmitter<CallClosed> for CallView {}
@@ -84,6 +102,22 @@ impl CallView {
             }
         })
         .detach();
+        // The outline follows a shared window.
+        #[cfg(target_os = "macos")]
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let follow = |view: &mut Self, _: &mut Context<Self>| {
+                    if let Some((_, Some(outline))) = &view.sharing {
+                        outline.follow();
+                    }
+                };
+                if this.update(cx, follow).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         Self {
             me: format!("8:orgid:{}", backend.me),
             backend,
@@ -94,6 +128,12 @@ impl CallView {
             muted: false,
             speaking: false,
             audio_error: None,
+            share_error: None,
+            share_permission_needed: false,
+            #[cfg(target_os = "macos")]
+            picker: None,
+            #[cfg(target_os = "macos")]
+            sharing: None,
         }
     }
 
@@ -136,9 +176,22 @@ impl CallView {
             CallUpdate::Speaking(on) => self.speaking = on,
             CallUpdate::AudioError(e) => self.audio_error = Some(e),
             #[cfg(target_os = "macos")]
-            CallUpdate::Sharing(_) => {}
-            CallUpdate::ShareError(_) => {}
+            CallUpdate::Sharing(source) => {
+                self.sharing = source.map(|s| {
+                    let outline = ShareOutline::new(&s);
+                    (s, outline)
+                });
+                if self.sharing.is_some() {
+                    self.share_error = None;
+                }
+            }
+            CallUpdate::ShareError(e) => self.share_error = Some(e),
             CallUpdate::Ended(reason) => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.sharing = None;
+                    self.picker = None;
+                }
                 let left = matches!(self.phase, Phase::Leaving);
                 self.phase = Phase::Ended(reason.clone());
                 self.speaking = false;
@@ -163,9 +216,127 @@ impl CallView {
     fn leave(&mut self, cx: &mut Context<Self>) {
         if !self.ended() {
             self.phase = Phase::Leaving;
+            #[cfg(target_os = "macos")]
+            {
+                self.sharing = None;
+                self.picker = None;
+            }
             self.handle.leave();
             cx.notify();
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_share_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.share_permission_needed = !screen::has_permission() && !screen::request_permission();
+        if !self.share_permission_needed {
+            let picker = cx.new(|cx| SharePicker::new(window, cx));
+            cx.subscribe(&picker, |view, _, e: &SharePicked, cx| {
+                view.picker = None;
+                view.handle.share(Some(e.0.clone()));
+                cx.notify();
+            })
+            .detach();
+            cx.subscribe(&picker, |view, _, _: &ShareCancelled, cx| {
+                view.picker = None;
+                cx.notify();
+            })
+            .detach();
+            self.picker = Some(picker);
+        }
+        cx.notify();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn stop_sharing(&mut self, cx: &mut Context<Self>) {
+        self.handle.share(None);
+        cx.notify();
+    }
+
+    /// Share, or Stop sharing in red while we share.
+    #[cfg(target_os = "macos")]
+    fn share_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.sharing.is_some() {
+            return Self::bar_button("call-share", "icons/screen-share-off.svg", "Stop sharing", true)
+                .bg(rgb(LEAVE))
+                .hover(|d| d.bg(rgb(LEAVE)).opacity(0.9))
+                .on_click(cx.listener(|view, _, _, cx| view.stop_sharing(cx)))
+                .into_any_element();
+        }
+        let connected = matches!(self.phase, Phase::InCall(_));
+        Self::bar_button("call-share", "icons/screen-share.svg", "Share", connected)
+            .when(connected, |d| d.on_click(cx.listener(|view, _, window, cx| view.open_share_picker(window, cx))))
+            .when(!connected, |d| d.cursor_default())
+            .into_any_element()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn share_button(&self, _: &mut Context<Self>) -> AnyElement {
+        div().into_any_element()
+    }
+
+    /// Teams' red bar over the stage while we share.
+    #[cfg(target_os = "macos")]
+    fn sharing_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (source, _) = self.sharing.as_ref()?;
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .px_4()
+                .py_1p5()
+                .bg(rgb(LEAVE))
+                .text_sm()
+                .child(Icon::empty().path("icons/screen-share.svg").small())
+                .child(format!("You're sharing {}", source.title))
+                .child(
+                    div()
+                        .id("share-banner-stop")
+                        .px_3()
+                        .py_0p5()
+                        .rounded(px(4.))
+                        .bg(rgb(TEXT))
+                        .text_color(rgb(LEAVE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(|d| d.opacity(0.9))
+                        .child("Stop sharing")
+                        .on_click(cx.listener(|view, _, _, cx| view.stop_sharing(cx))),
+                )
+                .into_any_element(),
+        )
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn sharing_banner(&self, _: &mut Context<Self>) -> Option<AnyElement> {
+        None
+    }
+
+    /// Screen Recording is missing, or sharing failed.
+    fn share_status(&self) -> Option<AnyElement> {
+        let strip = || div().flex().items_center().gap_3().px_4().py_1().bg(rgb(ERROR_STRIP)).text_sm();
+        if self.share_permission_needed {
+            #[cfg(target_os = "macos")]
+            return Some(
+                strip()
+                    .child(div().flex_1().child(
+                        "Screen Recording permission is needed to share. Allow msteams in System Settings → Privacy & Security → Screen & System Audio Recording, then restart the app.",
+                    ))
+                    .child(
+                        div()
+                            .id("share-open-settings")
+                            .flex_none()
+                            .underline()
+                            .cursor_pointer()
+                            .child("Open System Settings")
+                            .on_click(|_, _, cx| cx.open_url(SCREEN_RECORDING_SETTINGS)),
+                    )
+                    .into_any_element(),
+            );
+        }
+        self.share_error.as_ref().map(|e| strip().child(format!("Sharing: {e}")).into_any_element())
     }
 
     /// Everyone in the call; ourselves first (we are listed before the roster has us).
@@ -273,6 +444,7 @@ impl Render for CallView {
                         Self::bar_button("call-mic", if self.muted { "icons/mic-off.svg" } else { "icons/mic.svg" }, if self.muted { "Unmute" } else { "Mute" }, true)
                             .on_click(cx.listener(|view, _, _, cx| view.toggle_mute(cx))),
                     )
+                    .child(self.share_button(cx))
                     .child(
                         div()
                             .id("call-leave")
@@ -330,14 +502,20 @@ impl Render for CallView {
                     .child(div().flex_1().min_w_0().text_sm().truncate().child(name.clone()))
                     .child(Icon::empty().path(if *muted { "icons/mic-off.svg" } else { "icons/mic.svg" }).small().text_color(rgb(MUTED_TEXT)))
             }));
-        div()
+        let root = div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(STAGE))
             .text_color(rgb(TEXT))
             .child(top)
-            .children(status.map(|s| div().px_4().py_1().bg(rgb(0x3d1f24)).text_sm().child(s)))
-            .child(div().flex_1().min_h_0().flex().child(stage).child(panel))
+            .children(status.map(|s| div().px_4().py_1().bg(rgb(ERROR_STRIP)).text_sm().child(s)))
+            .children(self.share_status())
+            .children(self.sharing_banner(cx))
+            .child(div().flex_1().min_h_0().flex().child(stage).child(panel));
+        #[cfg(target_os = "macos")]
+        let root = root.children(self.picker.clone());
+        root
     }
 }

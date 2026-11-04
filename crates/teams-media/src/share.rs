@@ -12,6 +12,9 @@ pub const MIN_BITRATE: u32 = 100_000;
 pub const MAX_BITRATE: u32 = 2_400_000;
 pub const MIN_FPS: u32 = 5;
 pub const MAX_FPS: u32 = 30;
+/// Documents, slides and code (Teams' `contentHint "text"`, 15 fps ideal): above this only
+/// for content that really changes every frame (video, scrolling).
+pub const TEXT_FPS: u32 = 15;
 /// At most one keyframe per this, however many PLI/FIR arrive (no keyframe storm).
 pub const KEYFRAME_GAP: Duration = Duration::from_millis(500);
 /// Unchanged content is re-sent this often, so the stream never looks dead (Chrome's
@@ -114,6 +117,14 @@ pub fn fps_for(bitrate: u32) -> u32 {
     }
 }
 
+/// The frame-rate ceiling from the content itself: `changed_per_sec` is how many frames with
+/// new content SCK delivered per second recently, at a capture rate of `fps`. Content that
+/// keeps up with the capture rate is motion and may go to [`MAX_FPS`]; anything calmer is
+/// held at [`TEXT_FPS`], which costs less energy and leaves bits for sharpness.
+pub fn motion_cap(changed_per_sec: f32, fps: u32) -> u32 {
+    if changed_per_sec >= 0.8 * fps.min(TEXT_FPS) as f32 { MAX_FPS } else { TEXT_FPS }
+}
+
 /// Whether to encode the newest captured frame now. `dirty`: it changed since the last
 /// encode; `since_last`: time since the last encode (`None` before the first).
 pub fn frame_due(since_last: Option<Duration>, dirty: bool, fps: u32, keyframe: bool) -> bool {
@@ -126,6 +137,15 @@ pub fn frame_due(since_last: Option<Duration>, dirty: bool, fps: u32, keyframe: 
     } else {
         since >= IDLE_REPEAT
     }
+}
+
+/// Whether two images have the same bytes in the first `width` bytes of each of `rows` rows
+/// (strides may differ).
+pub fn rows_equal(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize, width: usize, rows: usize) -> bool {
+    (0..rows).all(|r| match (a.get(r * a_stride..r * a_stride + width), b.get(r * b_stride..r * b_stride + width)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    })
 }
 
 /// The encoded size for a source of `w`×`h` pixels: fits in `max_w`×`max_h` with the same
@@ -184,6 +204,19 @@ mod tests {
     }
 
     #[test]
+    fn motion_raises_the_ceiling() {
+        // A static document: a few changes per second.
+        assert_eq!(motion_cap(0.0, 15), TEXT_FPS);
+        assert_eq!(motion_cap(3.0, 15), TEXT_FPS);
+        // A video: every captured frame changes.
+        assert_eq!(motion_cap(15.0, 15), MAX_FPS);
+        assert_eq!(motion_cap(24.0, 30), MAX_FPS);
+        // At a low bandwidth rate the judgement is relative to that rate.
+        assert_eq!(motion_cap(9.0, 10), MAX_FPS);
+        assert_eq!(motion_cap(4.0, 10), TEXT_FPS);
+    }
+
+    #[test]
     fn frames_worth_encoding() {
         let ms = Duration::from_millis;
         assert!(frame_due(None, false, 15, false));
@@ -196,6 +229,18 @@ mod tests {
         assert!(frame_due(Some(IDLE_REPEAT), false, 30, false));
         // A keyframe request goes out at once.
         assert!(frame_due(Some(ms(1)), false, 5, true));
+    }
+
+    #[test]
+    fn compares_rows_ignoring_padding() {
+        // 3 bytes of pixels per row; strides 4 and 5 with different padding bytes.
+        let a = [1, 2, 3, 9, 4, 5, 6, 9];
+        let b = [1, 2, 3, 7, 7, 4, 5, 6, 0, 0];
+        assert!(rows_equal(&a, 4, &b, 5, 3, 2));
+        let c = [1, 2, 3, 7, 7, 4, 5, 0, 0, 0];
+        assert!(!rows_equal(&a, 4, &c, 5, 3, 2));
+        // Too short to hold the rows: not equal.
+        assert!(!rows_equal(&a, 4, &b[..6], 5, 3, 2));
     }
 
     #[test]

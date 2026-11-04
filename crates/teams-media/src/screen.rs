@@ -1,7 +1,8 @@
 //! Screen sharing capture and encode on macOS (M12): ScreenCaptureKit captures one display
 //! or one window, scaled on the GPU to at most 1920×1080 in NV12, and VideoToolbox encodes
 //! it in hardware to H.264 Constrained Baseline (low-latency rate control, no B-frames).
-//! Only frames whose content changed are encoded (SCK marks unchanged ones `idle`), plus a
+//! Only frames whose content changed are encoded (SCK marks unchanged display frames `idle`;
+//! window frames are compared, see [`same_pixels`]), plus a
 //! 1 s repeat and keyframes on request; the policy is [`crate::share`]. Encoded access units
 //! go to the media thread over a channel. Needs macOS 14 (screenshots, content info).
 
@@ -23,7 +24,8 @@ use objc2_core_media::{
     kCMTimeInvalid, kCMVideoCodecType_H264,
 };
 use objc2_core_video::{
-    CVImageBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetWidth,
+    CVImageBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane,
+    CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane,
     CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
@@ -44,6 +46,7 @@ use crate::share::{self, Controls, Encoded};
 /// The top of Teams' sharing ladder (`getDisplayMedia` asks for at most 1920×1080).
 pub const MAX_SIZE: (u32, u32) = (1920, 1080);
 const TICK: Duration = Duration::from_millis(50);
+const MOTION_WINDOW: Duration = Duration::from_secs(2);
 const BLOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,14 +79,25 @@ pub struct Thumbnail {
     pub bgra: Vec<u8>,
 }
 
+/// A command-line process (the probe) has no window-server connection until CoreGraphics
+/// is touched once; SCK and the TCC calls assert without one. The app already has it.
+fn connect_window_server() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        objc2_core_graphics::CGMainDisplayID();
+    });
+}
+
 /// Screen Recording permission (TCC), without prompting.
 pub fn has_permission() -> bool {
+    connect_window_server();
     objc2_core_graphics::CGPreflightScreenCaptureAccess()
 }
 
 /// Shows the system prompt the first time; afterwards macOS only points to System Settings.
 /// Returns whether access is granted now (a new grant usually needs an app restart).
 pub fn request_permission() -> bool {
+    connect_window_server();
     objc2_core_graphics::CGRequestScreenCaptureAccess()
 }
 
@@ -100,6 +114,7 @@ struct SendBox<T>(T);
 unsafe impl<T> Send for SendBox<T> {}
 
 fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
+    connect_window_server();
     wait_for(|tx| {
         let block = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
             let r = match unsafe { Retained::retain(content) } {
@@ -258,6 +273,8 @@ struct State {
     latest: Option<CFRetained<CVImageBuffer>>,
     dirty: bool,
     last_encode: Option<Instant>,
+    /// When frames with new content arrived, over the last 2 s (for [`share::motion_cap`]).
+    changes: std::collections::VecDeque<Instant>,
     /// What the encoder and SCK are set to.
     bitrate: u32,
     fps: u32,
@@ -316,19 +333,52 @@ fn frame_status(sample: &CMSampleBuffer) -> Option<SCFrameStatus> {
     Some(SCFrameStatus(n.integerValue()))
 }
 
+/// Whether two NV12 frames have the same pixels. SCK marks every frame of a window capture
+/// `complete` with the whole window dirty, even when nothing changed, so we compare. Both
+/// planes, row by row, stopping at the first difference: about 2.6 MB at 1080p.
+fn same_pixels(a: &CVImageBuffer, b: &CVImageBuffer) -> bool {
+    unsafe {
+        let planes = CVPixelBufferGetPlaneCount(a);
+        if planes != CVPixelBufferGetPlaneCount(b) || CVPixelBufferGetWidth(a) != CVPixelBufferGetWidth(b) || CVPixelBufferGetHeight(a) != CVPixelBufferGetHeight(b) {
+            return false;
+        }
+        if CVPixelBufferLockBaseAddress(a, CVPixelBufferLockFlags::ReadOnly) != 0 {
+            return false;
+        }
+        if CVPixelBufferLockBaseAddress(b, CVPixelBufferLockFlags::ReadOnly) != 0 {
+            CVPixelBufferUnlockBaseAddress(a, CVPixelBufferLockFlags::ReadOnly);
+            return false;
+        }
+        let same = (0..planes).all(|p| {
+            let (pa, pb) = (CVPixelBufferGetBaseAddressOfPlane(a, p) as *const u8, CVPixelBufferGetBaseAddressOfPlane(b, p) as *const u8);
+            if pa.is_null() || pb.is_null() {
+                return false;
+            }
+            let rows = CVPixelBufferGetHeightOfPlane(a, p);
+            let (sa, sb) = (CVPixelBufferGetBytesPerRowOfPlane(a, p), CVPixelBufferGetBytesPerRowOfPlane(b, p));
+            // NV12: one byte per luma sample, two per chroma pair.
+            let width = CVPixelBufferGetWidthOfPlane(a, p) * if p == 0 { 1 } else { 2 };
+            share::rows_equal(std::slice::from_raw_parts(pa, sa * rows), sa, std::slice::from_raw_parts(pb, sb * rows), sb, width, rows)
+        });
+        CVPixelBufferUnlockBaseAddress(b, CVPixelBufferLockFlags::ReadOnly);
+        CVPixelBufferUnlockBaseAddress(a, CVPixelBufferLockFlags::ReadOnly);
+        same
+    }
+}
+
 impl Shared {
     fn on_frame(&self, sample: &CMSampleBuffer) {
         let status = frame_status(sample);
         let mut st = self.state.lock().unwrap();
-        match status {
-            Some(SCFrameStatus::Complete) => {
-                if let Some(buffer) = unsafe { sample.image_buffer() } {
-                    self.stats.complete.fetch_add(1, Ordering::Relaxed);
-                    st.0.latest = Some(buffer);
-                    st.0.dirty = true;
-                }
+        let buffer = (status == Some(SCFrameStatus::Complete)).then(|| unsafe { sample.image_buffer() }).flatten();
+        match buffer {
+            Some(buffer) if !st.0.latest.as_ref().is_some_and(|prev| same_pixels(prev, &buffer)) => {
+                self.stats.complete.fetch_add(1, Ordering::Relaxed);
+                st.0.latest = Some(buffer);
+                st.0.dirty = true;
+                st.0.changes.push_back(Instant::now());
             }
-            Some(SCFrameStatus::Idle) => {
+            Some(_) | None if matches!(status, Some(SCFrameStatus::Complete | SCFrameStatus::Idle)) => {
                 self.stats.idle.fetch_add(1, Ordering::Relaxed);
             }
             _ => {}
@@ -340,7 +390,11 @@ impl Shared {
     /// thread's bitrate and frame rate.
     fn maybe_encode(&self, st: &mut State) {
         let now = Instant::now();
-        let fps = self.controls.fps.load(Ordering::Relaxed);
+        while st.changes.front().is_some_and(|t| now - *t > MOTION_WINDOW) {
+            st.changes.pop_front();
+        }
+        let changed_per_sec = st.changes.len() as f32 / MOTION_WINDOW.as_secs_f32();
+        let fps = self.controls.fps.load(Ordering::Relaxed).min(share::motion_cap(changed_per_sec, st.fps.max(share::MIN_FPS)));
         let keyframe = self.controls.keyframe.load(Ordering::Relaxed);
         let (Some(buffer), Some(session)) = (st.latest.clone(), st.session.clone()) else { return };
         if !share::frame_due(st.last_encode.map(|t| now - t), st.dirty, fps, keyframe) {
@@ -530,6 +584,7 @@ impl Capture {
                 latest: None,
                 dirty: false,
                 last_encode: None,
+                changes: Default::default(),
                 bitrate: 0,
                 fps: 0,
             })),
