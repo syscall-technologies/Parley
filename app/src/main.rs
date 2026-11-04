@@ -8,6 +8,7 @@ mod composer;
 mod emoji_picker;
 mod platform;
 mod search;
+mod self_view;
 mod settings;
 #[cfg(target_os = "macos")]
 mod share_picker;

@@ -27,6 +27,8 @@
 //!                                 (M12), stop 12 s before leaving; --res/--fps raise the caps (default
 //!                                 1080p, 30 fps, like Teams); secs must come before them; --shares N
 //!                                 shares N times with an 8 s pause after each (stop → start cycles)
+//!     probe call meetnow [secs] --camera [N]   also send our camera on mid 1, always the synthetic test
+//!                                 pattern (never the real camera), N on → off cycles (default 1)
 //!     probe call echo [secs] [--audio|--tone]      echo test call, hang up after secs (default 30, max 120)
 //!     probe share-bench <display|title> [secs] [--bitrate bps] [--ramp] [--dump file.h264] [--res ..] [--fps ..]
 //!                                 capture + encode + packetize locally, no network (M12 CPU/energy
@@ -200,7 +202,8 @@ fn main() {
                     file.display(), teams_core::calling::DEV_MEETING_TOPIC);
                 std::process::exit(1);
             }
-            rt.block_on(call(&args[1], secs, audio, share.map(|s| (s, share_quality(&args), share_count(&args)))))
+            let camera = args.iter().position(|a| a == "--camera").map(|i| args.get(i + 1).and_then(|n| n.parse().ok()).unwrap_or(1u64).clamp(1, 5));
+            rt.block_on(call(&args[1], secs, audio, share.map(|s| (s, share_quality(&args), share_count(&args))), camera.unwrap_or(0)))
         }
         Some("call") if args.get(1).is_some_and(|a| a == "dev-meeting-restore") => {
             let out = args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1));
@@ -592,7 +595,7 @@ async fn presence_cmd(set: Option<&str>) -> Result<()> {
 
 /// A live call (M9 signaling, M10 media: ICE + DTLS-SRTP, Opus silence out): logs the
 /// sequence with timings. Always leaves, also on errors, Ctrl-C and timeout.
-async fn call(kind: &str, secs: u64, audio: teams_media::audio::AudioConfig, share: Option<(String, teams_media::share::Quality, u64)>) -> Result<()> {
+async fn call(kind: &str, secs: u64, audio: teams_media::audio::AudioConfig, share: Option<(String, teams_media::share::Quality, u64)>, camera: u64) -> Result<()> {
     use std::sync::Arc;
     use std::time::Duration;
     use teams_core::calling::{self, Call, Me, OfferParams};
@@ -641,7 +644,7 @@ async fn call(kind: &str, secs: u64, audio: teams_media::audio::AudioConfig, sha
     // M10: str0m owns the host candidate socket, the ICE credentials and the DTLS certificate.
     let sock = calling::host_candidate_socket().map_err(|e| Error::Other(e.to_string()))?;
     let mut params = OfferParams::new(sock.local_addr().map_err(|e| Error::Other(e.to_string()))?.ip(), 0, String::new());
-    let mut media = teams_media::Media::new(sock, params.audio_ssrc, (params.share_ssrc, params.share_rtx_ssrc)).map_err(Error::Other)?;
+    let mut media = teams_media::Media::new(sock, params.audio_ssrc, (params.share_ssrc, params.share_rtx_ssrc), (params.camera_ssrc, params.camera_rtx_ssrc())).map_err(Error::Other)?;
     let local = media.local();
     (params.port, params.ufrag, params.pwd, params.fingerprint) = (local.addr.port(), local.ufrag, local.pwd, local.fingerprint);
     let offer = calling::offer_sdp(&params);
@@ -655,7 +658,7 @@ async fn call(kind: &str, secs: u64, audio: teams_media::audio::AudioConfig, sha
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| Error::Other(e.to_string()))?;
     let result = tokio::select! {
-        r = run_call(kind, secs, &session, &account, &mut call, &offer, &mut rx, &mut media, &mut running, audio, share, &log) => r,
+        r = run_call(kind, secs, &session, &account, &mut call, &offer, &mut rx, &mut media, &mut running, audio, share, camera, &log) => r,
         _ = tokio::signal::ctrl_c() => Err(Error::Other("interrupted".into())),
         _ = term.recv() => Err(Error::Other("terminated".into())),
     };
@@ -698,6 +701,7 @@ async fn run_call(
     running: &mut Option<teams_media::Running>,
     audio: teams_media::audio::AudioConfig,
     share: Option<(ShareSource, teams_media::share::Quality, u64)>,
+    camera: u64,
     log: &impl Fn(String),
 ) -> Result<()> {
     use std::time::Duration;
@@ -743,7 +747,7 @@ async fn run_call(
             }
         })
     });
-    let result = in_call(secs, &session, call, rx, media, running, add, audio, share, log).await;
+    let result = in_call(secs, &session, call, rx, media, running, add, audio, share, camera, log).await;
     if let Some(p) = poll {
         p.abort();
     }
@@ -763,11 +767,13 @@ async fn in_call(
     mut add: Option<tokio::task::JoinHandle<Result<std::time::Duration>>>,
     audio: teams_media::audio::AudioConfig,
     share: Option<(ShareSource, teams_media::share::Quality, u64)>,
+    camera: u64,
     log: &impl Fn(String),
 ) -> Result<()> {
     // With real or test audio, stay unmuted (an ear test should not go silent for 4 s).
-    let toggle_mute = audio == teams_media::audio::AudioConfig::default() && share.is_none();
+    let toggle_mute = audio == teams_media::audio::AudioConfig::default() && share.is_none() && camera == 0;
     let mut sharing = false;
+    let mut camera_on = false;
     use std::time::Duration;
     use teams_core::calling::CallEvent;
 
@@ -796,7 +802,20 @@ async fn in_call(
                 }
             }
             ev = rx.recv() => match ev {
-                Some((at, ev)) => match print_trouter_event(call, at, ev) {
+                Some((at, ev)) => match {
+                    // The MP's layer requests for our camera go to the media thread.
+                    if let teams_core::trouter::Event::Push(p) = &ev {
+                        if p.path.contains("/call/controlVideoStreaming") {
+                            for (source, params) in teams_core::calling::control_video_streaming(&p.body) {
+                                log(format!("<= controlVideoStreaming source {source}: {params:?}  {:.400}", p.body.to_string()));
+                                if let Some(m) = running.as_ref() {
+                                    m.camera_request(params.iter().map(|p| teams_media::camera::Layer::parse(p)).collect());
+                                }
+                            }
+                        }
+                    }
+                    print_trouter_event(call, at, ev)
+                } {
                     Some(CallEvent::Accepted(a)) => {
                         accepted_at.get_or_insert_with(std::time::Instant::now);
                         if let Some(m) = media.take() {
@@ -846,6 +865,28 @@ async fn in_call(
                         }
                     }
                 }
+                // Camera from 3 s after acceptance until 12 s before the end, in `camera` on → off
+                // cycles, each followed by a 6 s pause. Always the synthetic pattern.
+                #[cfg(target_os = "macos")]
+                if let (true, Some(m)) = (camera > 0, running.as_ref()) {
+                    let cycle = (secs.saturating_sub(15) / camera).max(8);
+                    let pause = (after.saturating_sub(3) % cycle) + 6 >= cycle || after.saturating_sub(3) / cycle >= camera;
+                    if !camera_on && step >= 1 && after >= 3 && after + 15 < secs && !pause {
+                        camera_on = true;
+                        m.start_camera(&teams_media::webcam::Source::Synthetic, Default::default()).map_err(teams_core::Error::Other)?;
+                        match call.start_camera(session).await {
+                            Ok(()) => log("camera on (synthetic): POST applyChannelParameters + updateMediaDescriptions (mid 1 sendrecv) -> ok".into()),
+                            Err(e) => log(format!("camera on failed: {e}")),
+                        }
+                    } else if camera_on && (pause || ends.saturating_duration_since(std::time::Instant::now()) <= Duration::from_secs(12)) {
+                        camera_on = false;
+                        m.stop_camera();
+                        match call.stop_camera(session).await {
+                            Ok(()) => log("camera off: POST updateMediaDescriptions (mid 1 recvonly) -> ok".into()),
+                            Err(e) => log(format!("camera off failed: {e}")),
+                        }
+                    }
+                }
                 // Post-join state, mute, unmute, one keepalive: like the web client, compressed.
                 let action = match (step, after) {
                     (0, 1..) => Some(None),
@@ -892,7 +933,18 @@ fn media_stats(s: &teams_media::Stats) -> String {
         "media: udp in {} out {}, audio in {} ({} B) out {}, other rtp {} | decoded {} fec {} plc {} late {} overflow {} underruns {} | mic peak {} dBFS, rx peak {} dBFS",
         s.udp_in, s.udp_out, s.audio_in, s.audio_in_bytes, s.audio_out, s.other_rtp_in,
         a.decoded, a.fec, a.concealed, a.late, a.overflow, a.underruns, db(a.mic_peak), db(a.rx_peak)
-    ) + &share_stats(&s.share)
+    ) + &share_stats(&s.share) + &camera_stats(&s.camera)
+}
+
+fn camera_stats(s: &teams_media::camera::CameraStats) -> String {
+    if !s.active && s.frames == 0 {
+        return String::new();
+    }
+    format!(
+        " | camera{}: captured {} encoded {} (key {}) {} pkts {} KB, dropped {} err {} | PLI/FIR {} requests {} NACK {} RR {} (seq {} of {}) lost {} rtt {} ms | remb {} kbit/s -> target {} kbit/s {} fps",
+        if s.active { "" } else { " (off)" }, s.captured, s.frames, s.keyframes, s.packets, s.bytes / 1000, s.dropped, s.encode_errors, s.keyframe_requests, s.requests, s.nacks,
+        if s.remote_reports { "yes" } else { "no" }, s.remote_seq, s.last_seq, s.remote_lost, s.rtt_ms, s.remb_bps / 1000, s.target_bps / 1000, s.target_fps
+    )
 }
 
 fn share_stats(s: &teams_media::ShareStats) -> String {
@@ -1140,6 +1192,12 @@ fn print_trouter_event(call: &mut teams_core::calling::Call, at: f32, ev: teams_
                     })
                     .collect();
                 log(format!("     {} [{}] state={} endpoints: {}", p.name, p.mri, p.state, eps.join("; ")));
+            }
+            // Our endpoint's streams: what others see of our camera and share (sourceId, direction).
+            let ours = push.body.pointer(&format!("/participants/{}/endpoints/{}/call/mediaStreams", call.me.mri, call.me.endpoint_id));
+            if let Some(streams) = ours.and_then(|v| v.as_array()) {
+                let s: Vec<String> = streams.iter().map(|m| format!("{}:{}:{}", m["type"].as_str().unwrap_or("?"), m["sourceId"], m["direction"].as_str().unwrap_or("?"))).collect();
+                log(format!("     our streams: {}", s.join(" ")));
             }
         }
         CallEvent::ConversationUpdate(c) => log(format!("<= conversationUpdate ({}, {} links)", c.conversation_type, c.links.len())),

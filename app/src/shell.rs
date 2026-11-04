@@ -233,6 +233,8 @@ pub struct Shell {
     call_visible: bool,
     /// Settings → Devices: (inputs, outputs), listed when the page is first shown.
     audio_devices: Option<(Vec<DeviceInfo>, Vec<DeviceInfo>)>,
+    /// Cameras for Settings → Devices, listed with the audio devices.
+    cameras: Vec<DeviceInfo>,
     search_input: Option<Entity<InputState>>,
     /// Top search bar and its suggestions dropdown.
     top_search: Option<Entity<InputState>>,
@@ -306,6 +308,7 @@ impl Shell {
             call: None,
             call_visible: false,
             audio_devices: None,
+            cameras: Vec::new(),
             search_input: None,
             top_search: None,
             suggestions: Vec::new(),
@@ -372,7 +375,7 @@ impl Shell {
             audio = AudioConfig { source: Source::Tone, sink: Sink::Discard };
         }
         let (tx, rx) = mpsc::unbounded_channel();
-        let handle = backend.start_call(target, audio, self.settings.share_quality(), tx);
+        let handle = backend.start_call(target, audio, self.settings.share_quality(), self.settings.camera_device.clone(), tx);
         let view = cx.new(|cx| CallView::new(backend, handle, rx, title, cx));
         cx.subscribe(&view, |shell, _, _: &CallClosed, cx| {
             shell.call = None;
@@ -1593,7 +1596,13 @@ impl Shell {
                             menu = menu.item(PopupMenuItem::new(name).checked(checked).on_click(move |_, _, cx| {
                                 let id = id.clone();
                                 if let Some(s) = shell.upgrade() {
-                                    s.update(cx, |s, cx| s.update_settings(cx, |st| if kind == "mic" { st.mic_device = id } else { st.speaker_device = id }));
+                                    s.update(cx, |s, cx| {
+                                        s.update_settings(cx, |st| match kind {
+                                            "mic" => st.mic_device = id,
+                                            "speaker" => st.speaker_device = id,
+                                            _ => st.camera_device = id,
+                                        })
+                                    });
                                 }
                             }));
                         }
@@ -1604,6 +1613,7 @@ impl Shell {
                 div()
                     .child(setting("Microphone", "Used from the next call on.", picker("mic", inputs, self.settings.mic_device.as_ref()), theme))
                     .child(setting("Speaker", "Used from the next call on.", picker("speaker", outputs, self.settings.speaker_device.as_ref()), theme))
+                    .child(setting("Camera", "Used from the next call on.", picker("camera", &self.cameras, self.settings.camera_device.as_ref()), theme))
             }))
             .child(setting(
                 "Test call",
@@ -3002,6 +3012,10 @@ impl Render for Shell {
         let calls = self.calls.clone().filter(|_| self.tab == Tab::Calls && !self.show_settings);
         if self.show_settings && self.audio_devices.is_none() {
             self.audio_devices = Some((teams_media::audio::input_devices(), teams_media::audio::output_devices()));
+            #[cfg(target_os = "macos")]
+            {
+                self.cameras = teams_media::webcam::devices().into_iter().map(|d| DeviceInfo { id: d.id, name: d.name, is_default: false }).collect();
+            }
         }
         let call_screen = self.call.clone().filter(|_| self.call_visible);
         let call_bar = self.call.clone().filter(|_| !self.call_visible).map(|call| {

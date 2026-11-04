@@ -6,10 +6,11 @@
 //! answer is read by [`msdp::parse_answer`] and applied through str0m's Direct API, so no
 //! standard SDP is exchanged with str0m. Audio (M11, [`audio`]): Opus both ways, a jitter
 //! buffer and the devices through cpal. Screen sharing (M12): [`screen`] captures and encodes,
-//! this thread packetizes ([`h264`]) and adapts ([`share`]) on mid 11. docs/calling.md §7,
-//! §9, §13–§15.
+//! this thread packetizes ([`h264`]) and adapts ([`share`]) on mid 11. Our camera: [`webcam`]
+//! captures and encodes, [`camera`] adapts, mid 1. docs/calling.md §7, §9, §13–§16.
 
 pub mod audio;
+pub mod camera;
 pub mod h264;
 pub mod jitter;
 pub mod msdp;
@@ -17,6 +18,8 @@ pub mod opus;
 #[cfg(target_os = "macos")]
 pub mod screen;
 pub mod share;
+#[cfg(target_os = "macos")]
+pub mod webcam;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -45,6 +48,8 @@ const FRAME: Duration = Duration::from_millis(20);
 const SHARE_MID: &str = "11";
 const SHARE_PT: u8 = 107;
 const SHARE_RTX_PT: u8 = 99;
+/// Our camera's m-line; the MP answers the same H.264 PT 107 on it.
+const CAMERA_MID: &str = "1";
 /// RTP payload budget per packet: under str0m's 1150-byte datagram target, after the RTP
 /// header, extensions and the SRTP tag.
 const VIDEO_MTU: usize = 1000;
@@ -73,6 +78,7 @@ pub struct Stats {
     pub audio_out: u64,
     pub audio: audio::AudioStats,
     pub share: ShareStats,
+    pub camera: camera::CameraStats,
 }
 
 /// Screen sharing counters (cumulative while a share runs) and the latest estimates.
@@ -134,12 +140,14 @@ pub struct Media {
     share_ssrc: (u32, u32),
     /// The answer has our H.264 PT on mid 11.
     share_ok: bool,
+    /// Our mid 1 SSRC and its RTX SSRC (the offer's `ssrc-group:FID`).
+    camera_ssrc: (u32, u32),
 }
 
 impl Media {
     /// `socket` is our host candidate; `audio_ssrc` is the one in the offer's `x-ssrc-range`,
-    /// `share_ssrc` the mid 11 SSRC and its RTX SSRC.
-    pub fn new(socket: UdpSocket, audio_ssrc: u32, share_ssrc: (u32, u32)) -> Result<Self, String> {
+    /// `share_ssrc` the mid 11 SSRC and its RTX SSRC, `camera_ssrc` the same for mid 1.
+    pub fn new(socket: UdpSocket, audio_ssrc: u32, share_ssrc: (u32, u32), camera_ssrc: (u32, u32)) -> Result<Self, String> {
         let local = socket.local_addr().map_err(|e| e.to_string())?;
         // RTP mode: we write and count packets ourselves. Extension ids as in our offer
         // (§7). BWE (TWCC) starts at the web client's `sendSideBWSeed`.
@@ -159,7 +167,7 @@ impl Media {
         // No video yet: keep the estimator from probing for bandwidth nobody uses.
         rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::kbps(64));
         rtc.add_local_candidate(Candidate::host(local, "udp").map_err(|e| e.to_string())?);
-        Ok(Self { rtc, socket, local, audio_ssrc, share_ssrc, share_ok: false })
+        Ok(Self { rtc, socket, local, audio_ssrc, share_ssrc, share_ok: false, camera_ssrc })
     }
 
     pub fn local(&mut self) -> Local {
@@ -218,19 +226,28 @@ impl Media {
         api.declare_media(SHARE_MID.into(), MediaKind::Video);
         let tx = api.declare_stream_tx(self.share_ssrc.0.into(), Some(self.share_ssrc.1.into()), SHARE_MID.into(), None);
         tx.set_rtx_cache(1024, Duration::from_secs(3), None);
+        // The camera: our stream on mid 1, sent only while it is on (the same reinviteless way).
+        let camera_ok = answer.line(CAMERA_MID).is_some_and(|l| l.pt("H264") == Some(SHARE_PT));
+        if !camera_ok {
+            log::warn!("media: camera unavailable, mid {CAMERA_MID} answers {:?}", answer.line(CAMERA_MID).map(|l| &l.codecs));
+        }
+        api.declare_media(CAMERA_MID.into(), MediaKind::Video);
+        let tx = api.declare_stream_tx(self.camera_ssrc.0.into(), Some(self.camera_ssrc.1.into()), CAMERA_MID.into(), None);
+        tx.set_rtx_cache(1024, Duration::from_secs(3), None);
         self.socket.set_read_timeout(Some(Duration::from_millis(1))).map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
         let controls = Arc::new(audio::Controls::default());
         let (share_tx, share_rx) = std::sync::mpsc::channel();
+        let (camera_tx, camera_rx) = std::sync::mpsc::channel();
         let share_ok = self.share_ok;
         let thread = std::thread::Builder::new()
             .name("media".into())
             .spawn({
                 let (stop, controls) = (stop.clone(), controls.clone());
-                move || self.run(&stop, audio, controls, share_rx, on_event)
+                move || self.run(&stop, audio, controls, share_rx, camera_rx, on_event)
             })
             .map_err(|e| e.to_string())?;
-        Ok(Running { stop, controls, share: share_tx, share_ok, thread: Some(thread) })
+        Ok(Running { stop, controls, share: share_tx, share_ok, camera: camera_tx, camera_ok, thread: Some(thread) })
     }
 
     /// The canonical str0m loop: drain `poll_output` to a timeout, then wait for one input
@@ -241,10 +258,12 @@ impl Media {
         config: audio::AudioConfig,
         controls: Arc<audio::Controls>,
         share_cmds: Receiver<ShareCmd>,
+        camera_cmds: Receiver<CameraCmd>,
         mut on_event: impl FnMut(MediaEvent),
     ) -> Stats {
         let mut stats = Stats::default();
         let mut sharing: Option<Sharing> = None;
+        let mut cam: Option<Camera> = None;
         let mut pipeline = match audio::Pipeline::new(&config, controls) {
             Ok((p, errors)) => {
                 errors.into_iter().for_each(|e| on_event(MediaEvent::AudioError(e)));
@@ -264,6 +283,8 @@ impl Media {
         let (mut seq, mut ts) = (rand::random::<u16>() as u64, rand::random::<u32>());
         // Mid 11's numbering outlives each share (one SSRC and SRTP context for the call).
         let mut share_rtp = share::RtpClock::new(rand::random(), rand::random(), Instant::now());
+        // The same for mid 1 across camera-ons.
+        let mut camera_rtp = share::RtpClock::new(rand::random(), rand::random(), Instant::now());
         while !stop.load(Ordering::Relaxed) {
             let timeout = loop {
                 match self.rtc.poll_output() {
@@ -282,6 +303,12 @@ impl Media {
                             let dtls = self.rtc.direct_api().dtls_protocol_version().map(|v| format!("{v:?}")).unwrap_or_default();
                             on_event(MediaEvent::Connected { remote, dtls });
                         }
+                        Event::KeyframeRequest(r) if r.mid == CAMERA_MID.into() => {
+                            stats.camera.keyframe_requests += 1;
+                            if let Some(c) = &mut cam {
+                                c.adapter.request_keyframe();
+                            }
+                        }
                         Event::KeyframeRequest(r) if r.mid == SHARE_MID.into() => {
                             stats.share.keyframe_requests += 1;
                             if let Some(sh) = &mut sharing {
@@ -293,6 +320,22 @@ impl Media {
                             if let Some(sh) = &mut sharing {
                                 sh.adapter.on_twcc(estimate.as_u64());
                             }
+                            if let Some(c) = &mut cam {
+                                c.adapter.on_twcc(estimate.as_u64());
+                            }
+                        }
+                        Event::EgressBitrateEstimate(BweKind::Remb { estimate, mid }) if mid == CAMERA_MID.into() => {
+                            stats.camera.remb_bps = estimate.as_u64();
+                            if let Some(c) = &mut cam {
+                                c.adapter.on_remb(estimate.as_u64());
+                            }
+                        }
+                        Event::MediaEgressStats(e) if e.mid == CAMERA_MID.into() => {
+                            stats.camera.nacks = e.nacks;
+                            stats.camera.remote_reports |= e.remote.is_some();
+                            stats.camera.remote_lost = e.remote.as_ref().map(|r| r.packets_lost).unwrap_or(0);
+                            stats.camera.remote_seq = e.remote.as_ref().map(|r| *r.maximum_sequence_number).unwrap_or(0);
+                            stats.camera.rtt_ms = e.rtt.map(|d| d.as_millis() as u32).unwrap_or(0);
                         }
                         Event::EgressBitrateEstimate(BweKind::Remb { estimate, mid }) if mid == SHARE_MID.into() => {
                             stats.share.remb_bps = estimate.as_u64();
@@ -331,19 +374,59 @@ impl Media {
                 return stats;
             }
             let now = Instant::now();
+            let video_was = (sharing.is_some(), cam.is_some());
             match share_cmds.try_recv() {
                 Ok(ShareCmd::Start(sh)) => {
-                    // Probe up to the sharing ceiling; the estimate drives the encoder.
-                    self.rtc.bwe().set_bitrate(Bitrate::bps(share::MIN_BITRATE as u64), Bitrate::bps(sh.adapter.max_bitrate() as u64));
                     stats.share = ShareStats { active: true, ..Default::default() };
                     sharing = Some(*sh);
                 }
                 Ok(ShareCmd::Stop) => {
                     sharing = None;
                     stats.share.active = false;
-                    self.rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::kbps(64));
                 }
                 Err(_) => {}
+            }
+            match camera_cmds.try_recv() {
+                Ok(CameraCmd::Start(c)) => {
+                    stats.camera.active = true;
+                    cam = Some(*c);
+                }
+                Ok(CameraCmd::Stop) => {
+                    cam = None;
+                    stats.camera.active = false;
+                }
+                Ok(CameraCmd::Request(layers)) => {
+                    stats.camera.requests += 1;
+                    if let Some(c) = &mut cam {
+                        c.adapter.on_request(&layers);
+                    }
+                }
+                Err(_) => {}
+            }
+            if video_was != (sharing.is_some(), cam.is_some()) {
+                // Probe up to what the video sent needs; the estimate drives the encoders.
+                // No video: keep the estimator from probing for bandwidth nobody uses.
+                let max = sharing.as_ref().map_or(0, |sh| sh.adapter.max_bitrate()) + cam.as_ref().map_or(0, |_| camera::MAX_BITRATE);
+                let min = if max > 0 { Bitrate::bps(share::MIN_BITRATE as u64) } else { Bitrate::ZERO };
+                self.rtc.bwe().set_bitrate(min, if max > 0 { Bitrate::bps(max as u64) } else { Bitrate::kbps(64) });
+            }
+            if let Some(c) = &mut cam {
+                let target = c.adapter.target();
+                c.controls.bitrate.store(target.bitrate, Ordering::Relaxed);
+                c.controls.fps.store(target.fps, Ordering::Relaxed);
+                if c.adapter.take_keyframe(now) {
+                    c.controls.keyframe.store(true, Ordering::Relaxed);
+                }
+                (stats.camera.target_bps, stats.camera.target_fps) = (target.bitrate, target.fps);
+                if let Ok(frame) = c.frames.try_recv() {
+                    let n = send_h264(&mut self.rtc, self.camera_ssrc.0, &mut camera_rtp, &frame, now);
+                    stats.camera.frames += 1;
+                    stats.camera.keyframes += frame.keyframe as u64;
+                    stats.camera.packets += n as u64;
+                    stats.camera.last_seq = camera_rtp.last_seq();
+                    stats.camera.bytes += frame.data.len() as u64;
+                    continue;
+                }
             }
             if let Some(sh) = &mut sharing {
                 let target = sh.adapter.target();
@@ -378,6 +461,9 @@ impl Media {
                 if let Some(sh) = &sharing {
                     sh.capture_stats(&mut stats.share);
                 }
+                if let Some(c) = &cam {
+                    c.capture_stats(&mut stats.camera);
+                }
                 on_event(MediaEvent::Stats(stats));
             }
             // One mutation per drain: our audio frame, a packet, or the timeout.
@@ -407,7 +493,7 @@ impl Media {
             if connected {
                 wake = wake.min(next_frame);
             }
-            if sharing.is_some() {
+            if sharing.is_some() || cam.is_some() {
                 // Encoded frames arrive on a channel: look again within 5 ms.
                 wake = wake.min(now + Duration::from_millis(5));
             }
@@ -459,16 +545,7 @@ struct Sharing {
 impl Sharing {
     /// Packetizes one access unit onto our mid 11 stream; returns the packet count.
     fn send(&mut self, rtc: &mut Rtc, ssrc: u32, rtp: &mut share::RtpClock, frame: &share::Encoded, now: Instant) -> usize {
-        let nalus = h264::avcc_nalus(&frame.data);
-        let payloads = h264::packetize(&nalus, VIDEO_MTU);
-        let ts = rtp.timestamp(frame.at);
-        let mut api = rtc.direct_api();
-        let Some(tx) = api.stream_tx(&Ssrc::from(ssrc)) else { return 0 };
-        let n = payloads.len();
-        for (i, p) in payloads.into_iter().enumerate() {
-            tx.write_rtp(RtpWrite::new(SHARE_PT.into(), rtp.next_seq().into(), ts, now, p).marker(i + 1 == n).nackable(true));
-        }
-        n
+        send_h264(rtc, ssrc, rtp, frame, now)
     }
 
     fn capture_stopped(&self) -> Option<String> {
@@ -492,12 +569,57 @@ impl Sharing {
     }
 }
 
+/// Packetizes one H.264 access unit onto our stream `ssrc` (PT 107); returns the packet count.
+fn send_h264(rtc: &mut Rtc, ssrc: u32, rtp: &mut share::RtpClock, frame: &share::Encoded, now: Instant) -> usize {
+    let nalus = h264::avcc_nalus(&frame.data);
+    let payloads = h264::packetize(&nalus, VIDEO_MTU);
+    let ts = rtp.timestamp(frame.at);
+    let mut api = rtc.direct_api();
+    let Some(tx) = api.stream_tx(&Ssrc::from(ssrc)) else { return 0 };
+    let n = payloads.len();
+    for (i, p) in payloads.into_iter().enumerate() {
+        tx.write_rtp(RtpWrite::new(SHARE_PT.into(), rtp.next_seq().into(), ts, now, p).marker(i + 1 == n).nackable(true));
+    }
+    n
+}
+
+enum CameraCmd {
+    Start(Box<Camera>),
+    Stop,
+    /// The MP's `controlVideoStreaming` for our camera.
+    Request(Vec<camera::Layer>),
+}
+
+/// Our camera on the media thread: the capture (macOS), its encoded frames and the adapter.
+struct Camera {
+    #[cfg(target_os = "macos")]
+    capture: webcam::Capture,
+    frames: Receiver<share::Encoded>,
+    controls: Arc<share::Controls>,
+    adapter: camera::Adapter,
+}
+
+impl Camera {
+    #[allow(unused_variables)]
+    fn capture_stats(&self, s: &mut camera::CameraStats) {
+        #[cfg(target_os = "macos")]
+        {
+            let c = self.capture.stats();
+            s.captured = c.complete.load(Ordering::Relaxed);
+            s.encode_errors = c.encode_errors.load(Ordering::Relaxed);
+            s.dropped = c.dropped.load(Ordering::Relaxed);
+        }
+    }
+}
+
 /// The media thread; stopping it closes DTLS and returns the final counters.
 pub struct Running {
     stop: Arc<AtomicBool>,
     controls: Arc<audio::Controls>,
     share: Sender<ShareCmd>,
     share_ok: bool,
+    camera: Sender<CameraCmd>,
+    camera_ok: bool,
     thread: Option<JoinHandle<Stats>>,
 }
 
@@ -526,6 +648,30 @@ impl Running {
     /// Stops the capture (on the media thread, which drops it).
     pub fn stop_share(&self) {
         let _ = self.share.send(ShareCmd::Stop);
+    }
+
+    /// Turns the camera on: captures `source` and sends it on mid 1, with the mirrored preview
+    /// in `preview`. The signaling (`Call::start_camera`) follows once this succeeds.
+    #[cfg(target_os = "macos")]
+    pub fn start_camera(&self, source: &webcam::Source, preview: camera::PreviewSlot) -> Result<(), String> {
+        if !self.camera_ok {
+            return Err("the media processor did not accept H.264 on the camera line".into());
+        }
+        let controls = Arc::new(share::Controls::default());
+        let (tx, frames) = std::sync::mpsc::channel();
+        let capture = webcam::Capture::start(source, controls.clone(), tx, preview)?;
+        let cam = Camera { capture, frames, controls, adapter: camera::Adapter::default() };
+        self.camera.send(CameraCmd::Start(Box::new(cam))).map_err(|_| "media stopped".to_string())
+    }
+
+    /// Turns the camera off: the media thread drops the capture, which stops the device.
+    pub fn stop_camera(&self) {
+        let _ = self.camera.send(CameraCmd::Stop);
+    }
+
+    /// The MP's layer request for our camera (`call/controlVideoStreaming`).
+    pub fn camera_request(&self, layers: Vec<camera::Layer>) {
+        let _ = self.camera.send(CameraCmd::Request(layers));
     }
 
     /// Muted, we send silence (the server learns it from `updateEndpointState`).

@@ -600,8 +600,9 @@ impl Backend {
     /// Starts a call (M11): its own calling Trouter socket, the join, then media on the
     /// MP's answer. Updates arrive on `updates`; the call always ends with
     /// [`CallUpdate::Ended`], after our leave when we were in.
-    /// `quality`: the screen sharing caps (Settings → Screen sharing).
-    pub fn start_call(&self, target: CallTarget, audio: AudioConfig, quality: Quality, updates: mpsc::UnboundedSender<CallUpdate>) -> CallHandle {
+    /// `quality`: the screen sharing caps (Settings → Screen sharing); `camera`: the saved
+    /// camera (`None` = the system default). The camera starts off.
+    pub fn start_call(&self, target: CallTarget, audio: AudioConfig, quality: Quality, camera: Option<String>, updates: mpsc::UnboundedSender<CallUpdate>) -> CallHandle {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let me = calling::Me {
@@ -613,13 +614,15 @@ impl Backend {
         let session = self.session.clone();
         *self.active_call.lock().unwrap() = Some(cmd_tx.clone());
         let active = self.active_call.clone();
+        let preview = teams_media::camera::PreviewSlot::default();
+        let video = Video { quality, camera, preview: preview.clone() };
         self.spawn(async move {
             let _done = done_tx;
-            let r = run_call(session, me, target, audio, quality, cmd_rx, &updates).await;
+            let r = run_call(session, me, target, audio, video, cmd_rx, &updates).await;
             *active.lock().unwrap() = None;
             let _ = updates.send(CallUpdate::Ended(r.err()));
         });
-        CallHandle { cmd: cmd_tx, done: done_rx }
+        CallHandle { cmd: cmd_tx, done: done_rx, preview }
     }
 
     pub fn settings(&self) -> crate::settings::Settings {
@@ -765,6 +768,10 @@ pub enum CallUpdate {
     Sharing(Option<teams_media::screen::Source>),
     /// Sharing could not start, or stopped by itself (the window closed...).
     ShareError(String),
+    /// Our camera is on (sending, the server told) or off.
+    Camera(bool),
+    /// The camera could not start (permission, device busy, the server refused).
+    CameraError(String),
     /// The call is over; `Some` = why, when it was not our own leave.
     Ended(Option<String>),
 }
@@ -773,7 +780,16 @@ enum CallCmd {
     Mute(bool),
     #[cfg(target_os = "macos")]
     Share(Option<teams_media::screen::Source>),
+    Camera(bool),
     Leave,
+}
+
+/// A call's video settings: the sharing caps, the saved camera and our camera's self-preview.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct Video {
+    quality: Quality,
+    camera: Option<String>,
+    preview: teams_media::camera::PreviewSlot,
 }
 
 /// Commands to a running call. Dropping it leaves the call too.
@@ -781,6 +797,8 @@ pub struct CallHandle {
     cmd: mpsc::UnboundedSender<CallCmd>,
     /// Disconnects once the call task has left and cleaned up.
     done: std::sync::mpsc::Receiver<()>,
+    /// Our camera's newest mirrored frame while it is on.
+    preview: teams_media::camera::PreviewSlot,
 }
 
 impl CallHandle {
@@ -798,6 +816,15 @@ impl CallHandle {
         let _ = self.cmd.send(CallCmd::Share(source));
     }
 
+    /// Camera on or off (`CallUpdate::Camera` confirms).
+    pub fn set_camera(&self, on: bool) {
+        let _ = self.cmd.send(CallCmd::Camera(on));
+    }
+
+    pub fn preview(&self) -> &teams_media::camera::PreviewSlot {
+        &self.preview
+    }
+
     /// Leaves and waits, at most 3 s, until the server has our leave: for window close
     /// and quit, where the process may end right after.
     pub fn leave_blocking(&self) {
@@ -813,7 +840,7 @@ async fn run_call(
     me: calling::Me,
     target: CallTarget,
     audio: AudioConfig,
-    quality: Quality,
+    video: Video,
     mut cmds: mpsc::UnboundedReceiver<CallCmd>,
     updates: &mpsc::UnboundedSender<CallUpdate>,
 ) -> Result<()> {
@@ -822,7 +849,7 @@ async fn run_call(
     let trouter_task = tokio::spawn(trouter::run_as(session.clone(), epid.clone(), &calling::TROUTER, tr_tx));
     let mut call = None;
     let mut running = None;
-    let r = call_loop(&session, me, target, audio, quality, &mut cmds, &mut tr_rx, &mut call, &mut running, updates).await;
+    let r = call_loop(&session, me, target, audio, &video, &mut cmds, &mut tr_rx, &mut call, &mut running, updates).await;
     if let Some(c) = call.as_ref().filter(|c: &&calling::Call| c.conversation.is_some()) {
         match c.leave(&session).await {
             Ok(()) => log::info!("call: left"),
@@ -845,7 +872,7 @@ async fn call_loop(
     me: calling::Me,
     target: CallTarget,
     audio: AudioConfig,
-    #[allow(unused_variables)] quality: Quality,
+    video: &Video,
     cmds: &mut mpsc::UnboundedReceiver<CallCmd>,
     tr_rx: &mut mpsc::UnboundedReceiver<Event>,
     call: &mut Option<calling::Call>,
@@ -871,7 +898,7 @@ async fn call_loop(
     // str0m owns the host candidate socket, the ICE credentials and the DTLS certificate.
     let sock = calling::host_candidate_socket().map_err(|e| e.to_string())?;
     let mut params = calling::OfferParams::new(sock.local_addr().map_err(|e| e.to_string())?.ip(), 0, String::new());
-    let mut media = teams_media::Media::new(sock, params.audio_ssrc, (params.share_ssrc, params.share_rtx_ssrc))?;
+    let mut media = teams_media::Media::new(sock, params.audio_ssrc, (params.share_ssrc, params.share_rtx_ssrc), (params.camera_ssrc, params.camera_rtx_ssrc()))?;
     let local = media.local();
     (params.port, params.ufrag, params.pwd, params.fingerprint) = (local.addr.port(), local.ufrag, local.pwd, local.fingerprint);
     let offer = calling::offer_sdp(&params);
@@ -916,7 +943,7 @@ async fn call_loop(
                 #[cfg(target_os = "macos")]
                 Some(CallCmd::Share(Some(source))) => {
                     let started = match running.as_ref() {
-                        Some(m) => m.start_share(&source, quality),
+                        Some(m) => m.start_share(&source, video.quality),
                         None => Err("not connected yet".into()),
                     };
                     match started {
@@ -942,6 +969,42 @@ async fn call_loop(
                         log::warn!("call: stop sharing: {e}");
                     }
                     let _ = updates.send(CallUpdate::Sharing(None));
+                }
+                #[cfg(target_os = "macos")]
+                Some(CallCmd::Camera(true)) => {
+                    let source = teams_media::webcam::Source::pick(video.camera.as_deref());
+                    let started = match running.as_ref() {
+                        Some(m) => m.start_camera(&source, video.preview.clone()),
+                        None => Err("not connected yet".into()),
+                    };
+                    match started {
+                        Ok(()) => match c.start_camera(session).await {
+                            Ok(()) => {
+                                log::info!("call: camera on ({source:?})");
+                                let _ = updates.send(CallUpdate::Camera(true));
+                            }
+                            Err(e) => {
+                                running.as_ref().inspect(|m| m.stop_camera());
+                                let _ = updates.send(CallUpdate::CameraError(e.to_string()));
+                            }
+                        },
+                        Err(e) => {
+                            let _ = updates.send(CallUpdate::CameraError(e));
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                Some(CallCmd::Camera(true)) => {
+                    let _ = updates.send(CallUpdate::CameraError("no camera support on this platform yet".into()));
+                }
+                Some(CallCmd::Camera(false)) => {
+                    // The device stops first: the light goes out even if the server is slow.
+                    running.as_ref().inspect(|m| m.stop_camera());
+                    if let Err(e) = c.stop_camera(session).await {
+                        log::warn!("call: camera off: {e}");
+                    }
+                    log::info!("call: camera off");
+                    let _ = updates.send(CallUpdate::Camera(false));
                 }
                 Some(CallCmd::Leave) | None => return Ok(()),
             },
@@ -969,6 +1032,15 @@ async fn call_loop(
                         let _ = updates.send(CallUpdate::Roster(roster.clone()));
                     }
                     Some(CallEvent::Ended { code, phrase }) => return Err(format!("the call ended ({code} {phrase})")),
+                    Some(CallEvent::Other(kind)) if kind == "call/controlVideoStreaming" => {
+                        // The MP asks our camera for layers (we send one: its caps apply).
+                        for (source, params) in calling::control_video_streaming(&push.body) {
+                            log::info!("call: controlVideoStreaming for source {source}: {params:?}");
+                            if let Some(m) = running.as_ref() {
+                                m.camera_request(params.iter().map(|p| teams_media::camera::Layer::parse(p)).collect());
+                            }
+                        }
+                    }
                     _ => {}
                 },
                 Some(Event::SignedOut(e)) => return Err(e),
