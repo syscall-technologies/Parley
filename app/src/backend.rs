@@ -615,14 +615,21 @@ impl Backend {
         *self.active_call.lock().unwrap() = Some(cmd_tx.clone());
         let active = self.active_call.clone();
         let preview = teams_media::camera::PreviewSlot::default();
-        let video = Video { quality, camera, preview: preview.clone() };
+        let webcam = Webcam { device: camera, preview: preview.clone() };
+        // Video in (§16): the decode thread wakes the call screen, at most once per drawn frame.
+        let wake = updates.clone();
+        let video = teams_media::video::VideoFrames::new(move || {
+            let _ = wake.send(CallUpdate::Frames);
+        });
+        let endpoint_id = me.endpoint_id.clone();
+        let frames = video.clone();
         self.spawn(async move {
             let _done = done_tx;
-            let r = run_call(session, me, target, audio, video, cmd_rx, &updates).await;
+            let r = run_call(session, me, target, audio, quality, frames, webcam, cmd_rx, &updates).await;
             *active.lock().unwrap() = None;
             let _ = updates.send(CallUpdate::Ended(r.err()));
         });
-        CallHandle { cmd: cmd_tx, done: done_rx, preview }
+        CallHandle { cmd: cmd_tx, done: done_rx, video, endpoint_id, preview }
     }
 
     pub fn settings(&self) -> crate::settings::Settings {
@@ -772,6 +779,12 @@ pub enum CallUpdate {
     Camera(bool),
     /// The camera could not start (permission, device busy, the server refused).
     CameraError(String),
+    /// New video frames are in `CallHandle::video`.
+    Frames,
+    /// Which receive line (mid) carries each subscribed video `sourceId`.
+    VideoLines(HashMap<u32, String>),
+    /// The roster audio `sourceId`s talking now.
+    Talking(Vec<u32>),
     /// The call is over; `Some` = why, when it was not our own leave.
     Ended(Option<String>),
 }
@@ -781,14 +794,15 @@ enum CallCmd {
     #[cfg(target_os = "macos")]
     Share(Option<teams_media::screen::Source>),
     Camera(bool),
+    /// The cameras and the share the call screen shows.
+    Video(Vec<teams_core::video::Want>, Option<teams_core::video::Want>),
     Leave,
 }
 
-/// A call's video settings: the sharing caps, the saved camera and our camera's self-preview.
+/// Our camera in a call: the saved device and the self-preview it fills.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-struct Video {
-    quality: Quality,
-    camera: Option<String>,
+struct Webcam {
+    device: Option<String>,
     preview: teams_media::camera::PreviewSlot,
 }
 
@@ -799,6 +813,10 @@ pub struct CallHandle {
     done: std::sync::mpsc::Receiver<()>,
     /// Our camera's newest mirrored frame while it is on.
     preview: teams_media::camera::PreviewSlot,
+    /// Received video frames, by receive line.
+    pub video: Arc<teams_media::video::VideoFrames>,
+    /// Ours in the roster (our other devices are other endpoints of the same MRI).
+    pub endpoint_id: String,
 }
 
 impl CallHandle {
@@ -825,11 +843,42 @@ impl CallHandle {
         &self.preview
     }
 
-    /// Leaves and waits, at most 3 s, until the server has our leave: for window close
-    /// and quit, where the process may end right after.
+    /// Shows these cameras and this share: the call subscribes, keeps and frees receive lines.
+    pub fn show_video(&self, cameras: Vec<teams_core::video::Want>, share: Option<teams_core::video::Want>) {
+        let _ = self.cmd.send(CallCmd::Video(cameras, share));
+    }
+
+    /// Leaves and waits, at most [`LEAVE_TIMEOUT`], until the server has our leave: for
+    /// window close and quit, where the process may end right after.
     pub fn leave_blocking(&self) {
         self.leave();
-        let _ = self.done.recv_timeout(std::time::Duration::from_secs(3));
+        let _ = self.done.recv_timeout(LEAVE_TIMEOUT);
+    }
+}
+
+/// How long quit and window close wait for a call to be left (hangup sent, media stopped).
+const LEAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Sends source requests (§16): as MCP `sr` on the data channel (`media`, queued there until
+/// the MP's `ack`), or over HTTP when MCP is unavailable (`None`).
+async fn send_requests(
+    session: &Session,
+    c: &calling::Call,
+    media: Option<&teams_media::Running>,
+    stream_ids: &HashMap<String, u32>,
+    requests: Vec<teams_core::video::Request>,
+) {
+    for r in requests {
+        let Some(&msid) = stream_ids.get(&r.mid) else { continue };
+        match media {
+            Some(m) => m.send_mcp(teams_core::video::sr_message(&r, msid)),
+            None => {
+                if let Err(e) = teams_core::video::send_request(session, c, &r, msid).await {
+                    log::warn!("call: video request mid {}: {e}", r.mid);
+                }
+            }
+        }
+        log::info!("call: video mid {} <- source {:?} ({} MB/frame)", r.mid, r.source, r.max_fs);
     }
 }
 
@@ -840,7 +889,9 @@ async fn run_call(
     me: calling::Me,
     target: CallTarget,
     audio: AudioConfig,
-    video: Video,
+    quality: Quality,
+    video: Arc<teams_media::video::VideoFrames>,
+    webcam: Webcam,
     mut cmds: mpsc::UnboundedReceiver<CallCmd>,
     updates: &mpsc::UnboundedSender<CallUpdate>,
 ) -> Result<()> {
@@ -849,7 +900,7 @@ async fn run_call(
     let trouter_task = tokio::spawn(trouter::run_as(session.clone(), epid.clone(), &calling::TROUTER, tr_tx));
     let mut call = None;
     let mut running = None;
-    let r = call_loop(&session, me, target, audio, &video, &mut cmds, &mut tr_rx, &mut call, &mut running, updates).await;
+    let r = call_loop(&session, me, target, audio, quality, video, &webcam, &mut cmds, &mut tr_rx, &mut call, &mut running, updates).await;
     if let Some(c) = call.as_ref().filter(|c: &&calling::Call| c.conversation.is_some()) {
         match c.leave(&session).await {
             Ok(()) => log::info!("call: left"),
@@ -872,7 +923,9 @@ async fn call_loop(
     me: calling::Me,
     target: CallTarget,
     audio: AudioConfig,
-    video: &Video,
+    #[allow(unused_variables)] quality: Quality,
+    video: Arc<teams_media::video::VideoFrames>,
+    webcam: &Webcam,
     cmds: &mut mpsc::UnboundedReceiver<CallCmd>,
     tr_rx: &mut mpsc::UnboundedReceiver<Event>,
     call: &mut Option<calling::Call>,
@@ -923,9 +976,15 @@ async fn call_loop(
         }
     }
 
-    let mut media = Some(media);
+    let mut media = Some(media.with_video(video.clone()));
     let mut audio = Some(audio);
     let mut roster = Vec::new();
+    let mut subs = teams_core::video::Subscriptions::default();
+    // Each receive line's `x-source-streamid` (from the answer), and the screen's last wish.
+    let mut stream_ids: HashMap<String, u32> = HashMap::new();
+    let mut wanted = None;
+    // MCP failed: source requests go over HTTP (accepted, but the MP was not seen to act on it).
+    let mut http = false;
     let (media_tx, mut media_rx) = mpsc::unbounded_channel();
     let mut keepalive: Option<tokio::time::Interval> = None;
     loop {
@@ -943,7 +1002,7 @@ async fn call_loop(
                 #[cfg(target_os = "macos")]
                 Some(CallCmd::Share(Some(source))) => {
                     let started = match running.as_ref() {
-                        Some(m) => m.start_share(&source, video.quality),
+                        Some(m) => m.start_share(&source, quality),
                         None => Err("not connected yet".into()),
                     };
                     match started {
@@ -972,9 +1031,9 @@ async fn call_loop(
                 }
                 #[cfg(target_os = "macos")]
                 Some(CallCmd::Camera(true)) => {
-                    let source = teams_media::webcam::Source::pick(video.camera.as_deref());
+                    let source = teams_media::webcam::Source::pick(webcam.device.as_deref());
                     let started = match running.as_ref() {
-                        Some(m) => m.start_camera(&source, video.preview.clone()),
+                        Some(m) => m.start_camera(&source, webcam.preview.clone()),
                         None => Err("not connected yet".into()),
                     };
                     match started {
@@ -1006,6 +1065,12 @@ async fn call_loop(
                     log::info!("call: camera off");
                     let _ = updates.send(CallUpdate::Camera(false));
                 }
+                Some(CallCmd::Video(cameras, share)) => {
+                    wanted = Some((cameras, share));
+                    let requests = wanted.as_ref().filter(|_| !stream_ids.is_empty()).map(|(cams, share)| subs.update(cams, *share)).unwrap_or_default();
+                    send_requests(session, c, running.as_ref().filter(|_| !http), &stream_ids, requests).await;
+                    let _ = updates.send(CallUpdate::VideoLines(subs.lines().map(|(m, s)| (s, m.to_string())).collect()));
+                }
                 Some(CallCmd::Leave) | None => return Ok(()),
             },
             r = async { add.as_mut().unwrap().await }, if add.is_some() => {
@@ -1021,6 +1086,10 @@ async fn call_loop(
                             *running = Some(m.start(&answer, audio.take().unwrap_or_default(), move |ev| {
                                 let _ = tx.send(ev);
                             })?);
+                            stream_ids = answer.media.iter().filter_map(|l| Some((l.mid.clone(), l.stream_id?))).collect();
+                            let requests = wanted.as_ref().map(|(cams, share)| subs.update(cams, *share)).unwrap_or_default();
+                            send_requests(session, c, running.as_ref(), &stream_ids, requests).await;
+                            let _ = updates.send(CallUpdate::VideoLines(subs.lines().map(|(m, s)| (s, m.to_string())).collect()));
                         }
                         if a.keepalive_secs > 0 {
                             let every = Duration::from_secs(a.keepalive_secs);
@@ -1071,6 +1140,18 @@ async fn call_loop(
                 }
                 teams_media::MediaEvent::Closed(e) => return Err(format!("media: {e}")),
                 teams_media::MediaEvent::Stats(s) => log::debug!("call media: {s:?}"),
+                teams_media::MediaEvent::VideoStats(v) => log::info!("call video: {v:?}"),
+                teams_media::MediaEvent::Talking(t) => {
+                    let _ = updates.send(CallUpdate::Talking(t));
+                }
+                teams_media::MediaEvent::Mcp(teams_media::mcp::McpEvent::Ready(caps)) => log::info!("call: MCP ready, the MP receives {caps:?}"),
+                teams_media::MediaEvent::Mcp(teams_media::mcp::McpEvent::Unavailable(why)) => {
+                    if !http {
+                        log::warn!("call: MCP unavailable ({why}); video requests over HTTP");
+                        http = true;
+                        send_requests(session, c, None, &stream_ids, subs.all()).await;
+                    }
+                }
                 teams_media::MediaEvent::Ice(_) => {}
             },
             _ = async { keepalive.as_mut().unwrap().tick().await }, if keepalive.is_some() => {
@@ -1473,6 +1554,32 @@ impl AvatarCache {
 mod tests {
     use super::*;
     use teams_core::csa::ConversationFolders;
+
+    /// Quit with a call: Leave is sent, and we go on as soon as the call task is done.
+    #[test]
+    fn leave_blocking_returns_once_the_call_is_left() {
+        let (cmd, mut cmds) = mpsc::unbounded_channel();
+        let (done_tx, done) = std::sync::mpsc::channel::<()>();
+        let task = std::thread::spawn(move || {
+            assert!(matches!(cmds.blocking_recv(), Some(CallCmd::Leave)));
+            drop(done_tx);
+        });
+        let start = std::time::Instant::now();
+        CallHandle { cmd, done, video: teams_media::video::VideoFrames::new(|| {}), endpoint_id: String::new(), preview: Default::default() }.leave_blocking();
+        assert!(start.elapsed() < LEAVE_TIMEOUT);
+        task.join().unwrap();
+    }
+
+    /// A call task that never finishes (network down) doesn't hang quit past the bound.
+    #[test]
+    fn leave_blocking_gives_up_after_the_timeout() {
+        let (cmd, _cmds) = mpsc::unbounded_channel();
+        let (_done_tx, done) = std::sync::mpsc::channel::<()>();
+        let start = std::time::Instant::now();
+        CallHandle { cmd, done, video: teams_media::video::VideoFrames::new(|| {}), endpoint_id: String::new(), preview: Default::default() }.leave_blocking();
+        let waited = start.elapsed();
+        assert!(waited >= LEAVE_TIMEOUT && waited < LEAVE_TIMEOUT + std::time::Duration::from_secs(1));
+    }
 
     fn folders(json: &str) -> ConversationFolders {
         serde_json::from_str(json).unwrap()

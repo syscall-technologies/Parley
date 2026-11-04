@@ -117,7 +117,7 @@ mod tests {
 
     #[test]
     fn preview_frames_replace_each_other_in_the_atlas() {
-        let mut app = gpui::TestAppContext::single();
+        let app = gpui::TestAppContext::single();
         let slot = PreviewSlot::default();
         let mut view = SelfView::default();
         let frame = |serial| Preview { width: 4, height: 2, bgra: vec![0x80; 32], serial };

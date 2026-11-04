@@ -8204,6 +8204,7 @@ dependencies = [
  "objc2-video-toolbox",
  "opusic-sys",
  "rand 0.10.3",
+ "serde_json",
  "str0m",
 ]
 

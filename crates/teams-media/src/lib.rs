@@ -6,21 +6,29 @@
 //! answer is read by [`msdp::parse_answer`] and applied through str0m's Direct API, so no
 //! standard SDP is exchanged with str0m. Audio (M11, [`audio`]): Opus both ways, a jitter
 //! buffer and the devices through cpal. Screen sharing (M12): [`screen`] captures and encodes,
-//! this thread packetizes ([`h264`]) and adapts ([`share`]) on mid 11. Our camera: [`webcam`]
-//! captures and encodes, [`camera`] adapts, mid 1. docs/calling.md §7, §9, §13–§17.
+//! this thread packetizes ([`h264`]) and adapts ([`share`]) on mid 11. Video in (§16):
+//! [`video`] depacketizes and decodes what the MP sends on mids 2–11. Our camera (§17):
+//! [`webcam`] captures and encodes, [`camera`] adapts, mid 1. docs/calling.md §7, §9, §13–§17.
 
 pub mod audio;
 pub mod camera;
+pub mod depacketize;
 pub mod h264;
 pub mod jitter;
+pub mod mcp;
 pub mod msdp;
 pub mod opus;
 #[cfg(target_os = "macos")]
 pub mod screen;
 pub mod share;
 #[cfg(target_os = "macos")]
+pub mod decode;
+pub mod speakers;
+pub mod video;
+#[cfg(target_os = "macos")]
 pub mod webcam;
 
+use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,8 +37,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use str0m::bwe::{Bitrate, BweKind};
+use str0m::channel::{ChannelConfig, ChannelId};
 use str0m::ice::IceCreds;
-use str0m::media::{MediaKind, Pt};
+use str0m::media::{KeyframeRequestKind, MediaKind, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::rtp::{Extension, RtpWrite, Ssrc};
 use str0m::{Candidate, Event, Input, Output, Rtc};
@@ -46,11 +55,15 @@ const FRAME: Duration = Duration::from_millis(20);
 /// its own PTs, the same in every answer so far: §7). str0m's codec config is fixed when the
 /// engine is built, before the answer, so they are registered up front and checked later.
 const SHARE_MID: &str = "11";
+/// The data channel's m-line.
+const DATA_MID: &str = "12";
 const SHARE_PT: u8 = 107;
 const SHARE_RTX_PT: u8 = 99;
 /// Our camera's m-line; the MP answers the same H.264 PT 107 on it.
 const CAMERA_MID: &str = "1";
 const CAMERA_RID: &str = "1";
+/// Our offer's H.264 PTs (packetization-mode 1) and their RTX: what the MP sends to us with.
+const RECV_H264: [(u8, u8, u32); 3] = [(102, 103, 0x64001f), (108, 106, 0x42e01f), (116, 117, 0x4d001f)];
 /// RTP payload budget per packet: under str0m's 1150-byte datagram target, after the RTP
 /// header, extensions and the SRTP tag.
 const VIDEO_MTU: usize = 1000;
@@ -127,6 +140,13 @@ pub enum MediaEvent {
     AudioError(String),
     /// The capture stopped by itself (the shared window closed, permission revoked).
     ShareStopped(String),
+    /// The MCP handshake on the data channel finished, or failed (source requests then go
+    /// over HTTP).
+    Mcp(mcp::McpEvent),
+    /// The roster audio `sourceId`s talking now (the CSRCs of the MP's audio), on change.
+    Talking(Vec<u32>),
+    /// Received video, per line (mid), every [`STATS_EVERY`].
+    VideoStats(Vec<(String, video::VideoStats)>),
     /// The engine stopped on its own (an error or ICE gave up).
     Closed(String),
 }
@@ -143,6 +163,12 @@ pub struct Media {
     share_ok: bool,
     /// Our mid 1 SSRC and its RTX SSRC (the offer's `ssrc-group:FID`).
     camera_ssrc: (u32, u32),
+    /// Where received video goes ([`Media::with_video`]); without it video is not received.
+    video: Option<Arc<video::VideoFrames>>,
+    /// The MP's video SSRC per receive line (from the answer's `ssrc-group:FID`).
+    video_ssrcs: HashMap<Ssrc, String>,
+    /// The data channel (MCP), opened with video in.
+    mcp: Option<(ChannelId, mcp::Mcp)>,
 }
 
 impl Media {
@@ -166,11 +192,21 @@ impl Media {
             .clear_codecs()
             .enable_opus(true, false);
         config.codec_config().add_h264(SHARE_PT.into(), Some(SHARE_RTX_PT.into()), true, 0x42e01f);
+        // Video in: the MP sends with the PTs of our offer, not of its answer (§16).
+        for (pt, rtx, profile) in RECV_H264 {
+            config.codec_config().add_h264(pt.into(), Some(rtx.into()), true, profile);
+        }
         let mut rtc = config.build(Instant::now());
         // No video yet: keep the estimator from probing for bandwidth nobody uses.
         rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::kbps(64));
         rtc.add_local_candidate(Candidate::host(local, "udp").map_err(|e| e.to_string())?);
-        Ok(Self { rtc, socket, local, audio_ssrc, share_ssrc, share_ok: false, camera_ssrc })
+        Ok(Self { rtc, socket, local, audio_ssrc, share_ssrc, share_ok: false, camera_ssrc, video: None, video_ssrcs: HashMap::new(), mcp: None })
+    }
+
+    /// Receive video on mids 2–11 into `frames` (§16).
+    pub fn with_video(mut self, frames: Arc<video::VideoFrames>) -> Self {
+        self.video = Some(frames);
+        self
     }
 
     pub fn local(&mut self) -> Local {
@@ -238,20 +274,39 @@ impl Media {
         // One simulcast layer, RID "1": the MP addresses mid 1's layers by RID (§17).
         let tx = api.declare_stream_tx(self.camera_ssrc.0.into(), Some(self.camera_ssrc.1.into()), CAMERA_MID.into(), Some(CAMERA_RID.into()));
         tx.set_rtx_cache(1024, Duration::from_secs(3), None);
+        // Video in: each receive line's SSRC and RTX SSRC (str0m NACKs and unwraps RTX).
+        if self.video.is_some() {
+            for mid in video::RECV_MIDS {
+                let Some((ssrc, rtx)) = answer.line(mid).and_then(|l| l.fid) else { continue };
+                if mid != SHARE_MID {
+                    api.declare_media(mid.into(), MediaKind::Video);
+                }
+                api.expect_stream_rx(ssrc.into(), Some(rtx.into()), mid.into(), None);
+                self.video_ssrcs.insert(ssrc.into(), mid.to_string());
+            }
+            // The MP's downlink estimate (what it forwards to us) needs our transport-cc
+            // feedback, as a browser always sends.
+            api.enable_twcc_feedback();
+            // MCP: we are the DTLS client, so the SCTP client too; one in-band channel.
+            api.start_sctp(true);
+            let id = api.create_data_channel(ChannelConfig { label: "main-channel".into(), ordered: true, ..Default::default() });
+            self.mcp = Some((id, mcp::Mcp::new(answer.line(DATA_MID).and_then(|l| l.stream_id))));
+        }
         self.socket.set_read_timeout(Some(Duration::from_millis(1))).map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
         let controls = Arc::new(audio::Controls::default());
         let (share_tx, share_rx) = std::sync::mpsc::channel();
         let (camera_tx, camera_rx) = std::sync::mpsc::channel();
+        let (mcp_tx, mcp_rx) = std::sync::mpsc::channel();
         let share_ok = self.share_ok;
         let thread = std::thread::Builder::new()
             .name("media".into())
             .spawn({
                 let (stop, controls) = (stop.clone(), controls.clone());
-                move || self.run(&stop, audio, controls, share_rx, camera_rx, on_event)
+                move || self.run(&stop, audio, controls, share_rx, camera_rx, mcp_rx, on_event)
             })
             .map_err(|e| e.to_string())?;
-        Ok(Running { stop, controls, share: share_tx, share_ok, camera: camera_tx, camera_ok, thread: Some(thread) })
+        Ok(Running { stop, controls, share: share_tx, share_ok, camera: camera_tx, camera_ok, mcp: mcp_tx, thread: Some(thread) })
     }
 
     /// The canonical str0m loop: drain `poll_output` to a timeout, then wait for one input
@@ -263,6 +318,7 @@ impl Media {
         controls: Arc<audio::Controls>,
         share_cmds: Receiver<ShareCmd>,
         camera_cmds: Receiver<CameraCmd>,
+        mcp_cmds: Receiver<String>,
         mut on_event: impl FnMut(MediaEvent),
     ) -> Stats {
         let mut stats = Stats::default();
@@ -279,6 +335,10 @@ impl Media {
             }
         };
         let mut speaking = false;
+        let mut receive = self.video.clone().map(video::Receive::new);
+        let mut talking = speakers::Speakers::default();
+        // Debug aid: incoming RTP by (SSRC, PT), from the clear SRTP header.
+        let mut seen: HashMap<(u32, u8), u64> = HashMap::new();
         let mut buf = vec![0u8; 2000];
         let mut connected = false;
         let mut next_frame = Instant::now();
@@ -354,13 +414,27 @@ impl Media {
                             stats.share.remote_seq = e.remote.as_ref().map(|r| *r.maximum_sequence_number).unwrap_or(0);
                             stats.share.rtt_ms = e.rtt.map(|d| d.as_millis() as u32).unwrap_or(0);
                         }
+                        Event::ChannelOpen(id, _) if self.mcp.as_ref().is_some_and(|(c, _)| *c == id) => {
+                            let frame = self.mcp.as_mut().map(|(_, m)| m.on_open(Instant::now()));
+                            self.write_mcp(frame.into_iter().collect());
+                        }
+                        Event::ChannelData(d) if self.mcp.as_ref().is_some_and(|(c, _)| *c == d.id) => {
+                            if let Some((out, ev)) = self.mcp.as_mut().map(|(_, m)| m.on_data(&d.data, Instant::now())) {
+                                self.write_mcp(out);
+                                ev.into_iter().for_each(|e| on_event(MediaEvent::Mcp(e)));
+                            }
+                        }
                         Event::RtpPacket(p) => {
                             if p.header.payload_type == Pt::from(OPUS_PT) || self.audio_rx(p.header.ssrc) {
                                 stats.audio_in += 1;
                                 stats.audio_in_bytes += p.payload.len() as u64;
+                                talking.on_packet(&p.header.csrc[..p.header.csrc_count.min(15)], Instant::now());
                                 if let Some(pl) = pipeline.as_mut().filter(|_| p.header.payload_type == Pt::from(OPUS_PT)) {
                                     pl.receive(*p.seq_no, &p.payload);
                                 }
+                            } else if let (Some(rx), Some(mid)) = (&mut receive, self.video_ssrcs.get(&p.header.ssrc)) {
+                                let csrc = (p.header.csrc_count > 0).then_some(p.header.csrc[0]);
+                                rx.on_packet(mid, *p.seq_no, p.header.timestamp, p.header.marker, csrc, &p.payload, Instant::now());
                             } else {
                                 stats.other_rtp_in += 1;
                             }
@@ -461,8 +535,38 @@ impl Media {
                     continue;
                 }
             }
+            if let Some(t) = talking.poll(now) {
+                on_event(MediaEvent::Talking(t));
+            }
+            if let Some((_, m)) = &mut self.mcp {
+                let (mut out, ev) = m.tick(now);
+                while let Ok(msg) = mcp_cmds.try_recv() {
+                    match m.send(msg) {
+                        Some(frames) => out.extend(frames),
+                        None => on_event(MediaEvent::Mcp(mcp::McpEvent::Unavailable("not connected".into()))),
+                    }
+                }
+                self.write_mcp(out);
+                ev.into_iter().for_each(|e| on_event(MediaEvent::Mcp(e)));
+            }
+            if let Some(rx) = &mut receive {
+                rx.tick(now);
+                for mid in rx.keyframe_requests() {
+                    if let Some(s) = self.rtc.direct_api().stream_rx_by_mid(mid.as_str().into(), None) {
+                        s.request_keyframe(KeyframeRequestKind::Pli);
+                    }
+                }
+            }
             if now >= next_stats {
                 next_stats = now + STATS_EVERY;
+                if let Some(rx) = &receive {
+                    on_event(MediaEvent::VideoStats(rx.stats()));
+                }
+                if !seen.is_empty() {
+                    let mut v: Vec<_> = seen.drain().collect();
+                    v.sort();
+                    log::debug!("media: rtp in (ssrc, pt) -> packets: {v:?}");
+                }
                 if let Some(p) = &mut pipeline {
                     stats.audio = p.take_stats();
                 }
@@ -511,6 +615,10 @@ impl Media {
                 Ok((n, source)) => {
                     stats.udp_in += 1;
                     stats.udp_in_bytes += n as u64;
+                    // RTP, not RTCP (PT 64–95 with the marker bit) nor STUN/DTLS.
+                    if n >= 12 && buf[0] >> 6 == 2 && !(64..96).contains(&(buf[1] & 0x7F)) && log::log_enabled!(log::Level::Debug) {
+                        *seen.entry((u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]), buf[1] & 0x7F)).or_default() += 1;
+                    }
                     let Ok(contents) = buf[..n].try_into() else { continue };
                     Input::Receive(Instant::now(), Receive { proto: Protocol::Udp, source, destination: self.local, contents })
                 }
@@ -529,6 +637,20 @@ impl Media {
             stats.audio = p.take_stats();
         }
         stats
+    }
+
+    fn write_mcp(&mut self, frames: Vec<Vec<u8>>) {
+        let Some(id) = self.mcp.as_ref().map(|(c, _)| *c) else { return };
+        for f in frames {
+            match self.rtc.channel(id) {
+                Some(mut ch) => {
+                    if let Err(e) = ch.write(true, &f) {
+                        log::warn!("mcp: write: {e}");
+                    }
+                }
+                None => log::warn!("mcp: channel not open"),
+            }
+        }
     }
 
     fn audio_rx(&mut self, ssrc: Ssrc) -> bool {
@@ -628,6 +750,8 @@ pub struct Running {
     share_ok: bool,
     camera: Sender<CameraCmd>,
     camera_ok: bool,
+    /// MCP messages (JSON objects) for the data channel.
+    mcp: Sender<String>,
     thread: Option<JoinHandle<Stats>>,
 }
 
@@ -680,6 +804,12 @@ impl Running {
     /// The MP's layer request for our camera (`call/controlVideoStreaming`).
     pub fn camera_request(&self, layers: Vec<camera::Layer>) {
         let _ = self.camera.send(CameraCmd::Request(layers));
+    }
+
+    /// Sends one MCP message (a JSON object, e.g. a source request) once the handshake is
+    /// done; [`MediaEvent::Mcp`] says when it can't be.
+    pub fn send_mcp(&self, message: String) {
+        let _ = self.mcp.send(message);
     }
 
     /// Muted, we send silence (the server learns it from `updateEndpointState`).

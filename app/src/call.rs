@@ -1,8 +1,10 @@
 //! The in-call screen (M11): Teams' dark meeting stage with the title and timer, a tile per
 //! participant (ours rings while we talk, or shows our camera), the participants list, Mute,
-//! Camera, Share (M12) and Leave.
+//! Camera, Share (M12) and Leave. Video in (§16): cameras on their tiles and a share on the
+//! main stage (`video_tile`).
 //! The call itself runs in `Backend::start_call`; this view only shows its updates.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,10 +13,12 @@ use gpui::{AnyElement, Context, EventEmitter, FontWeight, Hsla, SharedString, Wi
 use gpui::Entity;
 use gpui_component::{Icon, Sizable as _};
 use teams_core::calling::Participant;
+use teams_core::video::Want;
 use tokio::sync::mpsc;
 
 use crate::backend::{Backend, CallHandle, CallUpdate};
 use crate::self_view::{CameraState, SelfView};
+use crate::video_tile::{self, Layout, Person};
 #[cfg(target_os = "macos")]
 use crate::platform::ShareOutline;
 #[cfg(target_os = "macos")]
@@ -118,6 +122,14 @@ pub struct CallView {
     picker: Option<Entity<SharePicker>>,
     #[cfg(target_os = "macos")]
     sharing: Option<(Source, Option<ShareOutline>)>,
+    /// The latest decoded frame per receive line, which line shows which source, and the
+    /// audio sources talking now.
+    frames: HashMap<String, teams_media::video::Slot>,
+    lines: HashMap<u32, String>,
+    talking: Vec<u32>,
+    /// What we last asked the call to show, and the lines we decode for it.
+    shown: Option<(Vec<Want>, Option<Want>)>,
+    decoding: Vec<String>,
 }
 
 impl EventEmitter<CallClosed> for CallView {}
@@ -193,6 +205,11 @@ impl CallView {
             picker: None,
             #[cfg(target_os = "macos")]
             sharing: None,
+            frames: HashMap::new(),
+            lines: HashMap::new(),
+            talking: Vec::new(),
+            shown: None,
+            decoding: Vec::new(),
         }
     }
 
@@ -258,6 +275,9 @@ impl CallView {
                 self.self_view.clear(cx);
                 self.camera_error = Some(e);
             }
+            CallUpdate::Frames => self.frames = self.handle.video.take(),
+            CallUpdate::VideoLines(lines) => self.lines = lines,
+            CallUpdate::Talking(t) => self.talking = t,
             CallUpdate::Ended(reason) => {
                 self.camera = CameraState::Off;
                 self.self_view.clear(cx);
@@ -438,57 +458,161 @@ impl CallView {
         error.map(|e| strip().child(e).into_any_element())
     }
 
-    /// Everyone in the call; ourselves first (we are listed before the roster has us).
-    fn people(&self) -> Vec<(String, String, bool, bool)> {
-        let mut people = vec![(self.me.clone(), format!("{} (You)", self.backend.my_name), self.muted, self.speaking && !self.muted)];
-        for p in self.roster.iter().filter(|p| p.mri != self.me) {
+    /// Everyone in the call; ourselves first (we are listed before the roster has us). Our
+    /// other devices in the call (other endpoints of our MRI) get their own tile.
+    fn people(&self) -> Vec<Person> {
+        let mut people = vec![Person { mri: self.me.clone(), name: format!("{} (You)", self.backend.my_name), muted: self.muted, talking: self.speaking && !self.muted, camera: None, me: true }];
+        let talking = |e: &teams_core::calling::Endpoint| e.audio.is_some_and(|a| self.talking.contains(&a));
+        for p in &self.roster {
             let name = if p.name.is_empty() && p.mri.starts_with("28:") { "Test call bot".to_string() } else { p.name.clone() };
+            if p.mri == self.me {
+                for e in p.endpoints.iter().filter(|e| e.in_call && e.id != self.handle.endpoint_id) {
+                    let talking = talking(e);
+                    people.push(Person { mri: p.mri.clone(), name: format!("{name} (other device)"), muted: e.muted == Some(true), talking, camera: e.video, me: false });
+                }
+                continue;
+            }
             let muted = p.endpoints.iter().any(|e| e.muted == Some(true));
-            people.push((p.mri.clone(), name, muted, false));
+            let talking = p.endpoints.iter().any(talking);
+            let camera = p.endpoints.iter().find_map(|e| e.video);
+            people.push(Person { mri: p.mri.clone(), name, muted, talking, camera, me: false });
         }
         people
     }
 
-    fn tile(&self, ix: usize, mri: &str, name: &str, muted: bool, talking: bool) -> AnyElement {
-        let avatar = crate::avatar::person(&self.backend, Some(mri), name).with_size(gpui_component::Size::Size(px(96.)));
-        // Our tile shows our camera while it is on (already mirrored).
-        let camera = (mri == self.me && self.camera.is_on()).then(|| self.self_view.image()).flatten();
-        div()
-            .id(("call-tile", ix))
-            .relative()
-            .flex_1()
-            .min_w(px(240.))
-            .max_w(px(640.))
-            .h(px(300.))
-            .rounded(px(8.))
-            .bg(rgb(TILE))
-            .border_2()
-            .border_color(if talking { Hsla::from(rgb(TALKING)) } else { Hsla::from(rgb(TILE)) })
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .justify_center()
-            .map(|d| match camera {
-                Some(frame) => d.child(img(frame).size_full().object_fit(gpui::ObjectFit::Cover)),
-                None => d.child(avatar),
-            })
-            .child(
+    /// Someone else's share: who, and its `sourceId`.
+    fn remote_share(&self, people: &[Person]) -> Option<(String, u32)> {
+        let mine = &self.handle.endpoint_id;
+        self.roster.iter().find_map(|p| {
+            let e = p.endpoints.iter().find(|e| e.in_call && &e.id != mine && e.share.is_some())?;
+            let name = if p.mri == self.me { people.iter().find(|q| q.mri == p.mri && !q.me).map_or(p.name.clone(), |q| q.name.clone()) } else { p.name.clone() };
+            Some((name, e.share?))
+        })
+    }
+
+    /// The decoded picture of `source`, when its line has one.
+    fn frame(&self, source: Option<u32>) -> Option<video_tile::Frame> {
+        let slot = self.frames.get(self.lines.get(&source?)?)?;
+        #[cfg(target_os = "macos")]
+        return Some(slot.frame.clone());
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = slot;
+            None
+        }
+    }
+
+    fn tile(&self, ix: usize, size: (f32, f32), person: &Person) -> AnyElement {
+        let avatar_size = (size.1 * 0.4).clamp(32., 96.);
+        let avatar = crate::avatar::person(&self.backend, Some(&person.mri), &person.name).with_size(gpui_component::Size::Size(px(avatar_size))).into_any_element();
+        // Our tile shows our own camera from the capture (already mirrored), not the network.
+        let avatar = match (person.me && self.camera.is_on()).then(|| self.self_view.image()).flatten() {
+            Some(preview) => img(preview).size_full().object_fit(gpui::ObjectFit::Cover).into_any_element(),
+            None => avatar,
+        };
+        video_tile::tile(("call-tile", ix), size, person, self.frame(person.camera), avatar)
+    }
+
+    /// Subscribes to what this layout shows, and decodes only those lines (a hidden call
+    /// screen decodes nothing).
+    fn show(&mut self, cameras: Vec<Want>, share: Option<Want>) {
+        let wanted = (cameras, share);
+        if self.shown.as_ref() != Some(&wanted) {
+            self.handle.show_video(wanted.0.clone(), wanted.1);
+            self.shown = Some(wanted.clone());
+        }
+        let sources = wanted.0.iter().map(|w| w.source).chain(wanted.1.map(|w| w.source));
+        let mut mids: Vec<String> = sources.filter_map(|s| self.lines.get(&s).cloned()).collect();
+        mids.sort();
+        if mids != self.decoding {
+            self.handle.video.set_visible(mids.clone());
+            self.decoding = mids;
+        }
+    }
+
+    /// Back to the app: stop decoding until the call screen shows again.
+    fn hide_video(&mut self) {
+        self.handle.video.set_visible([]);
+        self.decoding.clear();
+        self.frames.clear();
+    }
+
+    /// The gallery, or the share above the camera strip.
+    fn stage(&mut self, people: &[Person], window: &Window) -> AnyElement {
+        let share = self.remote_share(people);
+        let view = window.viewport_size();
+        // The stage's box: the window less the top bar, the panel and the padding.
+        let (w, h) = (video_tile::f(view.width) - 280. - 32., video_tile::f(view.height) - 56. - 32.);
+        let layout = video_tile::layout(people.len(), share.is_some(), w.max(100.), (h - if share.is_some() { video_tile::STRIP_H } else { 0. }).max(100.));
+        let (cameras, share_want) = video_tile::wants(people, share.as_ref().map(|s| s.1), &layout);
+        self.show(cameras, share_want);
+        let shown = video_tile::shown(people, &layout);
+        match layout {
+            Layout::Gallery { cols, tile, .. } => div()
+                .flex_1()
+                .min_w_0()
+                .p_4()
+                .flex()
+                .flex_wrap()
+                .content_center()
+                .justify_center()
+                .gap(px(video_tile::GAP))
+                // Exactly `cols` per row.
+                .max_w(px(cols as f32 * (tile.0 + video_tile::GAP) + 32.))
+                .mx_auto()
+                .children(shown.iter().enumerate().map(|(ix, p)| self.tile(ix, tile, p)))
+                .into_any_element(),
+            Layout::Share { tile, .. } => {
+                let (name, source) = share.unwrap_or_default();
+                let picture = self.frame(Some(source));
                 div()
-                    .absolute()
-                    .left_2()
-                    .bottom_2()
-                    .px_2()
-                    .py_0p5()
-                    .rounded(px(4.))
-                    .bg(gpui::black().opacity(0.6))
+                    .flex_1()
+                    .min_w_0()
+                    .p_4()
                     .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_xs()
-                    .when(muted, |d| d.child(Icon::empty().path("icons/mic-off.svg").small()))
-                    .child(name.to_string()),
-            )
-            .into_any_element()
+                    .flex_col()
+                    .gap(px(video_tile::GAP))
+                    .child(
+                        div()
+                            .id("call-share-stage")
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .rounded(px(8.))
+                            .overflow_hidden()
+                            .bg(gpui::black())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .map(|d| match picture {
+                                // Fitted at its aspect ratio.
+                                Some(f) => d.child(video_tile::picture(f, gpui::ObjectFit::Contain)),
+                                None => d.text_sm().text_color(rgb(MUTED_TEXT)).child(format!("Loading {name}'s screen…")),
+                            })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_2()
+                                    .top_2()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(4.))
+                                    .bg(gpui::black().opacity(0.6))
+                                    .text_xs()
+                                    .child(format!("{name} is presenting")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .justify_center()
+                            .gap(px(video_tile::GAP))
+                            .children(shown.iter().enumerate().map(|(ix, p)| self.tile(ix, tile, p))),
+                    )
+                    .into_any_element()
+            }
+        }
     }
 
     fn bar_button(id: &'static str, icon: &'static str, label: &'static str, active: bool) -> gpui::Stateful<gpui::Div> {
@@ -516,7 +640,7 @@ impl CallView {
 }
 
 impl Render for CallView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let people = self.people();
         let status = match &self.phase {
             Phase::Ended(Some(reason)) => Some(format!("Call ended: {reason}")),
@@ -539,7 +663,10 @@ impl Render for CallView {
                             .id("call-back")
                             .cursor_pointer()
                             .child(Icon::empty().path("icons/chevron-left.svg"))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(CallMinimized))),
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.hide_video();
+                                cx.emit(CallMinimized)
+                            })),
                     )
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
                     .child(div().text_sm().text_color(rgb(MUTED_TEXT)).child(self.timer())),
@@ -576,16 +703,7 @@ impl Render for CallView {
                             .on_click(cx.listener(|view, _, _, cx| view.leave(cx))),
                     ),
             );
-        let stage = div()
-            .flex_1()
-            .min_w_0()
-            .p_4()
-            .flex()
-            .flex_wrap()
-            .content_center()
-            .justify_center()
-            .gap_3()
-            .children(people.iter().enumerate().map(|(ix, (mri, name, muted, talking))| self.tile(ix, mri, name, *muted, *talking)));
+        let stage = self.stage(&people, window);
         let panel = div()
             .w(px(280.))
             .h_full()
@@ -597,7 +715,7 @@ impl Render for CallView {
             .gap_2()
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Participants"))
             .child(div().text_xs().text_color(rgb(MUTED_TEXT)).child(format!("In this meeting ({})", people.len())))
-            .children(people.iter().map(|(mri, name, muted, talking)| {
+            .children(people.iter().map(|Person { mri, name, muted, talking, .. }| {
                 div()
                     .flex()
                     .items_center()

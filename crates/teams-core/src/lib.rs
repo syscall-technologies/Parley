@@ -20,6 +20,7 @@ pub mod richtext;
 mod secret;
 pub mod session;
 pub mod trouter;
+pub mod video;
 
 pub use error::{Error, Result};
 pub use session::Session;

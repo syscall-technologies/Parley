@@ -15,6 +15,8 @@ pub struct MediaLine {
     pub stream_id: Option<u32>,
     /// `a=x-ssrc-range`: the SSRCs the MP sends on this line.
     pub ssrc_range: Option<(u32, u32)>,
+    /// `a=ssrc-group:FID <main> <rtx>`: the SSRC the MP sends this line's video on, and its RTX.
+    pub fid: Option<(u32, u32)>,
     /// `(pt, codec name, clock rate)` from `a=rtpmap`, in m-line order.
     pub codecs: Vec<(u8, String, u32)>,
 }
@@ -80,6 +82,12 @@ pub fn parse_answer(sdp: &str) -> Result<Answer, String> {
             "x-source-streamid" => m.stream_id = value.trim().parse().ok(),
             "x-ssrc-range" => {
                 m.ssrc_range = value.split_once('-').and_then(|(f, l)| Some((f.trim().parse().ok()?, l.trim().parse().ok()?)))
+            }
+            "ssrc-group" => {
+                let mut ids = value.strip_prefix("FID ").unwrap_or("").split_whitespace().filter_map(|x| x.parse().ok());
+                if let (Some(main), Some(rtx)) = (ids.next(), ids.next()) {
+                    m.fid = Some((main, rtx));
+                }
             }
             "rtpmap" => {
                 // `111 OPUS/48000/2`
@@ -173,6 +181,7 @@ a=mid:1\r\n\
 a=label:main-video\r\n\
 a=x-source-streamid:202\r\n\
 a=x-ssrc-range:1001-1100\r\n\
+a=ssrc-group:FID 1001 1051\r\n\
 a=rtpmap:107 H264/90000\r\n\
 a=rtpmap:99 rtx/90000\r\n\
 a=fmtp:107 profile-level-id=42C01E;packetization-mode=1;max-mbps=108000;max-fs=3600;max-br=2000;max-fps=3000\r\n\
@@ -219,6 +228,8 @@ a=rtpmap:126 rtx/90000\r\n";
         assert_eq!(video.pt("H264"), Some(107));
         assert_eq!(video.pt("rtx"), Some(99));
         assert_eq!(video.ssrc_range, Some((1001, 1100)));
+        assert_eq!(video.fid, Some((1001, 1051)));
+        assert_eq!(audio.fid, None);
         let share = a.line("11").unwrap();
         assert_eq!((share.direction.as_str(), share.pt("AV1")), ("sendonly", Some(116)));
         let data = a.line("12").unwrap();

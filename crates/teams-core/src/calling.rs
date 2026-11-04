@@ -365,8 +365,8 @@ pub fn screen_sharer_body(me: &Me, cb: &Callbacks) -> Value {
 
 /// Camera on, step 1 (`callAcceptance.links.applyChannelParameters`, cc `mcProxy`, capture a):
 /// what our camera can send on mid 1. The web client says 1280×1280 (the larger side, so
-/// portrait fits too), 30 fps, 3 simulcast streams; we send one 720p30 layer. `seq` counts
-/// these messages in the call.
+/// portrait fits too), 30 fps, 3 simulcast streams; we send one 720p30 layer. `seq` is the
+/// call's one `applyChannelParameters` counter ([`crate::video::next_sequence`]).
 pub fn camera_caps_body(seq: u32) -> Value {
     let caps = json!({"maxVideoSendCapabilities": {"caps": {
         "max-width": 1280, "max-height": 1280, "max-fps": 30, "max-streams": 1, "max-layers": 1, "sequence-number": seq,
@@ -465,8 +465,12 @@ pub struct Endpoint {
     /// A `call.mediaStreams` entry of type `applicationsharing-video` that sends: this
     /// endpoint is sharing its screen.
     pub sharing: bool,
-    /// A `main-video` stream that sends: this endpoint's camera is on.
-    pub camera: bool,
+    /// The `sourceId` of the endpoint's camera (`video`) and share streams while they send:
+    /// what a source request asks the MP for (docs/calling.md §16).
+    pub video: Option<u32>,
+    pub share: Option<u32>,
+    /// The audio stream's `sourceId`: the CSRC the MP's audio carries while it talks.
+    pub audio: Option<u32>,
 }
 
 impl Participant {
@@ -495,8 +499,10 @@ pub fn parse_roster(v: &Value) -> Vec<Participant> {
                             in_call: e.get("call").is_some(),
                             in_lobby: e.get("lobby").is_some(),
                             muted: e.pointer("/endpointState/state/isMuted").and_then(Value::as_bool),
-                            sharing: sends(e, "applicationsharing-video"),
-                            camera: sends(e, "video"),
+                            sharing: sending_source(e, "applicationsharing-video").is_some(),
+                            video: sending_source(e, "video"),
+                            share: sending_source(e, "applicationsharing-video"),
+                            audio: sending_source(e, "audio"),
                         })
                         .collect()
                 })
@@ -505,12 +511,12 @@ pub fn parse_roster(v: &Value) -> Vec<Participant> {
         .collect()
 }
 
-/// Whether an endpoint has a `call.mediaStreams` entry of `kind` that sends.
-fn sends(endpoint: &Value, kind: &str) -> bool {
-    endpoint.pointer("/call/mediaStreams").and_then(Value::as_array).is_some_and(|streams| {
-        streams.iter().any(|s| {
-            s.get("type").and_then(Value::as_str) == Some(kind) && s.get("direction").and_then(Value::as_str).is_some_and(|d| d.starts_with("send"))
-        })
+/// The `sourceId` of an endpoint's `call.mediaStreams` entry of `kind` whose direction sends
+/// (`sendrecv` or `sendonly`, as the web client checks).
+fn sending_source(endpoint: &Value, kind: &str) -> Option<u32> {
+    endpoint.pointer("/call/mediaStreams")?.as_array()?.iter().find_map(|s| {
+        let sends = s.get("direction").and_then(Value::as_str).is_some_and(|d| d == "sendrecv" || d == "sendonly");
+        (s.get("type").and_then(Value::as_str) == Some(kind) && sends).then(|| s.get("sourceId")?.as_u64().map(|v| v as u32)).flatten()
     })
 }
 
@@ -590,9 +596,8 @@ pub struct Call {
     md_request: u32,
     /// Shares so far, for the `ss_<N>` negotiation tag.
     shares: u32,
-    /// Camera-ons so far (the `v_<N>` tag) and `maxVideoSendCapabilities` messages sent.
+    /// Camera-ons so far (the `v_<N>` tag).
     cameras: u32,
-    caps_seq: u32,
     /// What mids 1 and 11 currently send, for every `updateMediaDescriptions`.
     camera_on: bool,
     sharing: bool,
@@ -601,7 +606,7 @@ pub struct Call {
 impl Call {
     pub fn new(me: Me, surl: &str) -> Self {
         let session_id = uuid_v4();
-        Self { cb: Callbacks::new(surl, &session_id), me, chain_id: uuid_v4(), session_id, conversation: None, acceptance: None, state_seq: 0, md_request: 1, shares: 0, cameras: 0, caps_seq: 0, camera_on: false, sharing: false }
+        Self { cb: Callbacks::new(surl, &session_id), me, chain_id: uuid_v4(), session_id, conversation: None, acceptance: None, state_seq: 0, md_request: 1, shares: 0, cameras: 0, camera_on: false, sharing: false }
     }
 
     /// Applies a Trouter request to this call; `None` if it belongs to another call.
@@ -708,8 +713,7 @@ impl Call {
     /// labelled `main-video`. The media must already be sending on mid 1.
     pub async fn start_camera(&mut self, session: &Session) -> Result<()> {
         let url = self.acceptance_link("applyChannelParameters")?;
-        self.caps_seq += 1;
-        post(session, &self.chain_id, &url, &camera_caps_body(self.caps_seq)).await?;
+        post(session, &self.chain_id, &url, &camera_caps_body(crate::video::next_sequence())).await?;
         self.cameras += 1;
         self.camera_on = true;
         self.update_media_descriptions(session, "v", self.cameras).await
@@ -1228,7 +1232,7 @@ mod tests {
         let r = json!({"type": "Delta", "sequenceNumber": 2, "participants": {
             "8:orgid:a": {"version": 2, "state": "active", "details": {"id": "8:orgid:a", "displayName": "Test User"},
                 "endpoints": {"e1": {"call": {"mediaStreams": [{"type": "audio", "sourceId": 201, "direction": "sendrecv"},
-                        {"type": "video", "label": "main-video", "sourceId": 202, "direction": "sendrecv"},
+                        {"type": "video", "sourceId": 202, "direction": "recvonly"},
                         {"type": "applicationsharing-video", "sourceId": 212, "direction": "sendonly"}]},
                     "participantId": "p1", "endpointState": {"endpointStateSequenceNumber": 2, "state": {"isMuted": true}}}}},
             "8:orgid:b": {"details": {"displayName": "Gone"}, "endpoints": {"e2": {"participantId": "p2"}}}}});
@@ -1236,7 +1240,7 @@ mod tests {
         p.sort_by(|a, b| a.mri.cmp(&b.mri));
         assert_eq!(p.len(), 2);
         assert_eq!(p[0].name, "Test User");
-        assert_eq!(p[0].endpoints[0], Endpoint { id: "e1".into(), participant_id: "p1".into(), in_call: true, in_lobby: false, muted: Some(true), sharing: true, camera: true });
+        assert_eq!(p[0].endpoints[0], Endpoint { id: "e1".into(), participant_id: "p1".into(), in_call: true, in_lobby: false, muted: Some(true), sharing: true, video: None, share: Some(212), audio: Some(201) });
         assert!(p[0].present());
         assert!(!p[1].present());
         assert!(parse_roster(&json!({})).is_empty());
@@ -1248,7 +1252,7 @@ mod tests {
             mri: mri.into(),
             name: mri.to_uppercase(),
             state: "active".into(),
-            endpoints: vec![Endpoint { id: "e".into(), participant_id: "p".into(), in_call, in_lobby: false, muted, sharing: false, camera: false }],
+            endpoints: vec![Endpoint { id: "e".into(), participant_id: "p".into(), in_call, in_lobby: false, muted, sharing: false, video: None, share: None, audio: None }],
         };
         let mut roster = vec![];
         merge_roster(&mut roster, vec![p("8:me", true, None)]);
