@@ -37,7 +37,7 @@ use objc2_screen_capture_kit::{
     SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use objc2_video_toolbox::{
-    VTCompressionSession, VTEncodeInfoFlags, VTSession, VTSessionSetProperty, kVTCompressionPropertyKey_AllowFrameReordering,
+    VTCompressionOutputCallback, VTCompressionSession, VTEncodeInfoFlags, VTSession, VTSessionSetProperty, kVTCompressionPropertyKey_AllowFrameReordering,
     kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
     kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
     kVTCompressionPropertyKey_YCbCrMatrix, kVTEncodeFrameOptionKey_ForceKeyFrame,
@@ -109,7 +109,7 @@ fn wait_for<T: Send + 'static>(start: impl FnOnce(Sender<T>)) -> Option<T> {
     rx.recv_timeout(BLOCK_TIMEOUT).ok()
 }
 
-struct SendBox<T>(T);
+pub(crate) struct SendBox<T>(pub(crate) T);
 // SAFETY: ScreenCaptureKit and VideoToolbox objects are thread-safe reference-counted objects;
 // we only move them between threads, every mutable use is behind a Mutex.
 unsafe impl<T> Send for SendBox<T> {}
@@ -462,12 +462,12 @@ impl Shared {
     }
 }
 
-fn dictionary(pairs: &[(&CFString, &CFType)]) -> CFRetained<CFDictionary<CFString, CFType>> {
+pub(crate) fn dictionary(pairs: &[(&CFString, &CFType)]) -> CFRetained<CFDictionary<CFString, CFType>> {
     let (keys, values): (Vec<&CFString>, Vec<&CFType>) = pairs.iter().copied().unzip();
     CFDictionary::from_slices(&keys, &values)
 }
 
-fn set_property(session: &VTCompressionSession, key: &CFString, value: &CFType) {
+pub(crate) fn set_property(session: &VTCompressionSession, key: &CFString, value: &CFType) {
     // SAFETY: a compression session is a VTSession.
     let session = unsafe { &*(session as *const VTCompressionSession as *const VTSession) };
     let status = unsafe { VTSessionSetProperty(session, key, Some(value)) };
@@ -520,7 +520,7 @@ unsafe extern "C-unwind" fn encoded(refcon: *mut c_void, _frame: *mut c_void, st
     let _ = shared.out.send(Encoded { data, keyframe, at: captured });
 }
 
-fn not_sync(sample: &CMSampleBuffer) -> bool {
+pub(crate) fn not_sync(sample: &CMSampleBuffer) -> bool {
     let Some(array) = (unsafe { sample.sample_attachments_array(false) }) else { return false };
     // SAFETY: toll-free bridged, as in `frame_status`.
     let array: &NSArray<NSDictionary<NSString, AnyObject>> = unsafe { &*(CFRetained::as_ptr(&array).as_ptr() as *const _) };
@@ -528,7 +528,7 @@ fn not_sync(sample: &CMSampleBuffer) -> bool {
     array.firstObject().and_then(|d| d.objectForKey(key)).and_then(|v| v.downcast::<NSNumber>().ok()).is_some_and(|n| n.boolValue())
 }
 
-fn parameter_sets(format: &CMFormatDescription) -> Vec<Vec<u8>> {
+pub(crate) fn parameter_sets(format: &CMFormatDescription) -> Vec<Vec<u8>> {
     let mut count = 0usize;
     let status = unsafe { CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, null_mut(), null_mut(), &mut count, null_mut()) };
     if status != 0 {
@@ -543,7 +543,8 @@ fn parameter_sets(format: &CMFormatDescription) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn create_session(width: u32, height: u32, shared: *const Shared) -> Result<CFRetained<VTCompressionSession>, String> {
+/// A hardware H.264 session whose output goes to `callback` with `refcon` (camera and share).
+pub(crate) fn create_session(width: u32, height: u32, callback: VTCompressionOutputCallback, refcon: *mut c_void) -> Result<CFRetained<VTCompressionSession>, String> {
     // Low-latency rate control (macOS 11.3+, hardware only) keeps every frame near the
     // target size; without it a keyframe can burst. Fall back if this Mac refuses it.
     for low_latency in [true, false] {
@@ -558,8 +559,8 @@ fn create_session(width: u32, height: u32, shared: *const Shared) -> Result<CFRe
                 spec.as_deref().map(|d| d.as_opaque()),
                 None,
                 None,
-                Some(encoded),
-                shared as *mut c_void,
+                callback,
+                refcon,
                 NonNull::from(&mut session),
             )
         };
@@ -572,6 +573,19 @@ fn create_session(width: u32, height: u32, shared: *const Shared) -> Result<CFRe
         log::warn!("share: VTCompressionSessionCreate (low latency {low_latency}): {status}");
     }
     Err("VideoToolbox: no H.264 encoder".into())
+}
+
+/// Real-time Constrained Baseline without B-frames, BT.709 in the SPS, keyframes on request.
+pub(crate) fn configure_h264(session: &VTCompressionSession) {
+    set_property(session, unsafe { kVTCompressionPropertyKey_RealTime }, CFBoolean::new(true));
+    set_property(session, unsafe { kVTCompressionPropertyKey_ProfileLevel }, unsafe { kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel });
+    set_property(session, unsafe { kVTCompressionPropertyKey_AllowFrameReordering }, CFBoolean::new(false));
+    // Signalled in the SPS (VUI colour description), so decoders do not have to guess.
+    set_property(session, unsafe { kVTCompressionPropertyKey_ColorPrimaries }, unsafe { kCVImageBufferColorPrimaries_ITU_R_709_2 });
+    set_property(session, unsafe { kVTCompressionPropertyKey_TransferFunction }, unsafe { kCVImageBufferTransferFunction_ITU_R_709_2 });
+    set_property(session, unsafe { kVTCompressionPropertyKey_YCbCrMatrix }, unsafe { kCVImageBufferYCbCrMatrix_ITU_R_709_2 });
+    // Keyframes come on PLI/FIR; this only bounds the damage of a lost request.
+    set_property(session, unsafe { kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration }, &CFNumber::new_i32(120));
 }
 
 /// One running share: the SCK stream, the encoder and a 50 ms tick for repeats and
@@ -639,16 +653,8 @@ impl Capture {
         });
         // The callback's refcon is `Shared` itself; the session is invalidated before the
         // last `Arc` goes (see `Drop`).
-        let session = create_session(w, h, Arc::as_ptr(&shared))?;
-        set_property(&session, unsafe { kVTCompressionPropertyKey_RealTime }, CFBoolean::new(true));
-        set_property(&session, unsafe { kVTCompressionPropertyKey_ProfileLevel }, unsafe { kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel });
-        set_property(&session, unsafe { kVTCompressionPropertyKey_AllowFrameReordering }, CFBoolean::new(false));
-        // Signalled in the SPS (VUI colour description), so decoders do not have to guess.
-        set_property(&session, unsafe { kVTCompressionPropertyKey_ColorPrimaries }, unsafe { kCVImageBufferColorPrimaries_ITU_R_709_2 });
-        set_property(&session, unsafe { kVTCompressionPropertyKey_TransferFunction }, unsafe { kCVImageBufferTransferFunction_ITU_R_709_2 });
-        set_property(&session, unsafe { kVTCompressionPropertyKey_YCbCrMatrix }, unsafe { kCVImageBufferYCbCrMatrix_ITU_R_709_2 });
-        // Keyframes come on PLI/FIR; this only bounds the damage of a lost request.
-        set_property(&session, unsafe { kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration }, &CFNumber::new_i32(120));
+        let session = create_session(w, h, Some(encoded), Arc::as_ptr(&shared) as *mut c_void)?;
+        configure_h264(&session);
         {
             let mut st = shared.state.lock().unwrap();
             st.0.session = Some(session);

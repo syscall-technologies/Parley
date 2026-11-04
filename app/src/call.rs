@@ -1,13 +1,14 @@
 //! The in-call screen (M11): Teams' dark meeting stage with the title and timer, a tile per
-//! participant (ours rings while we talk), the participants list, Mute, Share (M12) and Leave.
-//! Video in (§16): cameras on their tiles and a share on the main stage (`video_tile`).
+//! participant (ours rings while we talk, or shows our camera), the participants list, Mute,
+//! Camera, Share (M12) and Leave. Video in (§16): cameras on their tiles and a share on the
+//! main stage (`video_tile`).
 //! The call itself runs in `Backend::start_call`; this view only shows its updates.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{AnyElement, Context, EventEmitter, FontWeight, Hsla, SharedString, Window, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, EventEmitter, FontWeight, Hsla, SharedString, Window, div, img, prelude::*, px, rgb};
 #[cfg(target_os = "macos")]
 use gpui::Entity;
 use gpui_component::{Icon, Sizable as _};
@@ -16,6 +17,7 @@ use teams_core::video::Want;
 use tokio::sync::mpsc;
 
 use crate::backend::{Backend, CallHandle, CallUpdate};
+use crate::self_view::{CameraState, SelfView};
 use crate::video_tile::{self, Layout, Person};
 #[cfg(target_os = "macos")]
 use crate::platform::ShareOutline;
@@ -111,6 +113,9 @@ pub struct CallView {
     speaking: bool,
     audio_error: Option<String>,
     share_error: Option<String>,
+    camera: CameraState,
+    camera_error: Option<String>,
+    self_view: SelfView,
     /// Screen Recording is not granted: the status strip explains and links to Settings.
     share_permission_needed: bool,
     #[cfg(target_os = "macos")]
@@ -150,6 +155,21 @@ impl CallView {
             }
         })
         .detach();
+        // Our camera's preview, about 15 frames a second while it is on.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(teams_media::camera::PREVIEW_EVERY).await;
+                let show = |view: &mut Self, cx: &mut Context<Self>| {
+                    if view.camera.is_on() && view.self_view.refresh(view.handle.preview(), cx) {
+                        cx.notify();
+                    }
+                };
+                if this.update(cx, show).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         // The outline follows a shared window.
         #[cfg(target_os = "macos")]
         cx.spawn(async move |this, cx| {
@@ -177,6 +197,9 @@ impl CallView {
             speaking: false,
             audio_error: None,
             share_error: None,
+            camera: CameraState::Off,
+            camera_error: None,
+            self_view: SelfView::default(),
             share_permission_needed: false,
             #[cfg(target_os = "macos")]
             picker: None,
@@ -239,10 +262,25 @@ impl CallView {
                 }
             }
             CallUpdate::ShareError(e) => self.share_error = Some(e),
+            CallUpdate::Camera(on) => {
+                self.camera = self.camera.confirmed(on);
+                if on {
+                    self.camera_error = None;
+                } else {
+                    self.self_view.clear(cx);
+                }
+            }
+            CallUpdate::CameraError(e) => {
+                self.camera = self.camera.confirmed(false);
+                self.self_view.clear(cx);
+                self.camera_error = Some(e);
+            }
             CallUpdate::Frames => self.frames = self.handle.video.take(),
             CallUpdate::VideoLines(lines) => self.lines = lines,
             CallUpdate::Talking(t) => self.talking = t,
             CallUpdate::Ended(reason) => {
+                self.camera = CameraState::Off;
+                self.self_view.clear(cx);
                 #[cfg(target_os = "macos")]
                 {
                     self.sharing = None;
@@ -269,9 +307,33 @@ impl CallView {
         cx.notify();
     }
 
+    fn toggle_camera(&mut self, cx: &mut Context<Self>) {
+        let (state, ask) = self.camera.press();
+        self.camera = state;
+        if let Some(on) = ask {
+            if !on {
+                self.self_view.clear(cx);
+            }
+            self.handle.set_camera(on);
+        }
+        cx.notify();
+    }
+
+    /// Camera, or Turn off in its on state (Teams' wording is "Camera" either way).
+    fn camera_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let connected = matches!(self.phase, Phase::InCall(_));
+        let icon = if self.camera == CameraState::Off { "icons/video-off.svg" } else { "icons/video.svg" };
+        Self::bar_button("call-camera", icon, "Camera", connected)
+            .when(connected, |d| d.on_click(cx.listener(|view, _, _, cx| view.toggle_camera(cx))))
+            .when(!connected, |d| d.cursor_default())
+            .into_any_element()
+    }
+
     fn leave(&mut self, cx: &mut Context<Self>) {
         if !self.ended() {
             self.phase = Phase::Leaving;
+            self.camera = CameraState::Off;
+            self.self_view.clear(cx);
             #[cfg(target_os = "macos")]
             {
                 self.sharing = None;
@@ -392,7 +454,8 @@ impl CallView {
                     .into_any_element(),
             );
         }
-        self.share_error.as_ref().map(|e| strip().child(format!("Sharing: {e}")).into_any_element())
+        let error = self.share_error.as_ref().map(|e| format!("Sharing: {e}")).or_else(|| self.camera_error.as_ref().map(|e| format!("Camera: {e}")));
+        error.map(|e| strip().child(e).into_any_element())
     }
 
     /// Everyone in the call; ourselves first (we are listed before the roster has us). Our
@@ -442,6 +505,11 @@ impl CallView {
     fn tile(&self, ix: usize, size: (f32, f32), person: &Person) -> AnyElement {
         let avatar_size = (size.1 * 0.4).clamp(32., 96.);
         let avatar = crate::avatar::person(&self.backend, Some(&person.mri), &person.name).with_size(gpui_component::Size::Size(px(avatar_size))).into_any_element();
+        // Our tile shows our own camera from the capture (already mirrored), not the network.
+        let avatar = match (person.me && self.camera.is_on()).then(|| self.self_view.image()).flatten() {
+            Some(preview) => img(preview).size_full().object_fit(gpui::ObjectFit::Cover).into_any_element(),
+            None => avatar,
+        };
         video_tile::tile(("call-tile", ix), size, person, self.frame(person.camera), avatar)
     }
 
@@ -613,6 +681,7 @@ impl Render for CallView {
                         Self::bar_button("call-mic", if self.muted { "icons/mic-off.svg" } else { "icons/mic.svg" }, if self.muted { "Unmute" } else { "Mute" }, true)
                             .on_click(cx.listener(|view, _, _, cx| view.toggle_mute(cx))),
                     )
+                    .child(self.camera_button(cx))
                     .child(self.share_button(cx))
                     .child(
                         div()

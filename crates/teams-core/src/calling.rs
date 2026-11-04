@@ -19,6 +19,8 @@ const CLIENT_ENDPOINT_CAPABILITIES: u64 = 114259690;
 const LANGUAGE: &str = "en-us";
 /// The screen sharing m-line (`applicationsharing-video`) of our offer.
 pub const SHARE_MID: &str = "11";
+/// Our camera's m-line (`main-video`, 100 SSRCs in the offer).
+pub const CAMERA_MID: &str = "1";
 /// The echo bot behind Settings → Devices → Make a test call.
 pub const ECHO_BOT: &str = "28:cf28171e-fcfd-47e4-a1d6-79460b0b3ca0";
 
@@ -361,11 +363,29 @@ pub fn screen_sharer_body(me: &Me, cb: &Callbacks) -> Value {
     })
 }
 
-/// Screenshare, step 2 (`callAcceptance.links.updateMediaDescriptions`, reinviteless): the
-/// intent per video mid. Camera off: mids 1–6 receive only; sharing flips mid 11 to
-/// `sendonly`. `tag` is `<participantId>;ss_<N>` (N counts shares, the stop reuses it).
-pub fn media_descriptions_body(sharing: bool, tag: &str, request_id: u32) -> Value {
-    let mut descriptions: Vec<Value> = ["1", "2", "3", "4", "5", "6"].iter().map(|mid| json!({"mid": mid, "direction": "recvonly"})).collect();
+/// Camera on, step 1 (`callAcceptance.links.applyChannelParameters`, cc `mcProxy`, capture a):
+/// what our camera can send on mid 1. The web client says 1280×1280 (the larger side, so
+/// portrait fits too), 30 fps, 3 simulcast streams; we send one 720p30 layer. `seq` is the
+/// call's one `applyChannelParameters` counter ([`crate::video::next_sequence`]).
+pub fn camera_caps_body(seq: u32) -> Value {
+    let caps = json!({"maxVideoSendCapabilities": {"caps": {
+        "max-width": 1280, "max-height": 1280, "max-fps": 30, "max-streams": 1, "max-layers": 1, "sequence-number": seq,
+    }}});
+    json!({"applyChannelParameters": {"multiChannelParameter": {"mids": [CAMERA_MID], "mediaParameter": caps.to_string()}}})
+}
+
+/// Camera and screenshare toggles (`callAcceptance.links.updateMediaDescriptions`,
+/// reinviteless): the intent per video mid. Mids 2–6 always receive only; the camera flips
+/// mid 1 to `sendrecv` + `main-video`, sharing flips mid 11 to `sendonly`. `tag` is
+/// `<participantId>;v_<N>` for a camera change, `;ss_<N>` for a share (N counts camera-ons and
+/// shares, the matching off reuses it).
+pub fn media_descriptions_body(camera: bool, sharing: bool, tag: &str, request_id: u32) -> Value {
+    let mut descriptions = vec![if camera {
+        json!({"mid": CAMERA_MID, "direction": "sendrecv", "label": "main-video"})
+    } else {
+        json!({"mid": CAMERA_MID, "direction": "recvonly"})
+    }];
+    descriptions.extend(["2", "3", "4", "5", "6"].iter().map(|mid| json!({"mid": mid, "direction": "recvonly"})));
     descriptions.push(if sharing {
         json!({"mid": SHARE_MID, "direction": "sendonly", "label": "applicationsharing-video"})
     } else {
@@ -500,6 +520,31 @@ fn sending_source(endpoint: &Value, kind: &str) -> Option<u32> {
     })
 }
 
+/// `call/controlVideoStreaming` (the MP asks a sender for video): each `controlInfo` entry's
+/// `sourceId` and its `fmtParams` strings (`max-fs=…;max-fps=…;ssrc=…;KeyFrame=1`, one per
+/// layer). The web client reads the same from MCP when its data channel is up; we have none,
+/// so this callback is the only way. Parsed by `teams_media::camera`.
+pub fn control_video_streaming(v: &Value) -> Vec<(u64, Vec<String>)> {
+    let infos = v.pointer("/controlVideoStreaming/controlInfo");
+    let infos: Vec<&Value> = match infos {
+        Some(Value::Array(a)) => a.iter().collect(),
+        Some(o @ Value::Object(_)) => vec![o],
+        _ => return vec![],
+    };
+    infos
+        .into_iter()
+        .map(|i| {
+            let source = i.get("sourceId").and_then(|s| s.as_u64().or_else(|| s.as_str()?.parse().ok())).unwrap_or(0);
+            let params = match (i.get("fmtParamsList").and_then(Value::as_array), i.get("fmtParams").and_then(Value::as_str)) {
+                (Some(list), _) => list.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+                (None, Some(one)) => vec![one.to_string()],
+                (None, None) => vec![],
+            };
+            (source, params)
+        })
+        .collect()
+}
+
 /// Applies a `rosterUpdate` delta: changed participants replace their entry (by MRI) or
 /// are added, and those who left are removed.
 pub fn merge_roster(roster: &mut Vec<Participant>, delta: Vec<Participant>) {
@@ -551,12 +596,17 @@ pub struct Call {
     md_request: u32,
     /// Shares so far, for the `ss_<N>` negotiation tag.
     shares: u32,
+    /// Camera-ons so far (the `v_<N>` tag).
+    cameras: u32,
+    /// What mids 1 and 11 currently send, for every `updateMediaDescriptions`.
+    camera_on: bool,
+    sharing: bool,
 }
 
 impl Call {
     pub fn new(me: Me, surl: &str) -> Self {
         let session_id = uuid_v4();
-        Self { cb: Callbacks::new(surl, &session_id), me, chain_id: uuid_v4(), session_id, conversation: None, acceptance: None, state_seq: 0, md_request: 1, shares: 0 }
+        Self { cb: Callbacks::new(surl, &session_id), me, chain_id: uuid_v4(), session_id, conversation: None, acceptance: None, state_seq: 0, md_request: 1, shares: 0, cameras: 0, camera_on: false, sharing: false }
     }
 
     /// Applies a Trouter request to this call; `None` if it belongs to another call.
@@ -649,24 +699,46 @@ impl Call {
         let url = self.link("updateParticipantProperties")?;
         post(session, &self.chain_id, &url, &screen_sharer_body(&self.me, &self.cb)).await?;
         self.shares += 1;
-        self.update_media_descriptions(session, true).await
+        self.sharing = true;
+        self.update_media_descriptions(session, "ss", self.shares).await
     }
 
     /// Stops sharing: mid 11 back to `recvonly`, same negotiation tag.
     pub async fn stop_sharing(&mut self, session: &Session) -> Result<()> {
-        self.update_media_descriptions(session, false).await
+        self.sharing = false;
+        self.update_media_descriptions(session, "ss", self.shares.max(1)).await
     }
 
-    async fn update_media_descriptions(&mut self, session: &Session, sharing: bool) -> Result<()> {
-        let url = self
-            .acceptance
+    /// Camera on (capture a, §5f): our send capabilities for mid 1, then mid 1 `sendrecv`
+    /// labelled `main-video`. The media must already be sending on mid 1.
+    pub async fn start_camera(&mut self, session: &Session) -> Result<()> {
+        let url = self.acceptance_link("applyChannelParameters")?;
+        post(session, &self.chain_id, &url, &camera_caps_body(crate::video::next_sequence())).await?;
+        self.cameras += 1;
+        self.camera_on = true;
+        self.update_media_descriptions(session, "v", self.cameras).await
+    }
+
+    /// Camera off: mid 1 back to `recvonly` without a label, same negotiation tag.
+    pub async fn stop_camera(&mut self, session: &Session) -> Result<()> {
+        self.camera_on = false;
+        self.update_media_descriptions(session, "v", self.cameras.max(1)).await
+    }
+
+    fn acceptance_link(&self, name: &str) -> Result<String> {
+        self.acceptance
             .as_ref()
-            .and_then(|a| a.links.get("updateMediaDescriptions")?.as_str())
-            .ok_or(Error::Other("call: no updateMediaDescriptions link".into()))?
-            .to_string();
+            .and_then(|a| a.links.get(name)?.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| Error::Other(format!("call: no {name} link")))
+    }
+
+    async fn update_media_descriptions(&mut self, session: &Session, kind: &str, n: u32) -> Result<()> {
+        let url = self.acceptance_link("updateMediaDescriptions")?;
         self.md_request += 1;
-        let tag = format!("{};ss_{}", self.me.participant_id, self.shares.max(1));
-        let resp = post(session, &self.chain_id, &url, &media_descriptions_body(sharing, &tag, self.md_request)).await?;
+        let tag = format!("{};{kind}_{n}", self.me.participant_id);
+        let body = media_descriptions_body(self.camera_on, self.sharing, &tag, self.md_request);
+        let resp = post(session, &self.chain_id, &url, &body).await?;
         match resp.get("code").and_then(Value::as_i64) {
             Some(0) | None => Ok(()),
             Some(code) => Err(Error::Other(format!("updateMediaDescriptions: {code} {}", resp.get("phrase").and_then(Value::as_str).unwrap_or("")))),
@@ -802,12 +874,21 @@ pub struct OfferParams {
     /// Our screenshare SSRC on mid 11 and its RTX SSRC (`ssrc-group:FID`, like the browser).
     pub share_ssrc: u32,
     pub share_rtx_ssrc: u32,
+    /// The first of mid 1's 100 SSRCs (`x-ssrc-range`), our camera's stream; its RTX is
+    /// [`OfferParams::camera_rtx_ssrc`].
+    pub camera_ssrc: u32,
 }
 
 impl OfferParams {
     /// Fresh ICE credentials (4 and 24 characters, like the browser's).
     pub fn new(ip: IpAddr, port: u16, fingerprint: String) -> Self {
-        Self { ip, port, ufrag: ice_chars(4), pwd: ice_chars(24), fingerprint, audio_ssrc: rand::random(), share_ssrc: rand::random(), share_rtx_ssrc: rand::random() }
+        Self { ip, port, ufrag: ice_chars(4), pwd: ice_chars(24), fingerprint, audio_ssrc: rand::random(), share_ssrc: rand::random(), share_rtx_ssrc: rand::random(), camera_ssrc: rand::random::<u32>() / 2 }
+    }
+
+    /// Inside mid 1's range, 50 above the stream, as the MP numbers its own (`ssrc-group:FID
+    /// 1001 1051` in its answer).
+    pub fn camera_rtx_ssrc(&self) -> u32 {
+        self.camera_ssrc + 50
     }
 }
 
@@ -850,10 +931,7 @@ pub fn offer_sdp(p: &OfferParams) -> String {
         };
         let (first, last) = match mid {
             7..=10 => (1, 1),
-            1 => {
-                let base = rand::random::<u32>() / 2;
-                (base, base + 99) // simulcast range for our camera
-            }
+            1 => (p.camera_ssrc, p.camera_ssrc + 99), // the web client's simulcast range
             11 => (p.share_ssrc, p.share_ssrc),
             _ => {
                 let x = rand::random::<u32>();
@@ -866,11 +944,18 @@ pub fn offer_sdp(p: &OfferParams) -> String {
         s += "a=fmtp:103 apt=102\r\na=fmtp:106 apt=108\r\na=fmtp:117 apt=116\r\n";
         s += &format!("a=rtcp:{port}\r\na=rtcp-fb:* goog-remb\r\na=rtcp-fb:* transport-cc\r\na=rtcp-fb:* ccm fir\r\na=rtcp-fb:* nack\r\na=rtcp-fb:* nack pli\r\n");
         s += "a=extmap:2 http:\\\\www.webrtc.org\\experiments\\rtp-hdrext\\abs-send-time\r\na=extmap:3 http:\\\\www.ietf.org\\id\\draft-holmer-rmcat-transport-wide-cc-extensions-01\r\na=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\n";
+        // The web client's ids: simulcast layers on mid 1 are told apart by RID, not SSRC.
+        s += "a=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id\r\na=extmap:11 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id\r\n";
         s += &common(mid, dir, label);
-        s += &format!("a=rtcp-rsize\r\na=ssrc:{first} cname:{cname}\r\n");
-        if mid == 11 {
-            let rtx = p.share_rtx_ssrc;
-            s += &format!("a=ssrc:{rtx} cname:{cname}\r\na=ssrc-group:FID {first} {rtx}\r\n");
+        s += "a=rtcp-rsize\r\n";
+        match mid {
+            // Like the browser, whose rid layers have no SSRC in its SDP: a placeholder.
+            1 => s += &format!("a=ssrc:{first} fake_attribute:fake_value\r\n"),
+            11 => {
+                let rtx = p.share_rtx_ssrc;
+                s += &format!("a=ssrc:{first} cname:{cname}\r\na=ssrc:{rtx} cname:{cname}\r\na=ssrc-group:FID {first} {rtx}\r\n");
+            }
+            _ => s += &format!("a=ssrc:{first} cname:{cname}\r\n"),
         }
     }
     let ssrc: u32 = rand::random();
@@ -1067,7 +1152,7 @@ mod tests {
         assert_eq!(b["to"][0]["propertyBag"], json!({"screenSharerAttributes": {"sequenceNumber": 1, "value": {"source": 1}}}));
         assert!(is_link(&b["links"]["updateParticipantPropertiesStatus"], "conversation/updateParticipantPropertiesStatus"));
         assert_eq!(b["operationId"].as_str().unwrap().len(), 36);
-        let on = media_descriptions_body(true, "p1;ss_1", 2);
+        let on = media_descriptions_body(false, true, "p1;ss_1", 2);
         let md = &on["UpdateMediaDescriptions"]["mediaDescriptions"];
         assert_eq!(md["negotiationTag"], "p1;ss_1");
         assert_eq!(md["requestId"], 2);
@@ -1075,8 +1160,44 @@ mod tests {
         assert_eq!(d.len(), 7);
         assert_eq!(d[0], json!({"mid": "1", "direction": "recvonly"}));
         assert_eq!(d[6], json!({"mid": "11", "direction": "sendonly", "label": "applicationsharing-video"}));
-        let off = media_descriptions_body(false, "p1;ss_1", 3);
+        let off = media_descriptions_body(false, false, "p1;ss_1", 3);
         assert_eq!(off["UpdateMediaDescriptions"]["mediaDescriptions"]["descriptions"][6], json!({"mid": "11", "direction": "recvonly"}));
+    }
+
+    #[test]
+    fn camera_bodies() {
+        // Capture a: applyChannelParameters on mid 1, its mediaParameter a JSON string.
+        let caps = camera_caps_body(1);
+        let m = &caps["applyChannelParameters"]["multiChannelParameter"];
+        assert_eq!(m["mids"], json!(["1"]));
+        let inner: Value = serde_json::from_str(m["mediaParameter"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["maxVideoSendCapabilities"]["caps"],
+            json!({"max-width": 1280, "max-height": 1280, "max-fps": 30, "max-streams": 1, "max-layers": 1, "sequence-number": 1}));
+        // Camera on: mid 1 sendrecv + main-video, the rest receive only (capture a, exactly).
+        let on = media_descriptions_body(true, false, "p1;v_1", 2);
+        let md = &on["UpdateMediaDescriptions"]["mediaDescriptions"];
+        assert_eq!(md["negotiationTag"], "p1;v_1");
+        assert_eq!(md["descriptions"], json!([{"mid": "1", "direction": "sendrecv", "label": "main-video"},
+            {"mid": "2", "direction": "recvonly"}, {"mid": "3", "direction": "recvonly"}, {"mid": "4", "direction": "recvonly"},
+            {"mid": "5", "direction": "recvonly"}, {"mid": "6", "direction": "recvonly"}, {"mid": "11", "direction": "recvonly"}]));
+        // Camera off: mid 1 recvonly without a label.
+        let off = media_descriptions_body(false, false, "p1;v_1", 3);
+        assert_eq!(off["UpdateMediaDescriptions"]["mediaDescriptions"]["descriptions"][0], json!({"mid": "1", "direction": "recvonly"}));
+        // Camera and share together: both lines send.
+        let both = media_descriptions_body(true, true, "p1;ss_2", 4);
+        let d = both["UpdateMediaDescriptions"]["mediaDescriptions"]["descriptions"].as_array().unwrap().clone();
+        assert_eq!((d[0]["direction"].clone(), d[6]["direction"].clone()), (json!("sendrecv"), json!("sendonly")));
+    }
+
+    #[test]
+    fn parses_control_video_streaming() {
+        // The web client's handler (P:77698): `controlInfo[0]` with `fmtParamsList` or `fmtParams`.
+        let list = json!({"controlVideoStreaming": {"sequenceNumber": 3, "controlInfo": [{"sourceId": 202,
+            "fmtParamsList": ["max-fs=3600;max-fps=3000;ssrc=1001", "max-fs=920;max-fps=1500;ssrc=1002"]}]}});
+        assert_eq!(control_video_streaming(&list), vec![(202, vec!["max-fs=3600;max-fps=3000;ssrc=1001".to_string(), "max-fs=920;max-fps=1500;ssrc=1002".to_string()])]);
+        let one = json!({"controlVideoStreaming": {"controlInfo": {"sourceId": "202", "fmtParams": "max-fs=920;KeyFrame=1"}}});
+        assert_eq!(control_video_streaming(&one), vec![(202, vec!["max-fs=920;KeyFrame=1".to_string()])]);
+        assert!(control_video_streaming(&json!({})).is_empty());
     }
 
     #[test]
@@ -1198,6 +1319,10 @@ mod tests {
         // Sharing: our SSRC on mid 11 and its RTX in an FID group, like the browser.
         assert!(sdp.contains(&format!("a=x-ssrc-range:{0}-{0}\r\n", p.share_ssrc)));
         assert!(sdp.contains(&format!("a=ssrc-group:FID {} {}\r\n", p.share_ssrc, p.share_rtx_ssrc)));
+        // Camera: mid 1's 100-SSRC range starts at our stream; RIDs tell layers apart.
+        assert!(sdp.contains(&format!("a=x-ssrc-range:{}-{}\r\n", p.camera_ssrc, p.camera_ssrc + 99)));
+        assert!(sdp.contains(&format!("a=ssrc:{} fake_attribute:fake_value\r\n", p.camera_ssrc)));
+        assert_eq!(sdp.matches("a=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id\r\n").count(), 11);
         assert_eq!(sdp.matches("a=recvonly").count(), 4);
         assert!(!sdp.contains("SAVPF") && !sdp.contains("a=crypto"));
         // The mids in mediaDescriptions (1–6, 11) must exist as video lines.

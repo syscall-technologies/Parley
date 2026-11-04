@@ -26,6 +26,7 @@ cat > "$root/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Calls and meetings use your microphone.</string>
+  <key>NSCameraUsageDescription</key><string>Calls and meetings use your camera when you turn it on.</string>
 </dict>
 </plist>
 PLIST
