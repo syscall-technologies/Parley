@@ -1,6 +1,7 @@
 mod avatar;
 mod backend;
 mod calendar;
+mod call;
 mod calls;
 mod chat_list;
 mod composer;

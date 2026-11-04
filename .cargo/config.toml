@@ -1,0 +1,5 @@
+# libopus for teams-media (opusic-sys without its cmake build): the static library from
+# Homebrew (`brew install opus`), linked into the binary so the .app needs nothing else.
+[env]
+OPUS_LIB_DIR = "/opt/homebrew/opt/opus/lib"
+OPUS_LIB_STATIC = "true"

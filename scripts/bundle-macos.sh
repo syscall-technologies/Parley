@@ -25,6 +25,7 @@ cat > "$root/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$version</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Calls and meetings use your microphone.</string>
 </dict>
 </plist>
 PLIST

@@ -4,9 +4,13 @@
 //! single host candidate). Our MS-SDP offer stays the M9 builder in `teams_core::calling`;
 //! it carries str0m's ICE credentials and DTLS fingerprint ([`Media::local`]). The MP's
 //! answer is read by [`msdp::parse_answer`] and applied through str0m's Direct API, so no
-//! standard SDP is exchanged with str0m. docs/calling.md §7, §9 and §13.
+//! standard SDP is exchanged with str0m. Audio (M11, [`audio`]): Opus both ways, a jitter
+//! buffer and the devices through cpal. docs/calling.md §7, §9, §13 and §14.
 
+pub mod audio;
+pub mod jitter;
 pub mod msdp;
+pub mod opus;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -25,7 +29,7 @@ const AUDIO_MID: &str = "0";
 /// Opus, the same PT in our offer and the MP's answer.
 const OPUS_PT: u8 = 111;
 /// A 20 ms Opus frame of silence (TOC 0xF8: CELT fullband 20 ms, mono, one frame).
-const OPUS_SILENCE: [u8; 3] = [0xF8, 0xFF, 0xFE];
+pub(crate) const OPUS_SILENCE: [u8; 3] = [0xF8, 0xFF, 0xFE];
 const FRAME: Duration = Duration::from_millis(20);
 const STATS_EVERY: Duration = Duration::from_secs(5);
 
@@ -50,6 +54,7 @@ pub struct Stats {
     /// Decrypted RTP packets on any other line (video, sharing).
     pub other_rtp_in: u64,
     pub audio_out: u64,
+    pub audio: audio::AudioStats,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +64,10 @@ pub enum MediaEvent {
     /// ICE connected and DTLS established; `remote` is where we last sent, `dtls` the version.
     Connected { remote: Option<SocketAddr>, dtls: String },
     Stats(Stats),
+    /// We started or stopped talking (mic level, unmuted).
+    Speaking(bool),
+    /// A device could not be opened; the call goes on without it.
+    AudioError(String),
     /// The engine stopped on its own (an error or ICE gave up).
     Closed(String),
 }
@@ -103,7 +112,13 @@ impl Media {
 
     /// Applies the MP's answer and runs the engine on its own thread until [`Running::stop`].
     /// We are ICE-controlling (the offerer) and the DTLS client (the MP answers `passive`).
-    pub fn start(mut self, answer: &msdp::Answer, on_event: impl FnMut(MediaEvent) + Send + 'static) -> Result<Running, String> {
+    /// The audio devices are opened on that thread.
+    pub fn start(
+        mut self,
+        answer: &msdp::Answer,
+        audio: audio::AudioConfig,
+        on_event: impl FnMut(MediaEvent) + Send + 'static,
+    ) -> Result<Running, String> {
         let candidates: Vec<Candidate> = answer
             .candidates
             .iter()
@@ -131,20 +146,32 @@ impl Media {
         }
         self.socket.set_read_timeout(Some(Duration::from_millis(1))).map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
+        let controls = Arc::new(audio::Controls::default());
         let thread = std::thread::Builder::new()
             .name("media".into())
             .spawn({
-                let stop = stop.clone();
-                move || self.run(&stop, on_event)
+                let (stop, controls) = (stop.clone(), controls.clone());
+                move || self.run(&stop, audio, controls, on_event)
             })
             .map_err(|e| e.to_string())?;
-        Ok(Running { stop, thread: Some(thread) })
+        Ok(Running { stop, controls, thread: Some(thread) })
     }
 
     /// The canonical str0m loop: drain `poll_output` to a timeout, then wait for one input
     /// (a packet, the timeout or our next audio frame) and feed it.
-    fn run(mut self, stop: &AtomicBool, mut on_event: impl FnMut(MediaEvent)) -> Stats {
+    fn run(mut self, stop: &AtomicBool, config: audio::AudioConfig, controls: Arc<audio::Controls>, mut on_event: impl FnMut(MediaEvent)) -> Stats {
         let mut stats = Stats::default();
+        let mut pipeline = match audio::Pipeline::new(&config, controls) {
+            Ok((p, errors)) => {
+                errors.into_iter().for_each(|e| on_event(MediaEvent::AudioError(e)));
+                Some(p)
+            }
+            Err(e) => {
+                on_event(MediaEvent::AudioError(e));
+                None
+            }
+        };
+        let mut speaking = false;
         let mut buf = vec![0u8; 2000];
         let mut connected = false;
         let mut next_frame = Instant::now();
@@ -173,6 +200,9 @@ impl Media {
                             if p.header.payload_type == Pt::from(OPUS_PT) || self.audio_rx(p.header.ssrc) {
                                 stats.audio_in += 1;
                                 stats.audio_in_bytes += p.payload.len() as u64;
+                                if let Some(pl) = pipeline.as_mut().filter(|_| p.header.payload_type == Pt::from(OPUS_PT)) {
+                                    pl.receive(*p.seq_no, &p.payload);
+                                }
                             } else {
                                 stats.other_rtp_in += 1;
                             }
@@ -192,13 +222,28 @@ impl Media {
             let now = Instant::now();
             if now >= next_stats {
                 next_stats = now + STATS_EVERY;
+                if let Some(p) = &mut pipeline {
+                    stats.audio = p.take_stats();
+                }
                 on_event(MediaEvent::Stats(stats));
             }
             // One mutation per drain: our audio frame, a packet, or the timeout.
             if connected && now >= next_frame {
                 next_frame += FRAME;
+                let packet = match &mut pipeline {
+                    Some(p) => {
+                        p.playout();
+                        let (packet, talking) = p.next_packet();
+                        if talking != speaking {
+                            speaking = talking;
+                            on_event(MediaEvent::Speaking(talking));
+                        }
+                        packet
+                    }
+                    None => OPUS_SILENCE.to_vec(),
+                };
                 if let Some(tx) = self.rtc.direct_api().stream_tx(&Ssrc::from(self.audio_ssrc)) {
-                    tx.write_rtp(RtpWrite::new(OPUS_PT.into(), seq.into(), ts, now, OPUS_SILENCE.to_vec()));
+                    tx.write_rtp(RtpWrite::new(OPUS_PT.into(), seq.into(), ts, now, packet));
                     stats.audio_out += 1;
                 }
                 seq += 1;
@@ -229,6 +274,9 @@ impl Media {
             }
         }
         let _ = self.rtc.close();
+        if let Some(p) = &mut pipeline {
+            stats.audio = p.take_stats();
+        }
         stats
     }
 
@@ -240,10 +288,16 @@ impl Media {
 /// The media thread; stopping it closes DTLS and returns the final counters.
 pub struct Running {
     stop: Arc<AtomicBool>,
+    controls: Arc<audio::Controls>,
     thread: Option<JoinHandle<Stats>>,
 }
 
 impl Running {
+    /// Muted, we send silence (the server learns it from `updateEndpointState`).
+    pub fn set_muted(&self, muted: bool) {
+        self.controls.muted.store(muted, Ordering::Relaxed);
+    }
+
     pub fn stop(mut self) -> Stats {
         self.stop.store(true, Ordering::Relaxed);
         self.thread.take().and_then(|t| t.join().ok()).unwrap_or_default()

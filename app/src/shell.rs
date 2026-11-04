@@ -25,8 +25,9 @@ use crate::search::{Results, SearchTab};
 use teams_core::session::http_client;
 use tokio::sync::mpsc;
 
-use crate::backend::{Backend, FolderOp, SidebarData, UiEvent};
-use crate::calendar::{CalendarView, OpenConversation};
+use crate::backend::{Backend, CallTarget, FolderOp, SidebarData, UiEvent};
+use crate::calendar::{CalendarView, JoinMeeting, OpenConversation};
+use crate::call::{CallClosed, CallMinimized, CallView};
 use crate::calls::CallsView;
 use crate::chat_list::{self, Filter, Item, RowKind, Section};
 use crate::conversation::{ConversationView, JumpMissed, OpenChatWith, format_time};
@@ -34,6 +35,7 @@ use crate::platform;
 use crate::settings::{MessageLayout, Settings, ThemePref};
 use crate::theme;
 use crate::stats::StatsView;
+use teams_media::audio::{AudioConfig, DeviceInfo, Sink, Source};
 
 const CHAT_ROW_HEIGHT: f32 = 64.;
 /// Like Teams: no input for this long reports you as Away.
@@ -223,6 +225,11 @@ pub struct Shell {
     calendar: Option<Entity<CalendarView>>,
     /// Call history; made at sign-in for the missed-calls badge.
     calls: Option<Entity<CallsView>>,
+    /// The call in progress (M11) and whether its screen is up (else a bar to return).
+    call: Option<Entity<CallView>>,
+    call_visible: bool,
+    /// Settings → Devices: (inputs, outputs), listed when the page is first shown.
+    audio_devices: Option<(Vec<DeviceInfo>, Vec<DeviceInfo>)>,
     search_input: Option<Entity<InputState>>,
     /// Top search bar and its suggestions dropdown.
     top_search: Option<Entity<InputState>>,
@@ -293,6 +300,9 @@ impl Shell {
             activity_items: Vec::new(),
             calendar: None,
             calls: None,
+            call: None,
+            call_visible: false,
+            audio_devices: None,
             search_input: None,
             top_search: None,
             suggestions: Vec::new(),
@@ -324,6 +334,65 @@ impl Shell {
     pub fn watch_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window_active = window.is_window_active();
         cx.observe_window_activation(window, |shell, window, cx| shell.set_window_active(window.is_window_active(), cx)).detach();
+        // A call is always left, whatever ends the app: closing the window or quitting.
+        let shell = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            if let Some(shell) = shell.upgrade() {
+                shell.read(cx).leave_call_blocking(cx);
+            }
+            true
+        });
+        cx.on_app_quit(|shell, cx| {
+            shell.leave_call_blocking(cx);
+            async {}
+        })
+        .detach();
+    }
+
+    fn leave_call_blocking(&self, cx: &App) {
+        if let Some(call) = &self.call {
+            call.read(cx).leave_blocking();
+        }
+    }
+
+    /// Starts a call with the saved devices and shows its screen. One call at a time.
+    fn start_call(&mut self, target: CallTarget, title: SharedString, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        if self.call.is_some() {
+            self.call_visible = true;
+            cx.notify();
+            return;
+        }
+        let mut audio = AudioConfig { source: Source::Mic(self.settings.mic_device.clone()), sink: Sink::Speaker(self.settings.speaker_device.clone()) };
+        // Dev aid for automated runs: a test tone out, nothing played, never the mic.
+        if std::env::var("MSTEAMS_DEBUG_CALL_AUDIO").as_deref() == Ok("tone") {
+            audio = AudioConfig { source: Source::Tone, sink: Sink::Discard };
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let handle = backend.start_call(target, audio, tx);
+        let view = cx.new(|cx| CallView::new(backend, handle, rx, title, cx));
+        cx.subscribe(&view, |shell, _, _: &CallClosed, cx| {
+            shell.call = None;
+            shell.call_visible = false;
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&view, |shell, _, _: &CallMinimized, cx| {
+            shell.call_visible = false;
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        self.call = Some(view);
+        self.call_visible = true;
+        cx.notify();
+    }
+
+    fn join_dev_meeting(&mut self, title: SharedString, cx: &mut Context<Self>) {
+        match self.backend().and_then(|b| crate::call::dev_meeting(&b)) {
+            Some(m) => self.start_call(CallTarget::Meeting(m), title, cx),
+            None => self.notify_error("No dev test meeting (MSTEAMS_DEV_MEETING)", cx),
+        }
     }
 
     fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
@@ -349,6 +418,7 @@ impl Shell {
                 return;
             }
         };
+        backend.exit_on_signal();
         // Re-render the open conversation whenever a downloaded image arrives.
         cx.spawn(async move |this, cx| {
             while image_rx.recv().await.is_some() {
@@ -503,6 +573,23 @@ impl Shell {
                     })
                     .detach();
                 }
+            } else if let Some(what) = target.strip_prefix("call:") {
+                // `call:echo` (test call) or `call:dev` (the dev meeting); left after 60 s,
+                // so a killed screenshot instance never leaves a call behind.
+                if what == "dev" {
+                    self.join_dev_meeting("msteams-rework dev meeting".into(), cx);
+                } else {
+                    self.start_call(CallTarget::EchoTest, "Test call".into(), cx);
+                }
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(60)).await;
+                    let _ = this.update(cx, |shell, cx| {
+                        if let Some(c) = &shell.call {
+                            c.update(cx, |c, _| c.leave_blocking());
+                        }
+                    });
+                })
+                .detach();
             } else if let Some(q) = target.strip_prefix("jump:") {
                 self.debug_jump = true;
                 self.run_search(q.to_string(), cx);
@@ -1256,6 +1343,7 @@ impl Shell {
                 shell.open(e.id.clone(), e.title.clone(), cx);
             })
             .detach();
+            cx.subscribe(&view, |shell, _, e: &JoinMeeting, cx| shell.join_dev_meeting(e.title.clone(), cx)).detach();
             self.calendar = Some(view);
         }
         self.calendar.clone()
@@ -1435,7 +1523,9 @@ impl Shell {
                 .child(control)
         };
         div()
+            .id("settings")
             .size_full()
+            .overflow_y_scroll()
             .p_8()
             .flex()
             .flex_col()
@@ -1467,6 +1557,44 @@ impl Shell {
                 Switch::new("notify-mentions")
                     .checked(self.settings.notify_mentions_only)
                     .on_change(cx.listener(|shell, v: &bool, _, cx| shell.update_settings(cx, |s| s.notify_mentions_only = *v)))
+                    .into_any_element(),
+                theme,
+            ))
+            .child(section("Devices"))
+            .children(self.audio_devices.as_ref().map(|(inputs, outputs)| {
+                let shell = cx.entity().downgrade();
+                // A Teams-style dropdown: the current device, the list on click.
+                let picker = |kind: &'static str, list: &[DeviceInfo], current: Option<&String>| {
+                    let mut choices = vec![(None, "System default".to_string())];
+                    choices.extend(list.iter().map(|d| (Some(d.id.clone()), d.name.clone())));
+                    let label = choices.iter().find(|(id, _)| id.as_ref() == current).map_or("System default".to_string(), |(_, n)| n.clone());
+                    let (shell, current) = (shell.clone(), current.cloned());
+                    Button::new(kind).outline().small().label(label).dropdown_caret(true).dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |mut menu, _, _| {
+                        for (id, name) in choices.clone() {
+                            let (shell, checked) = (shell.clone(), id == current);
+                            menu = menu.item(PopupMenuItem::new(name).checked(checked).on_click(move |_, _, cx| {
+                                let id = id.clone();
+                                if let Some(s) = shell.upgrade() {
+                                    s.update(cx, |s, cx| s.update_settings(cx, |st| if kind == "mic" { st.mic_device = id } else { st.speaker_device = id }));
+                                }
+                            }));
+                        }
+                        menu
+                    })
+                    .into_any_element()
+                };
+                div()
+                    .child(setting("Microphone", "Used from the next call on.", picker("mic", inputs, self.settings.mic_device.as_ref()), theme))
+                    .child(setting("Speaker", "Used from the next call on.", picker("speaker", outputs, self.settings.speaker_device.as_ref()), theme))
+            }))
+            .child(setting(
+                "Test call",
+                "Call the Teams echo bot: record a short message and hear it played back.",
+                Button::new("test-call")
+                    .label("Make a test call")
+                    .small()
+                    .disabled(self.call.is_some())
+                    .on_click(cx.listener(|shell, _, _, cx| shell.start_call(CallTarget::EchoTest, "Test call".into(), cx)))
                     .into_any_element(),
                 theme,
             ))
@@ -2779,6 +2907,30 @@ impl Render for Shell {
             .then(|| self.calendar_view(cx))
             .flatten();
         let calls = self.calls.clone().filter(|_| self.tab == Tab::Calls && !self.show_settings);
+        if self.show_settings && self.audio_devices.is_none() {
+            self.audio_devices = Some((teams_media::audio::input_devices(), teams_media::audio::output_devices()));
+        }
+        let call_screen = self.call.clone().filter(|_| self.call_visible);
+        let call_bar = self.call.clone().filter(|_| !self.call_visible).map(|call| {
+            let c = call.read(cx);
+            div()
+                .id("call-return")
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_4()
+                .py_1()
+                .bg(rgb(0x5B5FC7))
+                .text_color(rgb(0xFFFFFF))
+                .text_sm()
+                .cursor_pointer()
+                .child(format!("{} · {}", c.title(), c.timer()))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("Return to call"))
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.call_visible = true;
+                    cx.notify();
+                }))
+        });
         let main = match &self.state {
             State::SignedOut { busy, error } => self.render_signed_out(*busy, error.clone(), cx),
             State::Ready(_) => div()
@@ -2802,6 +2954,7 @@ impl Render for Shell {
                     },
                 )))
                 .when(self.status_menu_open, |d| d.child(self.render_status_menu(cx)))
+                .when_some(call_screen, |d, call| d.child(div().absolute().top_0().left_0().size_full().child(call)))
                 .into_any_element(),
         };
         let status_el = self.render_status(cx);
@@ -2821,6 +2974,7 @@ impl Render for Shell {
                     i.update(cx, |i, cx| i.focus(window, cx));
                 }
             }))
+            .children(call_bar)
             .children(top_bar)
             .child(div().flex_1().min_h_0().child(main))
             // Status bar: shown for the resource monitor, or while there's a status message.

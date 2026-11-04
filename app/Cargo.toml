@@ -12,8 +12,9 @@ gpui-component.workspace = true
 env_logger = "0.11.11"
 sysinfo = { version = "0.40.0", default-features = false, features = ["system"] }
 teams-login.workspace = true
+teams-media.workspace = true
 teams-store.workspace = true
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "signal", "time"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 gpui-kit-assets = "0.8.1"
 log = "0.4.34"
