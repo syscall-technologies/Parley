@@ -398,6 +398,17 @@ pub fn parse_roster(v: &Value) -> Vec<Participant> {
         .collect()
 }
 
+/// Applies a `rosterUpdate` delta: changed participants replace their entry (by MRI) or
+/// are added, and those who left are removed.
+pub fn merge_roster(roster: &mut Vec<Participant>, delta: Vec<Participant>) {
+    for p in delta {
+        roster.retain(|q| q.mri != p.mri);
+        if p.present() {
+            roster.push(p);
+        }
+    }
+}
+
 /// A root-path push `{"evt": 115, "cp": <base64 gzip JSON>}` (115 active call started,
 /// 116 no active calls, 107 incoming 1:1 call...). `gp` is plain base64.
 pub fn parse_root_event(v: &Value) -> Option<(u64, Value)> {
@@ -924,6 +935,24 @@ mod tests {
         assert!(p[0].present());
         assert!(!p[1].present());
         assert!(parse_roster(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn roster_deltas_merge() {
+        let p = |mri: &str, in_call: bool, muted: Option<bool>| Participant {
+            mri: mri.into(),
+            name: mri.to_uppercase(),
+            state: "active".into(),
+            endpoints: vec![Endpoint { id: "e".into(), participant_id: "p".into(), in_call, in_lobby: false, muted }],
+        };
+        let mut roster = vec![];
+        merge_roster(&mut roster, vec![p("8:me", true, None)]);
+        merge_roster(&mut roster, vec![p("28:bot", true, None)]);
+        merge_roster(&mut roster, vec![p("8:me", true, Some(true))]);
+        assert_eq!(roster.len(), 2);
+        assert_eq!(roster.iter().find(|q| q.mri == "8:me").unwrap().endpoints[0].muted, Some(true));
+        merge_roster(&mut roster, vec![p("28:bot", false, None)]);
+        assert_eq!(roster.iter().map(|q| q.mri.as_str()).collect::<Vec<_>>(), ["8:me"]);
     }
 
     #[test]

@@ -1,0 +1,340 @@
+//! The in-call screen (M11): Teams' dark meeting stage with the title and timer, a tile per
+//! participant (ours rings while we talk), the participants list, Mute and Leave.
+//! The call itself runs in `Backend::start_call`; this view only shows its updates.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{AnyElement, Context, EventEmitter, FontWeight, Hsla, SharedString, Window, div, prelude::*, px, rgb};
+use gpui_component::{Icon, Sizable as _};
+use teams_core::calling::Participant;
+use tokio::sync::mpsc;
+
+use crate::backend::{Backend, CallHandle, CallUpdate};
+
+/// The one dev test meeting (Boss's rule for M11: the only meeting we join in the app):
+/// `MSTEAMS_DEV_MEETING=<json>` as written by `probe call meetnow` (`target/tmp/m11-meeting.json`).
+pub fn dev_meeting(backend: &Backend) -> Option<teams_core::calling::MeetingRef> {
+    let path = std::env::var("MSTEAMS_DEV_MEETING").ok()?;
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let field = |k: &str| v.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    Some(teams_core::calling::MeetingRef {
+        thread_id: field("threadId")?,
+        tenant_id: backend.tenant.clone(),
+        organizer_id: backend.me.clone(),
+        meeting_code: field("meetingCode"),
+        passcode: field("passcode"),
+    })
+}
+
+// Teams' meeting stage is dark in both themes.
+const STAGE: u32 = 0x141414;
+const BAR: u32 = 0x1f1f1f;
+const TILE: u32 = 0x292929;
+const TEXT: u32 = 0xffffff;
+const MUTED_TEXT: u32 = 0xadadad;
+const TALKING: u32 = 0x7f85f5;
+const LEAVE: u32 = 0xc4314b;
+
+/// The call is over and its screen should go away.
+pub struct CallClosed;
+
+/// Back to the rest of the app while the call goes on.
+pub struct CallMinimized;
+
+enum Phase {
+    Connecting,
+    InCall(Instant),
+    Leaving,
+    Ended(Option<String>),
+}
+
+pub struct CallView {
+    backend: Arc<Backend>,
+    handle: CallHandle,
+    title: SharedString,
+    me: String,
+    phase: Phase,
+    roster: Vec<Participant>,
+    muted: bool,
+    speaking: bool,
+    audio_error: Option<String>,
+}
+
+impl EventEmitter<CallClosed> for CallView {}
+impl EventEmitter<CallMinimized> for CallView {}
+
+impl CallView {
+    pub fn new(backend: Arc<Backend>, handle: CallHandle, mut updates: mpsc::UnboundedReceiver<CallUpdate>, title: SharedString, cx: &mut Context<Self>) -> Self {
+        cx.spawn(async move |this, cx| {
+            while let Some(u) = updates.recv().await {
+                if this.update(cx, |view, cx| view.apply(u, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // The timer.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self {
+            me: format!("8:orgid:{}", backend.me),
+            backend,
+            handle,
+            title,
+            phase: Phase::Connecting,
+            roster: Vec::new(),
+            muted: false,
+            speaking: false,
+            audio_error: None,
+        }
+    }
+
+    pub fn ended(&self) -> bool {
+        matches!(self.phase, Phase::Ended(_))
+    }
+
+    /// "12:34" since we connected, for the call bar outside this screen too.
+    pub fn timer(&self) -> SharedString {
+        match self.phase {
+            Phase::InCall(at) => {
+                let s = at.elapsed().as_secs();
+                if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{:02}:{:02}", s / 60, s % 60) }.into()
+            }
+            Phase::Connecting => "Connecting…".into(),
+            Phase::Leaving => "Leaving…".into(),
+            Phase::Ended(_) => "Call ended".into(),
+        }
+    }
+
+    pub fn title(&self) -> SharedString {
+        self.title.clone()
+    }
+
+    /// Window close and quit: leave before the process can end.
+    pub fn leave_blocking(&self) {
+        if !self.ended() {
+            self.handle.leave_blocking();
+        }
+    }
+
+    fn apply(&mut self, u: CallUpdate, cx: &mut Context<Self>) {
+        match u {
+            CallUpdate::Connected => {
+                if matches!(self.phase, Phase::Connecting) {
+                    self.phase = Phase::InCall(Instant::now());
+                }
+            }
+            CallUpdate::Roster(r) => self.roster = r,
+            CallUpdate::Speaking(on) => self.speaking = on,
+            CallUpdate::AudioError(e) => self.audio_error = Some(e),
+            CallUpdate::Ended(reason) => {
+                let left = matches!(self.phase, Phase::Leaving);
+                self.phase = Phase::Ended(reason.clone());
+                self.speaking = false;
+                // Our own leave closes at once; an error stays readable for a moment.
+                let wait = if left && reason.is_none() { 0 } else { 4 };
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(wait)).await;
+                    let _ = this.update(cx, |_, cx| cx.emit(CallClosed));
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        self.muted = !self.muted;
+        self.handle.set_muted(self.muted);
+        cx.notify();
+    }
+
+    fn leave(&mut self, cx: &mut Context<Self>) {
+        if !self.ended() {
+            self.phase = Phase::Leaving;
+            self.handle.leave();
+            cx.notify();
+        }
+    }
+
+    /// Everyone in the call; ourselves first (we are listed before the roster has us).
+    fn people(&self) -> Vec<(String, String, bool, bool)> {
+        let mut people = vec![(self.me.clone(), format!("{} (You)", self.backend.my_name), self.muted, self.speaking && !self.muted)];
+        for p in self.roster.iter().filter(|p| p.mri != self.me) {
+            let name = if p.name.is_empty() && p.mri.starts_with("28:") { "Test call bot".to_string() } else { p.name.clone() };
+            let muted = p.endpoints.iter().any(|e| e.muted == Some(true));
+            people.push((p.mri.clone(), name, muted, false));
+        }
+        people
+    }
+
+    fn tile(&self, ix: usize, mri: &str, name: &str, muted: bool, talking: bool) -> AnyElement {
+        let avatar = crate::avatar::person(&self.backend, Some(mri), name).with_size(gpui_component::Size::Size(px(96.)));
+        div()
+            .id(("call-tile", ix))
+            .relative()
+            .flex_1()
+            .min_w(px(240.))
+            .max_w(px(640.))
+            .h(px(300.))
+            .rounded(px(8.))
+            .bg(rgb(TILE))
+            .border_2()
+            .border_color(if talking { Hsla::from(rgb(TALKING)) } else { Hsla::from(rgb(TILE)) })
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(avatar)
+            .child(
+                div()
+                    .absolute()
+                    .left_2()
+                    .bottom_2()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(4.))
+                    .bg(gpui::black().opacity(0.6))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .when(muted, |d| d.child(Icon::empty().path("icons/mic-off.svg").small()))
+                    .child(name.to_string()),
+            )
+            .into_any_element()
+    }
+
+    fn bar_button(id: &'static str, icon: &'static str, label: &'static str, active: bool) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_0p5()
+            .px_3()
+            .py_1()
+            .rounded(px(4.))
+            .cursor_pointer()
+            .text_xs()
+            .text_color(rgb(if active { TEXT } else { MUTED_TEXT }))
+            .hover(|d| d.bg(rgb(TILE)))
+            .child(Icon::empty().path(icon))
+            .child(label)
+    }
+}
+
+impl Render for CallView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let people = self.people();
+        let status = match &self.phase {
+            Phase::Ended(Some(reason)) => Some(format!("Call ended: {reason}")),
+            _ => self.audio_error.as_ref().map(|e| format!("Audio: {e}")),
+        };
+        let top = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .h(px(56.))
+            .px_4()
+            .bg(rgb(BAR))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("call-back")
+                            .cursor_pointer()
+                            .child(Icon::empty().path("icons/chevron-left.svg"))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(CallMinimized))),
+                    )
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
+                    .child(div().text_sm().text_color(rgb(MUTED_TEXT)).child(self.timer())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Self::bar_button("call-people", "icons/users.svg", "People", true))
+                    .child(
+                        Self::bar_button("call-mic", if self.muted { "icons/mic-off.svg" } else { "icons/mic.svg" }, if self.muted { "Unmute" } else { "Mute" }, true)
+                            .on_click(cx.listener(|view, _, _, cx| view.toggle_mute(cx))),
+                    )
+                    .child(
+                        div()
+                            .id("call-leave")
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .ml_2()
+                            .px_4()
+                            .py_1p5()
+                            .rounded(px(4.))
+                            .bg(rgb(LEAVE))
+                            .hover(|d| d.opacity(0.9))
+                            .cursor_pointer()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(Icon::empty().path("icons/phone-off.svg"))
+                            .child("Leave")
+                            .on_click(cx.listener(|view, _, _, cx| view.leave(cx))),
+                    ),
+            );
+        let stage = div()
+            .flex_1()
+            .min_w_0()
+            .p_4()
+            .flex()
+            .flex_wrap()
+            .content_center()
+            .justify_center()
+            .gap_3()
+            .children(people.iter().enumerate().map(|(ix, (mri, name, muted, talking))| self.tile(ix, mri, name, *muted, *talking)));
+        let panel = div()
+            .w(px(280.))
+            .h_full()
+            .flex_none()
+            .bg(rgb(BAR))
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Participants"))
+            .child(div().text_xs().text_color(rgb(MUTED_TEXT)).child(format!("In this meeting ({})", people.len())))
+            .children(people.iter().map(|(mri, name, muted, talking)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .py_1()
+                    .child(
+                        div()
+                            .rounded_full()
+                            .border_2()
+                            .border_color(if *talking { Hsla::from(rgb(TALKING)) } else { Hsla::from(rgb(BAR)) })
+                            .child(crate::avatar::person(&self.backend, Some(mri), name).small()),
+                    )
+                    .child(div().flex_1().min_w_0().text_sm().truncate().child(name.clone()))
+                    .child(Icon::empty().path(if *muted { "icons/mic-off.svg" } else { "icons/mic.svg" }).small().text_color(rgb(MUTED_TEXT)))
+            }));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(STAGE))
+            .text_color(rgb(TEXT))
+            .child(top)
+            .children(status.map(|s| div().px_4().py_1().bg(rgb(0x3d1f24)).text_sm().child(s)))
+            .child(div().flex_1().min_h_0().flex().child(stage).child(panel))
+    }
+}

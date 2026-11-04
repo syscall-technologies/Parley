@@ -18,6 +18,11 @@ const GUTTER: f32 = 56.;
 /// Scroll to this hour when a week is shown.
 const FIRST_VISIBLE_HOUR: f32 = 7.;
 
+/// Asks the shell to join the dev test meeting in the app (`call::dev_meeting`).
+pub struct JoinMeeting {
+    pub title: SharedString,
+}
+
 /// Asks the shell to open a conversation (the meeting chat).
 pub struct OpenConversation {
     pub id: String,
@@ -54,6 +59,7 @@ pub struct CalendarView {
 }
 
 impl EventEmitter<OpenConversation> for CalendarView {}
+impl EventEmitter<JoinMeeting> for CalendarView {}
 
 impl CalendarView {
     pub fn new(backend: Arc<Backend>, cx: &mut Context<Self>) -> Self {
@@ -310,6 +316,8 @@ impl CalendarView {
         };
         let chat = e.meeting_chat().map(|c| (c.to_string(), SharedString::from(e.subject.clone())));
         let join = e.skype_teams_meeting_url.clone().filter(|u| !u.is_empty());
+        // In-app join only for the dev test meeting for now; every other one opens the browser.
+        let join_here = e.meeting_chat().is_some_and(|c| crate::call::dev_meeting(&self.backend).is_some_and(|m| m.thread_id == c));
         let button = |id: &'static str, text: &'static str, primary: bool| {
             div()
                 .id(id)
@@ -352,7 +360,11 @@ impl CalendarView {
                         .pt_2()
                         .flex()
                         .gap_2()
-                        .children(join.map(|url| {
+                        .when(join_here, |d| {
+                            let title = SharedString::from(e.subject.clone());
+                            d.child(button("cal-join-here", "Join", true).on_click(cx.listener(move |_, _, _, cx| cx.emit(JoinMeeting { title: title.clone() }))))
+                        })
+                        .children(join.filter(|_| !join_here).map(|url| {
                             button("cal-join", "Join (browser)", true).on_click(move |_, _, cx| cx.open_url(&url))
                         }))
                         .children(chat.map(|(id, title)| {

@@ -12,7 +12,8 @@ use teams_core::chat::{self, Message};
 use teams_core::csa::Sidebar;
 use teams_core::presence::{self, Availability, PresenceBatch};
 use teams_core::trouter::{self, Event};
-use teams_core::{Session, ams};
+use teams_core::{Session, ams, calling};
+use teams_media::audio::AudioConfig;
 use teams_store::{Store, sync};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -37,6 +38,8 @@ pub struct Backend {
     surl: Arc<Mutex<Option<String>>>,
     images: Arc<ImageCache>,
     avatars: Arc<AvatarCache>,
+    /// The running call's commands, for leaving on SIGTERM/SIGINT.
+    active_call: Arc<Mutex<Option<mpsc::UnboundedSender<CallCmd>>>>,
 }
 
 /// A change to the chat list sections (CSA conversation folders).
@@ -156,6 +159,7 @@ impl Backend {
             surl: Arc::default(),
             images,
             avatars,
+            active_call: Arc::default(),
         }))
     }
 
@@ -592,6 +596,30 @@ impl Backend {
         })
     }
 
+    /// Starts a call (M11): its own calling Trouter socket, the join, then media on the
+    /// MP's answer. Updates arrive on `updates`; the call always ends with
+    /// [`CallUpdate::Ended`], after our leave when we were in.
+    pub fn start_call(&self, target: CallTarget, audio: AudioConfig, updates: mpsc::UnboundedSender<CallUpdate>) -> CallHandle {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let me = calling::Me {
+            mri: format!("8:orgid:{}", self.me),
+            display_name: self.my_name.clone(),
+            endpoint_id: trouter::uuid_v4(),
+            participant_id: trouter::uuid_v4(),
+        };
+        let session = self.session.clone();
+        *self.active_call.lock().unwrap() = Some(cmd_tx.clone());
+        let active = self.active_call.clone();
+        self.spawn(async move {
+            let _done = done_tx;
+            let r = run_call(session, me, target, audio, cmd_rx, &updates).await;
+            *active.lock().unwrap() = None;
+            let _ = updates.send(CallUpdate::Ended(r.err()));
+        });
+        CallHandle { cmd: cmd_tx, done: done_rx }
+    }
+
     pub fn settings(&self) -> crate::settings::Settings {
         let json = self.store.lock().unwrap().get_kv("settings").ok().flatten();
         json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
@@ -689,6 +717,241 @@ impl Backend {
             }
             store.lock().unwrap().messages(&conv, limit + n as u32).map(Some).map_err(|e| e.to_string())
         })
+    }
+}
+
+impl Backend {
+    /// SIGTERM and SIGINT (a `kill`, Ctrl-C in a terminal) leave the call before exiting;
+    /// window close and quit go through `CallHandle::leave_blocking`.
+    pub fn exit_on_signal(&self) {
+        let active = self.active_call.clone();
+        self.spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else { return };
+            tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
+            let cmd = active.lock().unwrap().clone();
+            if let Some(cmd) = cmd {
+                let _ = cmd.send(CallCmd::Leave);
+                for _ in 0..30 {
+                    if active.lock().unwrap().is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+            std::process::exit(0);
+        });
+    }
+}
+
+pub enum CallTarget {
+    /// The echo bot's test call (creates no meeting chat).
+    EchoTest,
+    Meeting(calling::MeetingRef),
+}
+
+pub enum CallUpdate {
+    /// ICE and DTLS are up: we are in the call.
+    Connected,
+    /// The roster, with every delta merged.
+    Roster(Vec<calling::Participant>),
+    /// We started or stopped talking (mic level, unmuted).
+    Speaking(bool),
+    AudioError(String),
+    /// The call is over; `Some` = why, when it was not our own leave.
+    Ended(Option<String>),
+}
+
+enum CallCmd {
+    Mute(bool),
+    Leave,
+}
+
+/// Commands to a running call. Dropping it leaves the call too.
+pub struct CallHandle {
+    cmd: mpsc::UnboundedSender<CallCmd>,
+    /// Disconnects once the call task has left and cleaned up.
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl CallHandle {
+    pub fn set_muted(&self, muted: bool) {
+        let _ = self.cmd.send(CallCmd::Mute(muted));
+    }
+
+    pub fn leave(&self) {
+        let _ = self.cmd.send(CallCmd::Leave);
+    }
+
+    /// Leaves and waits, at most 3 s, until the server has our leave: for window close
+    /// and quit, where the process may end right after.
+    pub fn leave_blocking(&self) {
+        self.leave();
+        let _ = self.done.recv_timeout(std::time::Duration::from_secs(3));
+    }
+}
+
+/// One call, start to end. Whatever happens in [`call_loop`] (error, server end, leave
+/// command, handle dropped), we leave if we joined, stop media and unregister.
+async fn run_call(
+    session: Arc<Session>,
+    me: calling::Me,
+    target: CallTarget,
+    audio: AudioConfig,
+    mut cmds: mpsc::UnboundedReceiver<CallCmd>,
+    updates: &mpsc::UnboundedSender<CallUpdate>,
+) -> Result<()> {
+    let (tr_tx, mut tr_rx) = mpsc::unbounded_channel();
+    let epid = trouter::uuid_v4();
+    let trouter_task = tokio::spawn(trouter::run_as(session.clone(), epid.clone(), &calling::TROUTER, tr_tx));
+    let mut call = None;
+    let mut running = None;
+    let r = call_loop(&session, me, target, audio, &mut cmds, &mut tr_rx, &mut call, &mut running, updates).await;
+    if let Some(c) = call.as_ref().filter(|c: &&calling::Call| c.conversation.is_some()) {
+        match c.leave(&session).await {
+            Ok(()) => log::info!("call: left"),
+            Err(e) => log::warn!("call: leave failed: {e}"),
+        }
+    }
+    if let Some(m) = running.take() {
+        let _ = tokio::task::spawn_blocking(move || m.stop()).await;
+    }
+    trouter_task.abort();
+    if let Err(e) = trouter::unregister(&session, &epid).await {
+        log::debug!("call: registrar DELETE failed: {e}");
+    }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_loop(
+    session: &Arc<Session>,
+    me: calling::Me,
+    target: CallTarget,
+    audio: AudioConfig,
+    cmds: &mut mpsc::UnboundedReceiver<CallCmd>,
+    tr_rx: &mut mpsc::UnboundedReceiver<Event>,
+    call: &mut Option<calling::Call>,
+    running: &mut Option<teams_media::Running>,
+    updates: &mpsc::UnboundedSender<CallUpdate>,
+) -> Result<()> {
+    use std::time::Duration;
+    use teams_core::calling::CallEvent;
+    let err = |e: teams_core::Error| e.to_string();
+
+    let surl = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match tr_rx.recv().await {
+                Some(Event::Connected { surl }) => return Ok(surl),
+                Some(Event::SignedOut(e)) => return Err(e),
+                Some(_) => {}
+                None => return Err("calling Trouter stopped".to_string()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| "calling Trouter: no connection in 20 s".to_string())??;
+    // str0m owns the host candidate socket, the ICE credentials and the DTLS certificate.
+    let sock = calling::host_candidate_socket().map_err(|e| e.to_string())?;
+    let mut params = calling::OfferParams::new(sock.local_addr().map_err(|e| e.to_string())?.ip(), 0, String::new());
+    let mut media = teams_media::Media::new(sock, params.audio_ssrc)?;
+    let local = media.local();
+    (params.port, params.ufrag, params.pwd, params.fingerprint) = (local.addr.port(), local.ufrag, local.pwd, local.fingerprint);
+    let offer = calling::offer_sdp(&params);
+    let c = call.insert(calling::Call::new(me, &surl));
+
+    let mut add = None;
+    match &target {
+        CallTarget::Meeting(m) => {
+            c.open_meeting(session, m).await.map_err(err)?;
+            let roster = c.join_meeting(session, m, &offer).await.map_err(err)?;
+            if !roster.is_empty() {
+                let _ = updates.send(CallUpdate::Roster(roster.into_iter().filter(|p| p.present()).collect()));
+            }
+        }
+        CallTarget::EchoTest => {
+            c.start_test_call(session, &offer).await.map_err(err)?;
+            // In the background: it only returns once our media is up.
+            let url = c.conversation.as_ref().and_then(|c| c.link("addParticipantAndModality")).ok_or("no addParticipantAndModality link")?.to_string();
+            let body = calling::add_bot_body(&c.me, &c.cb, calling::ECHO_BOT);
+            let (session, chain) = (session.clone(), c.chain_id.clone());
+            add = Some(tokio::spawn(async move { calling::post(&session, &chain, &url, &body).await.map(drop) }));
+        }
+    }
+
+    let mut media = Some(media);
+    let mut audio = Some(audio);
+    let mut roster = Vec::new();
+    let (media_tx, mut media_rx) = mpsc::unbounded_channel();
+    let mut keepalive: Option<tokio::time::Interval> = None;
+    loop {
+        tokio::select! {
+            cmd = cmds.recv() => match cmd {
+                Some(CallCmd::Mute(muted)) => {
+                    if let Some(m) = running.as_ref() {
+                        m.set_muted(muted);
+                    }
+                    match c.update_endpoint_state(session, Some(muted)).await {
+                        Ok(()) => log::info!("call: muted {muted}"),
+                        Err(e) => log::warn!("call: mute: {e}"),
+                    }
+                }
+                Some(CallCmd::Leave) | None => return Ok(()),
+            },
+            r = async { add.as_mut().unwrap().await }, if add.is_some() => {
+                add = None;
+                r.map_err(|e| e.to_string())?.map_err(|e| format!("adding the echo bot: {e}"))?;
+            }
+            ev = tr_rx.recv() => match ev {
+                Some(Event::Push(push)) => match c.on_callback(&push.path, &push.body) {
+                    Some(CallEvent::Accepted(a)) => {
+                        if let Some(m) = media.take() {
+                            let answer = teams_media::msdp::parse_answer(&a.answer_sdp)?;
+                            let tx = media_tx.clone();
+                            *running = Some(m.start(&answer, audio.take().unwrap_or_default(), move |ev| {
+                                let _ = tx.send(ev);
+                            })?);
+                        }
+                        if a.keepalive_secs > 0 {
+                            let every = Duration::from_secs(a.keepalive_secs);
+                            keepalive = Some(tokio::time::interval_at(tokio::time::Instant::now() + every, every));
+                        }
+                    }
+                    Some(CallEvent::Roster(delta)) => {
+                        calling::merge_roster(&mut roster, delta);
+                        let _ = updates.send(CallUpdate::Roster(roster.clone()));
+                    }
+                    Some(CallEvent::Ended { code, phrase }) => return Err(format!("the call ended ({code} {phrase})")),
+                    _ => {}
+                },
+                Some(Event::SignedOut(e)) => return Err(e),
+                Some(_) => {}
+                None => return Err("calling Trouter stopped".into()),
+            },
+            Some(ev) = media_rx.recv() => match ev {
+                teams_media::MediaEvent::Connected { .. } => {
+                    let _ = updates.send(CallUpdate::Connected);
+                    // The post-join endpoint state, like the web client.
+                    if let Err(e) = c.update_endpoint_state(session, None).await {
+                        log::warn!("call: endpoint state: {e}");
+                    }
+                }
+                teams_media::MediaEvent::Speaking(on) => {
+                    let _ = updates.send(CallUpdate::Speaking(on));
+                }
+                teams_media::MediaEvent::AudioError(e) => {
+                    let _ = updates.send(CallUpdate::AudioError(e));
+                }
+                teams_media::MediaEvent::Closed(e) => return Err(format!("media: {e}")),
+                teams_media::MediaEvent::Stats(s) => log::debug!("call media: {s:?}"),
+                teams_media::MediaEvent::Ice(_) => {}
+            },
+            _ = async { keepalive.as_mut().unwrap().tick().await }, if keepalive.is_some() => {
+                if let Err(e) = c.keepalive(session).await {
+                    log::warn!("call: keepalive: {e}");
+                }
+            }
+        }
     }
 }
 

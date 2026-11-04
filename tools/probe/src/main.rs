@@ -16,8 +16,12 @@
 //!     probe sections-selftest <conv> <conv>   create/rename/add/reorder/delete a throwaway section
 //!     probe nss-selftest <team> <channel>   set a channel to Feed, read back, restore
 //!     probe listen [secs]      print real-time Trouter events
-//!     probe call meetnow [secs]   create a Meet now (nobody invited), join it with media (silence), toggle mute, leave
-//!     probe call echo [secs]      echo test call with media (silence out, counts the bot's audio), hang up after secs (default 30, max 120)
+//!     probe call meetnow [secs] [--audio|--tone]   join the dev Meet now (nobody invited; created once and
+//!                                 kept in target/tmp/m11-meeting.json), toggle mute, leave
+//!     probe call echo [secs] [--audio|--tone]      echo test call, hang up after secs (default 30, max 120)
+//!                                 audio: silence out by default; --tone sends a 440 Hz tone and decodes
+//!                                 the bot (nothing played); --audio sends the mic and plays to the speaker
+//!     probe audio-devices         list input and output devices, play 1 s of silence on the default speaker
 //!     probe sync               refresh sidebar (teams, channels, chats) + profiles into the cache
 //!     probe chats [n]          list cached chats, most recent first (* = unread)
 //!     probe history <n|id> [--older]   sync and print a conversation (n = index from `chats`)
@@ -156,7 +160,34 @@ fn main() {
             Ok(())
         }),
         Some("call") if matches!(args.get(1).map(String::as_str), Some("meetnow" | "echo")) => {
-            rt.block_on(call(&args[1], args.get(2).and_then(|s| s.parse().ok()).unwrap_or(30)))
+            use teams_media::audio::{AudioConfig, Sink, Source};
+            let audio = if args.iter().any(|a| a == "--audio") {
+                AudioConfig { source: Source::Mic(None), sink: Sink::Speaker(None) }
+            } else if args.iter().any(|a| a == "--tone") {
+                AudioConfig { source: Source::Tone, sink: Sink::Discard }
+            } else {
+                AudioConfig::default()
+            };
+            let secs = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(30);
+            rt.block_on(call(&args[1], secs, audio))
+        }
+        Some("audio-devices") => {
+            for (what, list) in [("input", teams_media::audio::input_devices()), ("output", teams_media::audio::output_devices())] {
+                for d in list {
+                    println!("{what:6} {} {}  ({})", if d.is_default { "*" } else { " " }, d.name, d.id);
+                }
+            }
+            // Opens the default speaker and plays 1 s of silence through the call pipeline.
+            use teams_media::audio::{AudioConfig, Pipeline, Sink, Source};
+            let config = AudioConfig { source: Source::Silence, sink: Sink::Speaker(None) };
+            Pipeline::new(&config, Default::default()).map_err(Error::Other).map(|(mut p, errors)| {
+                let start = Instant::now();
+                for i in 1..=50 {
+                    p.playout();
+                    std::thread::sleep((start + std::time::Duration::from_millis(20 * i)).saturating_duration_since(Instant::now()));
+                }
+                println!("speaker check: errors {errors:?}, underruns {}", p.take_stats().underruns);
+            })
         }
         Some("listen") => rt.block_on(listen(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(60))),
         Some("chats") => chats(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(30)),
@@ -519,7 +550,7 @@ async fn presence_cmd(set: Option<&str>) -> Result<()> {
 
 /// A live call (M9 signaling, M10 media: ICE + DTLS-SRTP, Opus silence out): logs the
 /// sequence with timings. Always leaves, also on errors, Ctrl-C and timeout.
-async fn call(kind: &str, secs: u64) -> Result<()> {
+async fn call(kind: &str, secs: u64, audio: teams_media::audio::AudioConfig) -> Result<()> {
     use std::sync::Arc;
     use std::time::Duration;
     use teams_core::calling::{self, Call, Me, OfferParams};
@@ -577,7 +608,7 @@ async fn call(kind: &str, secs: u64) -> Result<()> {
     let mut media = Some(media);
     let mut running = None;
     let result = tokio::select! {
-        r = run_call(kind, secs, &session, &account, &mut call, &offer, &mut rx, &mut media, &mut running, &log) => r,
+        r = run_call(kind, secs, &session, &account, &mut call, &offer, &mut rx, &mut media, &mut running, audio, &log) => r,
         _ = tokio::signal::ctrl_c() => Err(Error::Other("interrupted".into())),
     };
     if let Err(e) = &result {
@@ -597,7 +628,7 @@ async fn call(kind: &str, secs: u64) -> Result<()> {
         .await;
     }
     if let Some(r) = running.take() {
-        log(format!("media stopped: {:?}", r.stop()));
+        log(format!("media stopped: {}", media_stats(&r.stop())));
     }
     trouter_task.abort();
     if let Err(e) = trouter::unregister(&session, &epid).await {
@@ -617,23 +648,16 @@ async fn run_call(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<(f32, teams_core::trouter::Event)>,
     media: &mut Option<teams_media::Media>,
     running: &mut Option<teams_media::Running>,
+    audio: teams_media::audio::AudioConfig,
     log: &impl Fn(String),
 ) -> Result<()> {
     use std::time::Duration;
-    use teams_core::calling::{self, MeetingRef};
+    use teams_core::calling;
 
     let mut add = None;
     match kind {
         "meetnow" => {
-            let m = calling::create_meet_now(session, "msteams-rework probe").await?;
-            log(format!("MT schedulingService/create -> {} (code {})", m.thread_id, m.meeting_code));
-            let mref = MeetingRef {
-                thread_id: m.thread_id,
-                tenant_id: account.tenant.clone(),
-                organizer_id: account.oid.clone(),
-                meeting_code: Some(m.meeting_code),
-                passcode: Some(m.passcode),
-            };
+            let mref = dev_meeting(session, account, log).await?;
             call.open_meeting(session, &mref).await?;
             let c = call.conversation.as_ref().unwrap();
             log(format!("POST epconv -> {} conversation, {} links", c.conversation_type, c.links.len()));
@@ -670,7 +694,7 @@ async fn run_call(
             }
         })
     });
-    let result = in_call(secs, &session, call, rx, media, running, add, log).await;
+    let result = in_call(secs, &session, call, rx, media, running, add, audio, log).await;
     if let Some(p) = poll {
         p.abort();
     }
@@ -679,6 +703,7 @@ async fn run_call(
 
 /// Until the deadline or the call ends: print callbacks, start media on the MP's answer,
 /// then mute, unmute and send one keepalive once the call is accepted.
+#[allow(clippy::too_many_arguments)]
 async fn in_call(
     secs: u64,
     session: &Session,
@@ -687,8 +712,11 @@ async fn in_call(
     media: &mut Option<teams_media::Media>,
     running: &mut Option<teams_media::Running>,
     mut add: Option<tokio::task::JoinHandle<Result<std::time::Duration>>>,
+    audio: teams_media::audio::AudioConfig,
     log: &impl Fn(String),
 ) -> Result<()> {
+    // With real or test audio, stay unmuted (an ear test should not go silent for 4 s).
+    let toggle_mute = audio == teams_media::audio::AudioConfig::default();
     use std::time::Duration;
     use teams_core::calling::CallEvent;
 
@@ -704,7 +732,10 @@ async fn in_call(
                 log(format!("{secs} s elapsed"));
                 return Ok(());
             }
-            Some(ev) = media_rx.recv() => log(format!("media: {ev:?}")),
+            Some(ev) = media_rx.recv() => log(match ev {
+                teams_media::MediaEvent::Stats(s) => media_stats(&s),
+                ev => format!("media: {ev:?}"),
+            }),
             r = async { add.as_mut().unwrap().await }, if add.is_some() => {
                 add = None;
                 match r.map_err(|e| teams_core::Error::Other(e.to_string()))? {
@@ -719,7 +750,7 @@ async fn in_call(
                         if let Some(m) = media.take() {
                             let answer = teams_media::msdp::parse_answer(&a.answer_sdp).map_err(teams_core::Error::Other)?;
                             let tx = media_tx.clone();
-                            *running = Some(m.start(&answer, move |ev| {
+                            *running = Some(m.start(&answer, audio.clone(), move |ev| {
                                 let _ = tx.send(ev);
                             }).map_err(teams_core::Error::Other)?);
                             log(format!("media: started, {} MP candidates, setup {}", answer.candidates.len(), answer.setup));
@@ -739,8 +770,12 @@ async fn in_call(
                 // Post-join state, mute, unmute, one keepalive: like the web client, compressed.
                 let action = match (step, after) {
                     (0, 1..) => Some(None),
-                    (1, 5..) => Some(Some(true)),
-                    (2, 9..) => Some(Some(false)),
+                    (1, 5..) if toggle_mute => Some(Some(true)),
+                    (2, 9..) if toggle_mute => Some(Some(false)),
+                    (1 | 2, _) if !toggle_mute => {
+                        step = 3;
+                        None
+                    }
                     _ => None,
                 };
                 if let Some(muted) = action {
@@ -768,6 +803,49 @@ async fn in_call(
             }
         }
     }
+}
+
+/// One line of media counters; levels are the loudest 20 ms frame in dBFS (RMS).
+fn media_stats(s: &teams_media::Stats) -> String {
+    let db = |v: f32| if v > 0.0 { format!("{:.0}", 20.0 * v.log10()) } else { "-inf".into() };
+    let a = &s.audio;
+    format!(
+        "media: udp in {} out {}, audio in {} ({} B) out {}, other rtp {} | decoded {} fec {} plc {} late {} overflow {} underruns {} | mic peak {} dBFS, rx peak {} dBFS",
+        s.udp_in, s.udp_out, s.audio_in, s.audio_in_bytes, s.audio_out, s.other_rtp_in,
+        a.decoded, a.fec, a.concealed, a.late, a.overflow, a.underruns, db(a.mic_peak), db(a.rx_peak)
+    )
+}
+
+/// The one dev Meet now (Boss: at most one per task): created on the first run, its join
+/// info kept in `target/tmp/m11-meeting.json` (gitignored) and rejoined on later runs.
+async fn dev_meeting(session: &Session, account: &teams_core::session::Account, log: &impl Fn(String)) -> Result<teams_core::calling::MeetingRef> {
+    use teams_core::calling::{self, MeetingRef};
+    const PATH: &str = "target/tmp/m11-meeting.json";
+    let field = |v: &serde_json::Value, k: &str| v.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    if let Ok(text) = std::fs::read_to_string(PATH) {
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error::Other(format!("{PATH}: {e}")))?;
+        let thread_id = field(&v, "threadId").ok_or(Error::Other(format!("{PATH}: no threadId")))?;
+        log(format!("rejoining the dev Meet now from {PATH}: {thread_id}"));
+        return Ok(MeetingRef {
+            thread_id,
+            tenant_id: account.tenant.clone(),
+            organizer_id: account.oid.clone(),
+            meeting_code: field(&v, "meetingCode"),
+            passcode: field(&v, "passcode"),
+        });
+    }
+    let m = calling::create_meet_now(session, "msteams-rework dev meeting").await?;
+    log(format!("MT schedulingService/create -> {} (code {}), saved to {PATH}", m.thread_id, m.meeting_code));
+    let v = serde_json::json!({"threadId": m.thread_id, "joinUrl": m.join_url, "meetingCode": m.meeting_code, "passcode": m.passcode});
+    let _ = std::fs::create_dir_all("target/tmp");
+    std::fs::write(PATH, serde_json::to_string_pretty(&v).unwrap()).map_err(|e| Error::Other(e.to_string()))?;
+    Ok(MeetingRef {
+        thread_id: m.thread_id,
+        tenant_id: account.tenant.clone(),
+        organizer_id: account.oid.clone(),
+        meeting_code: Some(m.meeting_code),
+        passcode: Some(m.passcode),
+    })
 }
 
 /// Logs one event of the calling Trouter socket and applies it to the call.

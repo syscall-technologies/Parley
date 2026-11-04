@@ -5,6 +5,8 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+cpal = { version = "0.18", default-features = false }
 log = "0.4.34"
+opusic-sys = { version = "0.7", default-features = false }
 rand = "0.10.3"
 str0m = { version = "0.25.0", default-features = false, features = ["aws-lc-rs"] }

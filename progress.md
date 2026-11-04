@@ -104,16 +104,50 @@ These are listed in `plan.md` under "Deferred checks":
   - Chat data: `chat`, `csa`, `mt`, `ams`, `richtext`, `activity`, `calls`.
   - Other services: `calendar`, `presence`, `notifications` (NSS), `search` (Substrate), `trouter`.
   - Calls: `calling` (M9 signaling: Meet now, join, test call, mute, leave, MS-SDP offer, calling Trouter callbacks).
-- `crates/teams-media`: call media (M10): str0m ICE + DTLS-SRTP on its own thread (`Media`), the MP's MS-SDP answer parser (`msdp`).
+- `crates/teams-media`: call media (M10): str0m ICE + DTLS-SRTP on its own thread (`Media`), the MP's MS-SDP answer parser (`msdp`); M11 audio: `opus`, `jitter`, `audio` (cpal devices, pipeline).
 - `crates/teams-store`: SQLite cache (sidebar, messages, profiles, cursors, kv) and sync.
 - `crates/teams-login`: webview sign-in.
 - `app/`: the gpui desktop app.
-  - Window: `shell` (main window), `chat_list` (list builder), `conversation`, `composer`, `calendar`, `calls`.
+  - Window: `shell` (main window), `chat_list` (list builder), `conversation`, `composer`, `calendar`, `calls`, `call` (in-call screen).
   - Search, settings and look: `search`, `settings`, `theme`, `avatar`, `links`.
   - Infrastructure: `backend` (tokio bridge, caches), `platform` (dock badge, idle time), `stats`.
 - `tools/probe`: CLI for protocol work.
 - `docs/protocol.md`: every endpoint we use, as observed and verified.
 - `captures/`: HAR files (gitignored, never committed).
+
+---
+
+## 2026-11-04: M11 step 1: call audio both ways, the in-app call screen
+
+**Code:**
+- `crates/teams-media`:
+  - `opus`: a thin safe libopus wrapper (48 kHz mono, VoIP, 32 kbit/s, inband FEC; decode, FEC and PLC). Dep `opusic-sys` without its cmake build, linked statically against Homebrew's `libopus.a` (`.cargo/config.toml`; needs `brew install opus`).
+  - `jitter`: pure jitter buffer (3-packet prime, in order, FEC from the next packet, PLC, silence and re-prime after 5 misses, cap 15).
+  - `audio`: device lists (`input_devices`/`output_devices`, cpal 0.18, ids persisted as cpal `DeviceId` strings), `Source` (mic, tone, silence) and `Sink` (speaker, discard), a streaming linear resampler, and `Pipeline` (codec, jitter buffer, device queues, talking detection, stats). Devices run at their own rate; we never change it.
+  - `Media::start` takes an `AudioConfig`; the media thread encodes our frame and plays out 20 ms each tick. New events `Speaking(bool)` and `AudioError`; `Running::set_muted`.
+- `teams-core::calling::merge_roster` (rosterUpdate is a delta).
+- `probe call echo|meetnow [secs] [--tone|--audio]` (tone: synthetic out, bot decoded, nothing played; audio: mic and speaker, for Boss only), compact media stats with dBFS levels, `probe audio-devices` (lists devices, plays 1 s of silence on the default speaker). `probe call meetnow` now creates the dev Meet now once (`target/tmp/m11-meeting.json`) and rejoins it on later runs.
+- App: `Backend::start_call` (calling Trouter, join or echo test, media on acceptance, mute, keepalive; always leaves and unregisters), `app/src/call.rs` (dark stage: title, timer, tiles with our talking ring, participants panel, Mute/Unmute, red Leave, back arrow with a purple "Return to call" bar). Settings → Devices: Microphone and Speaker dropdowns (saved in settings, `None` = system default), "Make a test call". Calendar: in-app **Join** only for the dev meeting (`MSTEAMS_DEV_MEETING=<json>`); every other meeting keeps "Join (browser)". Leave runs on Leave, window close and quit (blocking, at most 3 s) and on SIGTERM/SIGINT. `NSMicrophoneUsageDescription` in the bundle's Info.plist. Dev aids: `MSTEAMS_DEBUG_OPEN=call:echo|call:dev` (auto-leave after 60 s), `MSTEAMS_DEBUG_CALL_AUDIO=tone`.
+- 10 new unit tests (Opus round trip with PLC/FEC, jitter ordering/FEC/late/DTX/overflow, resampler, tone + mute, decode order, roster merge).
+
+**Live (Boss's tenant; alone or with the echo bot; nobody called or invited; every call under 1 min; no mic audio captured):**
+- 2 probe echo calls with `--tone`: our -23 dBFS tone comes back from the bot at **-23 dBFS**, 1391–1406 packets decoded, 0 FEC, 10 PLC. CPU (opt-level 3 dev build, whole probe): **6.4 % of one core**, 24 MB.
+- **The echo test call creates no chat** (conversation list compared before and after); Boss's 2023 1:1 with the echo bot only moves up.
+- **Exactly one new Meet now** ("msteams-rework dev meeting", info in `target/tmp/m11-meeting.json`), then rejoined 3 times (probe once, app twice).
+- App, private instance: echo call (screen, roster with the bot, timer, talking ring), Mute by real click (200, roster muted), Leave by real click (204), dev meeting join (alone in the roster), SIGTERM → "call: left" → exit, 60 s auto-leave. Screenshots in `target/tmp/m11/`.
+- **My mistake:** one app run in the dev meeting was killed by my screenshot script at 18 s, before its scripted Leave. That leg ended without a leave; the server drops it once media stops. This is why SIGTERM now leaves first.
+- **Not verified:** the mic and speaker path by ear (Boss, below); the window-close and quit hooks (same blocking leave as the auto-leave, but not triggered: the app has no quit shortcut to inject, and quitting by app id would hit Boss's instance); whether a Meet now shows in Calendar (if not, the Calendar Join only appears for a dev meeting that is a calendar event); the speaker underrun behaviour on Bluetooth devices.
+- **Not done:** echo cancellation (Voice Processing IO): use headphones. Planned approach in `docs/calling.md` §14.
+- Side effect: a release probe build was briefly waiting on a keychain prompt (release uses the real keychain item); I killed it, so only debug-keychain builds were used after that.
+- **Tests:** `cargo test --workspace` passes (126, 12 in teams-media); `cargo build -p msteams` has no new warnings.
+
+### Deferred checks (Boss, by ear, with headphones)
+1. `cargo run -p probe -- call echo 40 --audio` (terminal needs microphone access). Expect the bot's English prompt in your default output, then say something after the beep; about 10 s later you hear yourself. The stats line shows `mic peak` around -30…-10 dBFS while you talk. It hangs up after 40 s (Ctrl-C also leaves).
+2. App: `cargo run -p msteams`, Settings → Devices: pick your headset in Microphone and Speaker, then **Make a test call**. Expect the dark call screen, "Test call bot" joining, the timer, the prompt in the headset, your tile's purple ring while you speak, and your voice played back.
+3. In that call: **Mute** (ring stays off, mic-off icon on your tile; the bot plays back silence), **Unmute**, then **Leave** (the screen closes).
+4. Start another test call and close the window with the red button while in the call: the window should close within about 3 s. Check in official Teams that no test call is still shown as active.
+5. Same with Quit from the Dock menu.
+6. Optional, dev meeting: `MSTEAMS_DEV_MEETING=$PWD/target/tmp/m11-meeting.json cargo run -p msteams`, then `MSTEAMS_DEBUG_OPEN=call:dev` (or Calendar Join if it shows there). You are alone in it; Leave.
 
 ---
 

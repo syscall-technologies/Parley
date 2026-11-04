@@ -15,11 +15,14 @@ pub struct Settings {
     /// Banners only for @mentions and 1:1 chats.
     pub notify_mentions_only: bool,
     pub message_layout: MessageLayout,
+    /// Call devices by cpal id; `None` = the system default.
+    pub mic_device: Option<String>,
+    pub speaker_device: Option<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { show_hidden_chats: false, theme: ThemePref::default(), show_resource_bar: true, notifications: true, notify_mentions_only: false, message_layout: MessageLayout::default() }
+        Self { show_hidden_chats: false, theme: ThemePref::default(), show_resource_bar: true, notifications: true, notify_mentions_only: false, message_layout: MessageLayout::default(), mic_device: None, speaker_device: None }
     }
 }
 

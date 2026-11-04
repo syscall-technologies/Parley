@@ -206,9 +206,11 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
 - **Step 1 done:** new crate `teams-media` (str0m 0.25, `aws-lc-rs`, Direct API, own thread). The M9 MS-SDP offer carries str0m's ICE credentials and DTLS fingerprint; the MP's answer is parsed by `msdp` and applied directly. Verified live (4 runs, alone): ICE in 40–70 ms from our LAN host candidate, DTLS 1.2 (the MP's certificate is ECDSA, so no `openssl`), our endpoint `in call` in `rosterUpdate`, evt 115, Opus silence out, and the echo bot's audio in (about 1.1–1.4 k RTP packets per 30–40 s). About 1.9 % of a core for the whole probe in release. `getAllParticipants` stays empty, so the roster comes from `rosterUpdate`. See `docs/calling.md` §13.
 - **Left for M10:** TURN fallback (TRAP + UDP 3478 / TCP and TLS 443) and ICE-TCP for UDP-blocked networks; the data channel and MCP `syn` (not needed for the roster); declaring the video receive streams.
 
-- [ ] **M11 Audio and video in**
+- [ ] **M11 Audio and video in** (step 1 done 2026-11-04: audio both ways, call screen)
 - Audio: Opus through `cpal`, with echo cancellation.
 - Video in: H.264 decoded with VideoToolbox and rendered as gpui video tiles.
+- **Step 1 done:** `teams-media` audio pipeline (libopus static from Homebrew, jitter buffer with FEC/PLC, cpal devices at their own rate with a linear resampler). Verified live: our test tone goes through the echo bot and comes back at the level we sent; the echo call creates no chat; 6.4 % of a core for the whole probe. App: call screen (dark stage, timer, roster, Mute, Leave, talking ring), Settings → Devices (mic/speaker dropdowns, saved; Make a test call), Calendar Join in the app only for the dev meeting (`MSTEAMS_DEV_MEETING`); leave on Leave, window close, quit and SIGTERM/SIGINT. See `docs/calling.md` §14.
+- **Left for M11:** echo cancellation (macOS Voice Processing IO, not done: use headphones), Boss's by-ear test (`progress.md`), video in.
 
 - [ ] **M12 Screenshare out (the main goal)**
 - Capture with ScreenCaptureKit: one window or display, downscaled on the GPU, at an adaptive 5–30 fps.
