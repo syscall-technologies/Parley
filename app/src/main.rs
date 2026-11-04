@@ -17,6 +17,7 @@ mod links;
 mod shell;
 mod stats;
 mod theme;
+mod tray;
 mod video_stage;
 mod video_tile;
 
@@ -41,15 +42,18 @@ fn main() {
             }
         });
     }
-    gpui_platform::application().with_assets(gpui_kit_assets::AllAssets).run(|cx: &mut App| {
+    let app = gpui_platform::application().with_assets(gpui_kit_assets::AllAssets);
+    // Clicking the Dock icon with no window open brings the main window back.
+    app.on_reopen(show_main_window);
+    app.run(|cx: &mut App| {
         cx.set_app_identity("dev.msteams-rework.app", APP_NAME);
         gpui_component::init(cx);
         app_menu(cx);
         theme::apply(settings::ThemePref::System, None, cx);
-        let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
         // Dev aid for screenshots: the share picker alone, no call.
         #[cfg(target_os = "macos")]
         if std::env::var_os("MSTEAMS_DEBUG_SHARE_PICKER").is_some() {
+            let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
             cx.open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() }, |window, cx| {
                 let picker = cx.new(|cx| share_picker::SharePicker::new(window, cx));
                 cx.new(|cx| Root::new(picker, window, cx))
@@ -58,20 +62,32 @@ fn main() {
             cx.activate(true);
             return;
         }
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            |window, cx| {
-                let shell = cx.new(shell::Shell::new);
-                shell.update(cx, |shell, cx| shell.watch_window(window, cx));
-                cx.new(|cx| Root::new(shell, window, cx))
-            },
-        )
-        .expect("open window");
-        cx.activate(true);
+        tray::init(cx);
+        show_main_window(cx);
     });
+}
+
+/// Brings the main window to the front, opening it if it was closed (menu bar icon, Dock).
+fn show_main_window(cx: &mut App) {
+    cx.activate(true);
+    if let Some(window) = cx.windows().into_iter().next() {
+        let _ = window.update(cx, |_, window, _| window.activate_window());
+        return;
+    }
+    let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        },
+        |window, cx| {
+            let shell = cx.new(shell::Shell::new);
+            shell.update(cx, |shell, cx| shell.watch_window(window, cx));
+            tray::attach(&shell, cx);
+            cx.new(|cx| Root::new(shell, window, cx))
+        },
+    )
+    .expect("open window");
 }
 
 /// The application menu. Quit goes through `cx.quit()`, whose quit hook leaves a running

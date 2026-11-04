@@ -350,7 +350,7 @@ impl CallView {
             .into_any_element()
     }
 
-    fn leave(&mut self, cx: &mut Context<Self>) {
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
         if !self.ended() {
             self.phase = Phase::Leaving;
             self.camera = CameraState::Off;
