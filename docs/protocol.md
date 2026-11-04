@@ -132,6 +132,7 @@ Call history, `48:calllogs` (checked live 2026-11-03, read-only; the HARs have n
 - Response: `{teams[], chats[], users, metadata, conversationFolders, privateFeeds}`.
   - `teams[].channels[]` carries `displayName`, `isGeneral`, `channelType`, `isFavorite`, `isMuted` and `lastMessage`.
   - `chats[]` carries `title` (null for 1:1 and untitled chats), `chatType` (`chat`/`meeting`), `isOneOnOne`, `isRead`, `hidden`, `members[{mri, role}]`, `lastMessage` and `consumptionHorizon`.
+  - Meeting chats (`chatType: meeting`) also carry `meetingInformation{meetingJoinUrl, endTime, location, isCancelled, iCalUid, exchangeId, …}` (verified 2026-11-04, 124 meeting chats); the app's meeting chat Join opens `meetingJoinUrl`. No field says whether the meeting is in progress.
 - Many fields can be explicit `null`: `isMuted`, and every field of an empty `lastMessage`.
 
 ## History (chatsvc)

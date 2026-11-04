@@ -1,5 +1,7 @@
 //! Calendar tab: day / work week / week grid, like the Teams calendar.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration as Days, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Timelike};
@@ -21,6 +23,8 @@ const FIRST_VISIBLE_HOUR: f32 = 7.;
 /// Asks the shell to join the dev test meeting in the app (`call::dev_meeting`).
 pub struct JoinMeeting {
     pub title: SharedString,
+    /// What pressed Join (logged with every join).
+    pub source: String,
 }
 
 /// Asks the shell to open a conversation (the meeting chat).
@@ -362,7 +366,14 @@ impl CalendarView {
                         .gap_2()
                         .when(join_here, |d| {
                             let title = SharedString::from(e.subject.clone());
-                            d.child(button("cal-join-here", "Join", true).on_click(cx.listener(move |_, _, _, cx| cx.emit(JoinMeeting { title: title.clone() }))))
+                            let hovered = Rc::new(Cell::new(false));
+                            let over = hovered.clone();
+                            d.child(button("cal-join-here", "Join", true).on_hover(move |h, _, _| over.set(*h)).on_click(cx.listener(
+                                move |_, event, _, cx| match crate::call::join_activation(event, hovered.get()) {
+                                    Some(how) => cx.emit(JoinMeeting { title: title.clone(), source: format!("calendar Join, {how}") }),
+                                    None => log::warn!("call: calendar Join ignored: a click without the pointer over the button"),
+                                },
+                            )))
                         })
                         .children(join.filter(|_| !join_here).map(|url| {
                             button("cal-join", "Join (browser)", true).on_click(move |_, _, cx| cx.open_url(&url))

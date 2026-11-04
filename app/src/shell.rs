@@ -388,7 +388,16 @@ impl Shell {
         cx.notify();
     }
 
-    fn join_dev_meeting(&mut self, title: SharedString, cx: &mut Context<Self>) {
+    /// Every in-app join goes through here and logs what asked for it (`source`), with our own
+    /// frames of the call stack in debug builds.
+    fn join_dev_meeting(&mut self, title: SharedString, source: &str, cx: &mut Context<Self>) {
+        log::info!("call: join requested by {source}");
+        #[cfg(debug_assertions)]
+        {
+            let trace = std::backtrace::Backtrace::force_capture().to_string();
+            let frames: Vec<&str> = trace.lines().map(str::trim).filter(|l| l.contains("msteams::")).take(8).collect();
+            log::info!("call: join stack: {}", frames.join(" < "));
+        }
         match self.backend().and_then(|b| crate::call::dev_meeting(&b)) {
             Some(m) => self.start_call(CallTarget::Meeting(m), title, cx),
             None => self.notify_error("No dev test meeting (run probe call dev-meeting-restore)", cx),
@@ -494,7 +503,8 @@ impl Shell {
         self.state = State::Ready(backend);
         // Dev aid for screenshots without Accessibility access: real input events through gpui,
         // e.g. `MSTEAMS_DEBUG_CLICKS="wait:12;move:400,300;right:400,300;key:escape"` (points from the
-        // top-left of the content, under the 28 pt title bar; steps are 1.5 s apart after sign-in).
+        // top-left of the content, under the 28 pt title bar; steps are 1.5 s apart after sign-in;
+        // `press:x,y` clicks without moving the pointer there first).
         if let Ok(spec) = std::env::var("MSTEAMS_DEBUG_CLICKS") {
             let spec: &'static str = spec.leak(); // `Keystroke::parse` wants 'static; read once
             cx.spawn(async move |_, cx| {
@@ -513,6 +523,11 @@ impl Shell {
                                 gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button, position, click_count: 1, ..Default::default() }),
                             ]
                         }
+                        // Down and up with no pointer move, like gpui's accessibility press.
+                        ("press", Some(position)) => vec![
+                            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button: gpui::MouseButton::Left, position, click_count: 1, ..Default::default() }),
+                            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button: gpui::MouseButton::Left, position, click_count: 1, ..Default::default() }),
+                        ],
                         ("key", _) => gpui::Keystroke::parse(arg)
                             .map(|keystroke| vec![gpui::PlatformInput::KeyDown(gpui::KeyDownEvent { keystroke, is_held: false, prefer_character_input: false })])
                             .unwrap_or_default(),
@@ -577,7 +592,7 @@ impl Shell {
                 // `call:echo` (test call) or `call:dev` (the dev meeting); left after 60 s,
                 // so a killed screenshot instance never leaves a call behind.
                 if what == "dev" {
-                    self.join_dev_meeting("msteams-rework dev meeting".into(), cx);
+                    self.join_dev_meeting(crate::call::DEV_MEETING_TITLE.into(), "MSTEAMS_DEBUG_OPEN=call:dev", cx);
                 } else {
                     self.start_call(CallTarget::EchoTest, "Test call".into(), cx);
                 }
@@ -1343,7 +1358,7 @@ impl Shell {
                 shell.open(e.id.clone(), e.title.clone(), cx);
             })
             .detach();
-            cx.subscribe(&view, |shell, _, e: &JoinMeeting, cx| shell.join_dev_meeting(e.title.clone(), cx)).detach();
+            cx.subscribe(&view, |shell, _, e: &JoinMeeting, cx| shell.join_dev_meeting(e.title.clone(), &e.source, cx)).detach();
             self.calendar = Some(view);
         }
         self.calendar.clone()
@@ -1860,6 +1875,26 @@ impl Shell {
             .filter(|c| show_hidden || !c.hidden || c.is_one_on_one)
             .collect();
         recent.sort_by(|a, b| last_activity(b).cmp(last_activity(a)));
+        // The dev meeting (a Meet now without messages) is not in the CSA sidebar, so it is
+        // added on top of the recent chats while its file exists, to be joined from its chat.
+        let dev = self.backend().and_then(|b| crate::call::dev_meeting(&b)).map(|m| m.thread_id);
+        if let Some(id) = dev.filter(|id| !pinned.contains(id) && !recent.iter().any(|c| &c.id == id)) {
+            let name: SharedString = crate::call::DEV_MEETING_TITLE.into();
+            rows.push(ChatRow {
+                id,
+                title: name.clone(),
+                name,
+                preview: "Dev meeting".into(),
+                time: SharedString::default(),
+                unread: false,
+                muted: false,
+                partner: None,
+                favorite: false,
+                section: None,
+                kind: RowKind::Meeting,
+                picture: RowPicture::Initials,
+            });
+        }
         rows.extend(recent.into_iter().map(|c| chat_row(c, &data, me, false)));
         self.chats = rows;
         self.sections = sections;
@@ -2108,8 +2143,18 @@ impl Shell {
         self.show_settings = false;
         let members = self.members(&conv);
         let (active, is_channel) = (self.window_active, self.is_channel(&conv));
-        let view = cx.new(|cx| ConversationView::new(backend, conv, title, members, is_channel, active, cx));
+        let join_url = self.data.as_ref().and_then(|d| d.sidebar.chats.iter().find(|c| c.id == conv)).and_then(|c| {
+            c.meeting_information.as_ref().and_then(|m| m.meeting_join_url.clone())
+        });
+        let dev = crate::call::dev_meeting(&backend).map(|m| m.thread_id);
+        let join = crate::call::meeting_join(&conv, join_url.as_deref(), dev.as_deref());
+        let view = cx.new(|cx| {
+            let mut view = ConversationView::new(backend, conv, title, members, is_channel, active, cx);
+            view.set_join(join);
+            view
+        });
         cx.subscribe(&view, |shell, _, event: &OpenChatWith, cx| shell.open_chat_with(&event.0, cx)).detach();
+        cx.subscribe(&view, |shell, _, e: &JoinMeeting, cx| shell.join_dev_meeting(e.title.clone(), &e.source, cx)).detach();
         cx.subscribe(&view, |shell, _, _: &JumpMissed, cx| {
             shell.notify_info("Couldn't find that message in the history; showing the latest messages.", cx)
         })
@@ -2954,7 +2999,9 @@ impl Render for Shell {
                     },
                 )))
                 .when(self.status_menu_open, |d| d.child(self.render_status_menu(cx)))
-                .when_some(call_screen, |d, call| d.child(div().absolute().top_0().left_0().size_full().child(call)))
+                // Occluded: clicks on the call screen must not reach the chat under it (Leave sits
+                // over a meeting chat's Join).
+                .when_some(call_screen, |d, call| d.child(div().absolute().top_0().left_0().size_full().occlude().child(call)))
                 .into_any_element(),
         };
         let status_el = self.render_status(cx);

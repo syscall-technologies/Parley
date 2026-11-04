@@ -1,6 +1,8 @@
 //! Conversation pane: message history of one chat or channel, plus the composer.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,6 +23,8 @@ use teams_core::mt::Profile;
 use teams_core::richtext::{self, Display, ImagePreview};
 
 use crate::backend::{Action, Backend, VISIBLE_MESSAGES};
+use crate::calendar::JoinMeeting;
+use crate::call::MeetingJoin;
 use crate::composer::{Composer, Sent};
 use crate::emoji_picker::{EmojiPicker, Picked};
 use crate::settings::MessageLayout;
@@ -159,6 +163,8 @@ pub struct ConversationView {
     composer: Option<Entity<Composer>>,
     /// e.g. the other person's status in a 1:1 chat.
     subtitle: Option<SharedString>,
+    /// Meeting chats: the header's Join.
+    join: Option<MeetingJoin>,
     last_read: Option<String>,
     /// Our window is in front (read receipts wait until it is).
     window_active: bool,
@@ -200,6 +206,7 @@ pub struct ConversationView {
 
 impl EventEmitter<OpenChatWith> for ConversationView {}
 impl EventEmitter<JumpMissed> for ConversationView {}
+impl EventEmitter<JoinMeeting> for ConversationView {}
 
 impl ConversationView {
     pub fn new(
@@ -239,6 +246,7 @@ impl ConversationView {
             typing: None,
             composer: None,
             subtitle: None,
+            join: None,
             last_read: None,
             window_active,
             profile_card: None,
@@ -380,6 +388,10 @@ impl ConversationView {
             });
         })
         .detach();
+    }
+
+    pub fn set_join(&mut self, join: Option<MeetingJoin>) {
+        self.join = join;
     }
 
     pub fn set_subtitle(&mut self, subtitle: Option<SharedString>, cx: &mut Context<Self>) {
@@ -1812,6 +1824,27 @@ impl Render for ConversationView {
             .children(self.subtitle.clone().map(|s| div().flex_none().text_xs().text_color(theme.muted_foreground).child(s)))
             .children(self.typing.as_ref().map(|(t, _)| {
                 div().text_xs().italic().text_color(theme.muted_foreground).child(t.clone())
+            }))
+            .children(self.join.clone().map(|join| {
+                // Teams' purple Join with a camera icon, at the right of a meeting chat's header.
+                let button = Button::new("conv-join").primary().small().icon(Icon::empty().path("icons/video.svg")).label("Join");
+                let button = match join {
+                    MeetingJoin::InApp => {
+                        let title = self.title.clone();
+                        let hovered = Rc::new(Cell::new(false));
+                        let over = hovered.clone();
+                        button.on_hover(move |h, _, _| over.set(*h)).on_click(cx.listener(move |_, event, _, cx| {
+                            match crate::call::join_activation(event, hovered.get()) {
+                                Some(how) => cx.emit(JoinMeeting { title: title.clone(), source: format!("meeting chat Join, {how}") }),
+                                None => log::warn!("call: meeting chat Join ignored: a click without the pointer over the button"),
+                            }
+                        }))
+                    }
+                    MeetingJoin::Browser(url) => button
+                        .tooltip("In-app join for other meetings comes with video in")
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                };
+                div().ml_auto().flex_none().child(button)
             }));
         let error = self.error.clone().map(|e| div().px_6().py_1().text_xs().text_color(theme.danger).child(e));
         let notice = self.notice.clone().map(|n| div().px_6().py_1().text_xs().text_color(theme.muted_foreground).child(n));
