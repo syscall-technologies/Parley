@@ -1,6 +1,7 @@
 //! User preferences, stored in the local cache database.
 
 use serde::{Deserialize, Serialize};
+use teams_media::audio::Processing;
 use teams_media::share::{self, Quality};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,6 +22,9 @@ pub struct Settings {
     pub speaker_device: Option<String>,
     /// The camera by `AVCaptureDevice.uniqueID`; `None` = the system default.
     pub camera_device: Option<String>,
+    /// Call audio processing, both opt-in.
+    pub echo_cancellation: bool,
+    pub noise_suppression: bool,
     /// Screen sharing caps; `Auto` is what Teams sends (1080p, up to 30 fps).
     pub share_resolution: ShareResolution,
     pub share_frame_rate: ShareFrameRate,
@@ -28,11 +32,15 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { show_hidden_chats: false, theme: ThemePref::default(), show_resource_bar: true, notifications: true, notify_mentions_only: false, message_layout: MessageLayout::default(), mic_device: None, speaker_device: None, camera_device: None, share_resolution: ShareResolution::default(), share_frame_rate: ShareFrameRate::default() }
+        Self { show_hidden_chats: false, theme: ThemePref::default(), show_resource_bar: true, notifications: true, notify_mentions_only: false, message_layout: MessageLayout::default(), mic_device: None, speaker_device: None, camera_device: None, echo_cancellation: false, noise_suppression: false, share_resolution: ShareResolution::default(), share_frame_rate: ShareFrameRate::default() }
     }
 }
 
 impl Settings {
+    pub fn audio_processing(&self) -> Processing {
+        Processing { echo_cancellation: self.echo_cancellation, noise_suppression: self.noise_suppression }
+    }
+
     /// The caps the share pipeline uses (the bitrate ceiling follows from them).
     pub fn share_quality(&self) -> Quality {
         let max_size = match self.share_resolution {
@@ -164,5 +172,18 @@ mod tests {
         // Settings saved before these existed load with the defaults.
         let old: Settings = serde_json::from_str(r#"{"mic_device":null}"#).unwrap();
         assert_eq!((old.share_resolution, old.share_frame_rate), (ShareResolution::Auto, ShareFrameRate::Auto));
+    }
+
+    #[test]
+    fn audio_processing_is_opt_in_and_saved() {
+        // Off by default, and for settings saved before the toggles existed.
+        assert_eq!(Settings::default().audio_processing(), Processing::default());
+        let old: Settings = serde_json::from_str(r#"{"mic_device":null}"#).unwrap();
+        assert_eq!(old.audio_processing(), Processing::default());
+        let mut s = Settings { echo_cancellation: true, ..Settings::default() };
+        assert_eq!(s.audio_processing(), Processing { echo_cancellation: true, noise_suppression: false });
+        s.noise_suppression = true;
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.audio_processing(), Processing { echo_cancellation: true, noise_suppression: true });
     }
 }

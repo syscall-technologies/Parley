@@ -2,6 +2,8 @@
 //! Opus → speaker path. The device callbacks only mix to or from mono at the device's
 //! own rate (we never change a device's rate) and move samples through two queues; the
 //! media thread does the resampling, the codec and the jitter buffer every 20 ms.
+//! With echo cancellation on (and the mic in use) the devices are one macOS Voice
+//! Processing IO unit instead (`vpio`); noise suppression is RNNoise on the mic frames.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -71,16 +73,46 @@ pub enum Sink {
     Discard,
 }
 
+/// Opt-in voice processing; both can change during the call ([`Controls`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Processing {
+    pub echo_cancellation: bool,
+    pub noise_suppression: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioConfig {
     pub source: Source,
     pub sink: Sink,
+    pub processing: Processing,
 }
 
 impl Default for AudioConfig {
     fn default() -> Self {
-        Self { source: Source::Silence, sink: Sink::Discard }
+        Self { source: Source::Silence, sink: Sink::Discard, processing: Processing::default() }
     }
+}
+
+/// Which devices a call opens: Voice Processing IO (mic and speaker in one unit, so it can
+/// cancel what the speaker plays) only when echo cancellation is on and the mic is used.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Io {
+    Cpal,
+    Vpio,
+}
+
+/// Official Teams' virtual device. Voice Processing IO on it left coreaudiod unresponsive
+/// to new clients (2026-11-04), so it always gets the plain devices.
+const TEAMS_LOOPBACK: &str = "MSLoopbackDriverDevice";
+
+fn io_for(config: &AudioConfig, echo_cancellation: bool) -> Io {
+    let Source::Mic(mic) = &config.source else { return Io::Cpal };
+    let speaker = match &config.sink {
+        Sink::Speaker(id) => id.as_deref(),
+        Sink::Discard => None,
+    };
+    let loopback = [mic.as_deref(), speaker].into_iter().flatten().any(|id| id.contains(TEAMS_LOOPBACK));
+    if echo_cancellation && cfg!(target_os = "macos") && !loopback { Io::Vpio } else { Io::Cpal }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -95,12 +127,26 @@ pub struct AudioStats {
     /// The loudest 20 ms frame since the last stats, mic and received (RMS, 0..1).
     pub mic_peak: f32,
     pub rx_peak: f32,
+    /// The mic's mean level since the last stats (RMS over all frames, 0..1).
+    pub mic_mean: f32,
+    /// Whether the devices are a Voice Processing IO unit now.
+    pub echo_cancelling: bool,
 }
 
 /// What outside code can change or read while the call runs.
 #[derive(Default)]
 pub struct Controls {
     pub muted: AtomicBool,
+    /// Reopens the devices (Voice Processing IO or plain) on the next frame.
+    pub echo_cancellation: AtomicBool,
+    pub noise_suppression: AtomicBool,
+}
+
+impl Controls {
+    pub fn set_processing(&self, p: Processing) {
+        self.echo_cancellation.store(p.echo_cancellation, Ordering::Relaxed);
+        self.noise_suppression.store(p.noise_suppression, Ordering::Relaxed);
+    }
 }
 
 /// A linear resampler for one mono stream, fed in chunks of any size.
@@ -142,37 +188,99 @@ fn rms(frame: &[f32]) -> f32 {
 }
 
 /// One queue between a device callback and the media thread (mono, device rate).
-type Queue = Arc<Mutex<VecDeque<f32>>>;
+pub(crate) type Queue = Arc<Mutex<VecDeque<f32>>>;
 
-/// The open devices and the codec state; lives on the media thread.
-pub struct Pipeline {
-    source: Source,
-    controls: Arc<Controls>,
-    enc: opus::Encoder,
-    dec: opus::Decoder,
-    jitter: JitterBuffer,
-    /// Mic: device-rate mono from the callback, then 48 kHz waiting to be encoded.
+/// The mic callback's side: queues mono samples, keeping the newest 500 ms when nobody
+/// drains (media not connected yet).
+pub(crate) fn push_mic(q: &Queue, mono: impl Iterator<Item = f32>, rate: u32) {
+    let mut q = q.lock().unwrap();
+    q.extend(mono);
+    let excess = q.len().saturating_sub(rate as usize / 2);
+    q.drain(..excess);
+}
+
+/// The speaker callback's side: plays from the queue once it holds 40 ms, and primes
+/// again after an underrun.
+pub(crate) struct Speaker {
+    queue: Queue,
+    state: Arc<PlaybackState>,
+    prime: usize,
+    primed: bool,
+}
+
+impl Speaker {
+    pub(crate) fn new(rate: u32) -> (Self, Queue, Arc<PlaybackState>) {
+        let (queue, state) = (Queue::default(), Arc::new(PlaybackState::default()));
+        let speaker = Self { queue: queue.clone(), state: state.clone(), prime: rate as usize * PLAYBACK_PRIME_MS / 1000, primed: false };
+        (speaker, queue, state)
+    }
+
+    /// Fills interleaved `data` (the same sample on every channel).
+    pub(crate) fn fill(&mut self, data: &mut [f32], channels: usize) {
+        let mut q = self.queue.lock().unwrap();
+        self.primed = self.primed || q.len() >= self.prime;
+        for frame in data.chunks_mut(channels) {
+            let s = if self.primed { q.pop_front() } else { None };
+            if self.primed && s.is_none() {
+                self.primed = false;
+                self.state.underruns.fetch_add(1, Ordering::Relaxed);
+            }
+            frame.fill(s.unwrap_or(0.0));
+        }
+    }
+}
+
+/// The open devices; dropping them closes the devices.
+struct Devices {
+    /// Mic: device-rate mono from the callback, resampled to 48 kHz.
     capture: Option<(Queue, Resampler)>,
-    mic: Vec<f32>,
-    /// Decoded 48 kHz not yet played, then the speaker queue at the device rate.
-    decoded: Vec<f32>,
+    /// The speaker queue at the device rate.
     playback: Option<(Queue, Resampler, Arc<PlaybackState>)>,
-    tone_phase: f32,
-    talk_hold: u32,
-    pub stats: AudioStats,
+    /// The echo cancellation setting they were opened for (even if Voice Processing IO
+    /// failed and plain devices were opened instead).
+    echo_cancellation: bool,
+    vpio: bool,
     _streams: Vec<cpal::Stream>,
+    #[cfg(target_os = "macos")]
+    _vpio: Option<crate::vpio::Unit>,
 }
 
-#[derive(Default)]
-struct PlaybackState {
-    underruns: std::sync::atomic::AtomicU64,
-}
+impl Devices {
+    fn closed() -> Self {
+        Self {
+            capture: None,
+            playback: None,
+            echo_cancellation: false,
+            vpio: false,
+            _streams: Vec::new(),
+            #[cfg(target_os = "macos")]
+            _vpio: None,
+        }
+    }
 
-impl Pipeline {
-    /// Opens the devices. A device that fails to open is reported in the error list and
-    /// left out (the call goes on: silence instead of the mic, nothing on the speaker).
-    pub fn new(config: &AudioConfig, controls: Arc<Controls>) -> Result<(Self, Vec<String>), String> {
-        let mut errors = Vec::new();
+    /// A device that fails to open is reported in the error list and left out.
+    fn open(config: &AudioConfig, echo_cancellation: bool, errors: &mut Vec<String>) -> Self {
+        #[cfg(target_os = "macos")]
+        if io_for(config, echo_cancellation) == Io::Vpio {
+            let (Source::Mic(mic), speaker) = (&config.source, &config.sink) else { unreachable!() };
+            let speaker = match speaker {
+                Sink::Speaker(id) => Some(id.as_deref()),
+                Sink::Discard => None,
+            };
+            match crate::vpio::Unit::open(mic.as_deref(), speaker) {
+                Ok((unit, mic, speaker)) => {
+                    return Self {
+                        capture: Some((mic, Resampler::new(unit.rate, opus::RATE))),
+                        playback: speaker.map(|(q, st)| (q, Resampler::new(opus::RATE, unit.rate), st)),
+                        echo_cancellation,
+                        vpio: true,
+                        _vpio: Some(unit),
+                        ..Self::closed()
+                    };
+                }
+                Err(e) => errors.push(format!("echo cancellation: {e}")),
+            }
+        }
         let mut streams = Vec::new();
         let capture = match &config.source {
             Source::Mic(id) => match open_input(id.as_deref()) {
@@ -200,23 +308,103 @@ impl Pipeline {
             },
             Sink::Discard => None,
         };
-        let source = if matches!(config.source, Source::Mic(_)) && capture.is_none() { Source::Silence } else { config.source.clone() };
+        Self { capture, playback, echo_cancellation, _streams: streams, ..Self::closed() }
+    }
+}
+
+/// RNNoise (`nnnoiseless`) on 48 kHz mono, in its 10 ms frames.
+struct Denoiser {
+    state: Box<nnnoiseless::DenoiseState<'static>>,
+    buf: [f32; nnnoiseless::FRAME_SIZE],
+}
+
+impl Denoiser {
+    fn new() -> Self {
+        Self { state: nnnoiseless::DenoiseState::new(), buf: [0.0; nnnoiseless::FRAME_SIZE] }
+    }
+
+    /// In place; `frame` is a multiple of 10 ms. RNNoise works on the 16-bit scale.
+    fn process(&mut self, frame: &mut [f32]) {
+        for chunk in frame.chunks_exact_mut(nnnoiseless::FRAME_SIZE) {
+            chunk.iter_mut().for_each(|s| *s *= 32768.0);
+            self.state.process_frame(&mut self.buf, chunk);
+            for (s, d) in chunk.iter_mut().zip(self.buf) {
+                *s = d / 32768.0;
+            }
+        }
+    }
+}
+
+/// The open devices and the codec state; lives on the media thread.
+pub struct Pipeline {
+    config: AudioConfig,
+    source: Source,
+    controls: Arc<Controls>,
+    enc: opus::Encoder,
+    dec: opus::Decoder,
+    jitter: JitterBuffer,
+    devices: Devices,
+    /// 48 kHz mic samples waiting to be encoded.
+    mic: Vec<f32>,
+    /// Decoded 48 kHz not yet played.
+    decoded: Vec<f32>,
+    denoiser: Option<Denoiser>,
+    tone_phase: f32,
+    talk_hold: u32,
+    /// The mic's sum of squares and frame count since the last stats (for `mic_mean`).
+    mic_energy: (f64, u32),
+    pub stats: AudioStats,
+}
+
+#[derive(Default)]
+pub(crate) struct PlaybackState {
+    underruns: std::sync::atomic::AtomicU64,
+}
+
+impl Pipeline {
+    /// Opens the devices. A device that fails to open is reported in the error list and
+    /// left out (the call goes on: silence instead of the mic, nothing on the speaker).
+    /// The config's processing becomes the starting value of `controls`.
+    pub fn new(config: &AudioConfig, controls: Arc<Controls>) -> Result<(Self, Vec<String>), String> {
+        let mut errors = Vec::new();
+        controls.set_processing(config.processing);
+        let devices = Devices::open(config, config.processing.echo_cancellation, &mut errors);
+        let source = if matches!(config.source, Source::Mic(_)) && devices.capture.is_none() { Source::Silence } else { config.source.clone() };
         let pipeline = Self {
+            config: config.clone(),
             source,
             controls,
             enc: opus::Encoder::new()?,
             dec: opus::Decoder::new()?,
             jitter: JitterBuffer::new(JITTER_DEPTH, JITTER_MAX),
-            capture,
+            stats: AudioStats { echo_cancelling: devices.vpio, ..Default::default() },
+            devices,
             mic: Vec::new(),
             decoded: Vec::new(),
-            playback,
+            denoiser: None,
             tone_phase: 0.0,
             talk_hold: 0,
-            stats: AudioStats::default(),
-            _streams: streams,
+            mic_energy: (0.0, 0),
         };
         Ok((pipeline, errors))
+    }
+
+    /// Reopens the devices when echo cancellation was switched to a setting that needs
+    /// other ones (a short gap in the audio).
+    fn apply_echo_cancellation(&mut self) {
+        let wanted = self.controls.echo_cancellation.load(Ordering::Relaxed);
+        if io_for(&self.config, wanted) == io_for(&self.config, self.devices.echo_cancellation) {
+            return;
+        }
+        // The old devices close first: a Voice Processing IO unit and a plain one on the same
+        // mic would fight over it.
+        self.devices = Devices::closed();
+        let mut errors = Vec::new();
+        self.devices = Devices::open(&self.config, wanted, &mut errors);
+        errors.iter().for_each(|e| log::warn!("audio: {e}"));
+        self.stats.echo_cancelling = self.devices.vpio;
+        self.mic.clear();
+        log::info!("audio: echo cancellation {wanted}, voice processing {}", self.devices.vpio);
     }
 
     /// A received Opus packet (extended sequence number).
@@ -230,7 +418,8 @@ impl Pipeline {
         let mut frame = vec![0.0f32; FRAME_SAMPLES];
         match &self.source {
             Source::Mic(_) => {
-                if let Some((queue, rs)) = &mut self.capture {
+                self.apply_echo_cancellation();
+                if let Some((queue, rs)) = &mut self.devices.capture {
                     let raw: Vec<f32> = queue.lock().unwrap().drain(..).collect();
                     rs.process(&raw, &mut self.mic);
                 }
@@ -241,6 +430,11 @@ impl Pipeline {
                 // Keep at most 60 ms queued if the mic runs faster than our timer.
                 let excess = self.mic.len().saturating_sub(3 * FRAME_SAMPLES);
                 self.mic.drain(..excess);
+                if self.controls.noise_suppression.load(Ordering::Relaxed) {
+                    self.denoiser.get_or_insert_with(Denoiser::new).process(&mut frame);
+                } else {
+                    self.denoiser = None;
+                }
             }
             Source::Tone => {
                 for s in &mut frame {
@@ -255,6 +449,7 @@ impl Pipeline {
         }
         let level = rms(&frame);
         self.stats.mic_peak = self.stats.mic_peak.max(level);
+        self.mic_energy = (self.mic_energy.0 + (level * level) as f64, self.mic_energy.1 + 1);
         self.talk_hold = if level > TALK_LEVEL { TALK_HOLD_FRAMES } else { self.talk_hold.saturating_sub(1) };
         let packet = self.enc.encode(&frame).unwrap_or_else(|e| {
             log::warn!("{e}");
@@ -284,7 +479,7 @@ impl Pipeline {
         let frame: Vec<f32> = self.decoded.drain(..FRAME_SAMPLES).collect();
         self.stats.rx_peak = self.stats.rx_peak.max(rms(&frame));
         (self.stats.late, self.stats.overflow) = (self.jitter.stats.late, self.jitter.stats.overflow);
-        if let Some((queue, rs, state)) = &mut self.playback {
+        if let Some((queue, rs, state)) = &mut self.devices.playback {
             let mut out = Vec::with_capacity(FRAME_SAMPLES * 2);
             rs.process(&frame, &mut out);
             let mut q = queue.lock().unwrap();
@@ -298,8 +493,9 @@ impl Pipeline {
 
     /// The stats since the last call (peaks reset; counters are totals).
     pub fn take_stats(&mut self) -> AudioStats {
-        let s = self.stats;
-        (self.stats.mic_peak, self.stats.rx_peak) = (0.0, 0.0);
+        let mut s = self.stats;
+        s.mic_mean = (self.mic_energy.0 / self.mic_energy.1.max(1) as f64).sqrt() as f32;
+        (self.stats.mic_peak, self.stats.rx_peak, self.mic_energy) = (0.0, 0.0, (0.0, 0));
         s
     }
 }
@@ -318,17 +514,10 @@ fn open_input(id: Option<&str>) -> Result<(cpal::Stream, Queue, u32), String> {
     let (rate, channels) = (config.sample_rate, config.channels as usize);
     let queue: Queue = Arc::default();
     let q = queue.clone();
-    let max = rate as usize / 2;
     let stream = device
         .build_input_stream(
             config,
-            move |data: &[f32], _: &_| {
-                let mut q = q.lock().unwrap();
-                q.extend(data.chunks(channels).map(|c| c.iter().sum::<f32>() / channels as f32));
-                // Nobody draining (media not connected yet): keep the newest 500 ms.
-                let excess = q.len().saturating_sub(max);
-                q.drain(..excess);
-            },
+            move |data: &[f32], _: &_| push_mic(&q, data.chunks(channels).map(|c| c.iter().sum::<f32>() / channels as f32), rate),
             |e| log::warn!("microphone: {e}"),
             None,
         )
@@ -341,26 +530,11 @@ fn open_output(id: Option<&str>) -> Result<(cpal::Stream, Queue, u32, Arc<Playba
     let device = find(false, id)?;
     let config: cpal::StreamConfig = device.default_output_config().map_err(|e| e.to_string())?.into();
     let (rate, channels) = (config.sample_rate, config.channels as usize);
-    let queue: Queue = Arc::default();
-    let state = Arc::new(PlaybackState::default());
-    let (q, st) = (queue.clone(), state.clone());
-    let prime = rate as usize * PLAYBACK_PRIME_MS / 1000;
-    let mut primed = false;
+    let (mut speaker, queue, state) = Speaker::new(rate);
     let stream = device
         .build_output_stream(
             config,
-            move |data: &mut [f32], _: &_| {
-                let mut q = q.lock().unwrap();
-                primed = primed || q.len() >= prime;
-                for frame in data.chunks_mut(channels) {
-                    let s = if primed { q.pop_front() } else { None };
-                    if primed && s.is_none() {
-                        primed = false;
-                        st.underruns.fetch_add(1, Ordering::Relaxed);
-                    }
-                    frame.fill(s.unwrap_or(0.0));
-                }
-            },
+            move |data: &mut [f32], _: &_| speaker.fill(data, channels),
             |e| log::warn!("speaker: {e}"),
             None,
         )
@@ -401,9 +575,65 @@ mod tests {
     }
 
     #[test]
+    fn voice_processing_only_for_the_mic_with_echo_cancellation() {
+        let vpio = if cfg!(target_os = "macos") { Io::Vpio } else { Io::Cpal };
+        let config = |source, sink| AudioConfig { source, sink, ..Default::default() };
+        let mic = |id: Option<&str>| Source::Mic(id.map(str::to_string));
+        let speaker = |id: Option<&str>| Sink::Speaker(id.map(str::to_string));
+        assert_eq!(io_for(&config(mic(None), speaker(None)), true), vpio);
+        assert_eq!(io_for(&config(mic(Some("coreaudio:BuiltInMicrophoneDevice")), Sink::Discard), true), vpio);
+        assert_eq!(io_for(&config(mic(None), speaker(None)), false), Io::Cpal);
+        // Nothing to cancel from a test tone or silence: the plain devices.
+        assert_eq!(io_for(&config(Source::Tone, speaker(None)), true), Io::Cpal);
+        assert_eq!(io_for(&config(Source::Silence, speaker(None)), true), Io::Cpal);
+        // Never on official Teams' virtual device, mic or speaker.
+        let loopback = Some("coreaudio:MSLoopbackDriverDevice_UID");
+        assert_eq!(io_for(&config(mic(loopback), speaker(None)), true), Io::Cpal);
+        assert_eq!(io_for(&config(mic(None), speaker(loopback)), true), Io::Cpal);
+    }
+
+    #[test]
+    fn processing_starts_from_the_config_and_switches_live() {
+        let controls = Arc::new(Controls::default());
+        let processing = Processing { echo_cancellation: true, noise_suppression: true };
+        let config = AudioConfig { source: Source::Tone, sink: Sink::Discard, processing };
+        let (mut p, errors) = Pipeline::new(&config, controls.clone()).unwrap();
+        assert!(errors.is_empty());
+        assert!(controls.echo_cancellation.load(Ordering::Relaxed) && controls.noise_suppression.load(Ordering::Relaxed));
+        // A tone never goes through Voice Processing IO, whatever the switch says.
+        assert!(!p.take_stats().echo_cancelling);
+        controls.set_processing(Processing::default());
+        p.next_packet();
+        assert!(!p.take_stats().echo_cancelling);
+    }
+
+    #[test]
+    fn denoiser_attenuates_fan_like_noise() {
+        // Brown (low-passed white) noise, like a fan, at about -35 dBFS.
+        let (mut rng, mut acc) = (0x2545_f491u32, 0.0f32);
+        let mut noise: Vec<f32> = (0..96_000)
+            .map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                acc = acc * 0.98 + 0.2 * (rng as f32 / u32::MAX as f32 * 2.0 - 1.0);
+                0.03 * acc
+            })
+            .collect();
+        let before = rms(&noise[48_000..]);
+        let mut d = Denoiser::new();
+        for frame in noise.chunks_exact_mut(FRAME_SAMPLES) {
+            d.process(frame);
+        }
+        // After a second to adapt, at least 20 dB quieter.
+        let after = rms(&noise[48_000..]);
+        assert!(after < before / 10.0, "{before} -> {after}");
+    }
+
+    #[test]
     fn tone_is_encoded_and_mute_silences_it() {
         let controls = Arc::new(Controls::default());
-        let config = AudioConfig { source: Source::Tone, sink: Sink::Discard };
+        let config = AudioConfig { source: Source::Tone, sink: Sink::Discard, ..Default::default() };
         let (mut p, errors) = Pipeline::new(&config, controls.clone()).unwrap();
         assert!(errors.is_empty());
         let (packet, talking) = p.next_packet();

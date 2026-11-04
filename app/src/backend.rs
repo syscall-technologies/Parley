@@ -791,6 +791,7 @@ pub enum CallUpdate {
 
 enum CallCmd {
     Mute(bool),
+    Processing(teams_media::audio::Processing),
     #[cfg(target_os = "macos")]
     Share(Option<teams_media::screen::Source>),
     Camera(bool),
@@ -826,6 +827,11 @@ impl CallHandle {
 
     pub fn leave(&self) {
         let _ = self.cmd.send(CallCmd::Leave);
+    }
+
+    /// Echo cancellation and noise suppression, applied live.
+    pub fn set_processing(&self, p: teams_media::audio::Processing) {
+        let _ = self.cmd.send(CallCmd::Processing(p));
     }
 
     /// Share a display or window (`Some`), or stop sharing (`None`).
@@ -998,6 +1004,15 @@ async fn call_loop(
                         Ok(()) => log::info!("call: muted {muted}"),
                         Err(e) => log::warn!("call: mute: {e}"),
                     }
+                }
+                Some(CallCmd::Processing(p)) => {
+                    // Before media is up the config is not handed over yet.
+                    match (running.as_ref(), audio.as_mut()) {
+                        (Some(m), _) => m.set_processing(p),
+                        (None, Some(a)) => a.processing = p,
+                        (None, None) => {}
+                    }
+                    log::info!("call: audio processing {p:?}");
                 }
                 #[cfg(target_os = "macos")]
                 Some(CallCmd::Share(Some(source))) => {

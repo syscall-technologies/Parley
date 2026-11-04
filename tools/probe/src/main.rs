@@ -40,7 +40,10 @@
 //!                                 stream as Annex B (ffmpeg); --res/--fps as for `call meetnow`
 //!                                 audio: silence out by default; --tone sends a 440 Hz tone and decodes
 //!                                 the bot (nothing played); --audio sends the mic and plays to the speaker
+//!                                 (--audio with --aec / --ns: echo cancellation / noise suppression)
 //!     probe audio-devices         list input and output devices, play 1 s of silence on the default speaker
+//!     probe audio-bench [secs] [--play tone|noise|none] [--aec] [--ns] [--toggle] [--mic id] [--speaker id]
+//!                                 no call: plays through the call pipeline, prints the mic's level per second
 //!     probe sync               refresh sidebar (teams, channels, chats) + profiles into the cache
 //!     probe chats [n]          list cached chats, most recent first (* = unread)
 //!     probe history <n|id> [--older]   sync and print a conversation (n = index from `chats`)
@@ -180,10 +183,11 @@ fn main() {
         }),
         Some("call") if matches!(args.get(1).map(String::as_str), Some("meetnow" | "echo")) => {
             use teams_media::audio::{AudioConfig, Sink, Source};
+            let processing = processing(&args);
             let audio = if args.iter().any(|a| a == "--audio") {
-                AudioConfig { source: Source::Mic(None), sink: Sink::Speaker(None) }
+                AudioConfig { source: Source::Mic(None), sink: Sink::Speaker(None), processing }
             } else if args.iter().any(|a| a == "--tone") {
-                AudioConfig { source: Source::Tone, sink: Sink::Discard }
+                AudioConfig { source: Source::Tone, sink: Sink::Discard, processing }
             } else {
                 AudioConfig::default()
             };
@@ -220,6 +224,7 @@ fn main() {
             let dump = args.iter().position(|a| a == "--dump").and_then(|i| args.get(i + 1));
             share_bench(&args[1], secs, bitrate, share_quality(&args), args.iter().any(|a| a == "--ramp"), dump.map(String::as_str))
         }
+        Some("audio-bench") => audio_bench(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10u64), &args),
         Some("audio-devices") => {
             for (what, list) in [("input", teams_media::audio::input_devices()), ("output", teams_media::audio::output_devices())] {
                 for d in list {
@@ -228,7 +233,7 @@ fn main() {
             }
             // Opens the default speaker and plays 1 s of silence through the call pipeline.
             use teams_media::audio::{AudioConfig, Pipeline, Sink, Source};
-            let config = AudioConfig { source: Source::Silence, sink: Sink::Speaker(None) };
+            let config = AudioConfig { source: Source::Silence, sink: Sink::Speaker(None), ..Default::default() };
             Pipeline::new(&config, Default::default()).map_err(Error::Other).map(|(mut p, errors)| {
                 let start = Instant::now();
                 for i in 1..=50 {
@@ -1045,14 +1050,85 @@ fn video_stats(v: &[(String, teams_media::video::VideoStats)]) -> String {
     format!("video: {}", if lines.is_empty() { "nothing received".into() } else { lines.join(" | ") })
 }
 
+/// `--aec` / `--ns`: echo cancellation and noise suppression on.
+fn processing(args: &[String]) -> teams_media::audio::Processing {
+    teams_media::audio::Processing { echo_cancellation: args.iter().any(|a| a == "--aec"), noise_suppression: args.iter().any(|a| a == "--ns") }
+}
+
+fn dbfs(v: f32) -> String {
+    if v > 0.0 { format!("{:.0}", 20.0 * v.log10()) } else { "-inf".into() }
+}
+
+/// No call: plays `--play tone|noise|none` (-9 / -7 dBFS) through the call pipeline on the
+/// default speaker (or `--speaker <id>`) for `secs` and prints what the mic (or `--mic
+/// <id>`) sends each second (mean level). `--aec` / `--ns` as for calls; `--toggle` switches
+/// echo cancellation halfway.
+fn audio_bench(secs: u64, args: &[String]) -> Result<()> {
+    use teams_media::audio::{AudioConfig, Pipeline, Sink, Source};
+    let play = args.iter().position(|a| a == "--play").and_then(|i| args.get(i + 1)).map_or("tone", String::as_str);
+    let toggle = args.iter().any(|a| a == "--toggle");
+    let device = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+    if [device("--mic"), device("--speaker")].iter().flatten().any(|id| id.contains("MSLoopbackDriverDevice")) {
+        // It wedged coreaudiod once (2026-11-04); never again.
+        return Err(Error::Other("not on the Microsoft Teams Audio device".into()));
+    }
+    let config = AudioConfig { source: Source::Mic(device("--mic")), sink: Sink::Speaker(device("--speaker")), processing: processing(args) };
+    let controls = std::sync::Arc::new(teams_media::audio::Controls::default());
+    let (mut p, errors) = Pipeline::new(&config, controls.clone()).map_err(Error::Other)?;
+    println!("audio-bench: play {play}, {:?}, errors {errors:?}", config.processing);
+    let mut enc = teams_media::opus::Encoder::new().map_err(Error::Other)?;
+    let (mut phase, mut rng) = (0f32, 0x2545_f491u32);
+    let frames = secs * 50;
+    let mut levels = Vec::new();
+    let start = Instant::now();
+    for i in 0..frames {
+        if toggle && i == frames / 2 {
+            controls.echo_cancellation.store(!config.processing.echo_cancellation, std::sync::atomic::Ordering::Relaxed);
+        }
+        let frame: Vec<f32> = (0..teams_media::opus::FRAME_SAMPLES)
+            .map(|_| match play {
+                "tone" => {
+                    phase = (phase + 440.0 * std::f32::consts::TAU / 48_000.0) % std::f32::consts::TAU;
+                    0.5 * phase.sin()
+                }
+                // White noise, uniform: RMS = 0.8 / sqrt(3), about -7 dBFS.
+                "noise" => {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 17;
+                    rng ^= rng << 5;
+                    0.8 * (rng as f32 / u32::MAX as f32 * 2.0 - 1.0)
+                }
+                _ => 0.0,
+            })
+            .collect();
+        p.receive(i, &enc.encode(&frame).map_err(Error::Other)?);
+        p.playout();
+        p.next_packet();
+        if i % 50 == 49 {
+            let s = p.take_stats();
+            println!("  {:3} s: mic mean {:>4} dBFS, peak {:>4} dBFS, voice processing {}", (i + 1) / 50, dbfs(s.mic_mean), dbfs(s.mic_peak), s.echo_cancelling);
+            levels.push((s.mic_mean, s.echo_cancelling));
+        }
+        std::thread::sleep((start + std::time::Duration::from_millis(20 * (i + 1))).saturating_duration_since(Instant::now()));
+    }
+    // The first 2 s of each half (devices opening, echo canceller converging) are left out.
+    let half = if toggle { levels.len() / 2 } else { levels.len() };
+    for part in levels.chunks(half.max(1)) {
+        let rest: Vec<f32> = part.iter().skip(2).map(|l| l.0 * l.0).collect();
+        let mean = (rest.iter().sum::<f32>() / rest.len().max(1) as f32).sqrt();
+        println!("mean mic level after 2 s: {} dBFS (voice processing {})", dbfs(mean), part.last().is_some_and(|l| l.1));
+    }
+    Ok(())
+}
+
 /// One line of media counters; levels are the loudest 20 ms frame in dBFS (RMS).
 fn media_stats(s: &teams_media::Stats) -> String {
-    let db = |v: f32| if v > 0.0 { format!("{:.0}", 20.0 * v.log10()) } else { "-inf".into() };
+    let db = dbfs;
     let a = &s.audio;
     format!(
-        "media: udp in {} out {}, audio in {} ({} B) out {}, other rtp {} | decoded {} fec {} plc {} late {} overflow {} underruns {} | mic peak {} dBFS, rx peak {} dBFS",
+        "media: udp in {} out {}, audio in {} ({} B) out {}, other rtp {} | decoded {} fec {} plc {} late {} overflow {} underruns {} | mic peak {} mean {} dBFS{}, rx peak {} dBFS",
         s.udp_in, s.udp_out, s.audio_in, s.audio_in_bytes, s.audio_out, s.other_rtp_in,
-        a.decoded, a.fec, a.concealed, a.late, a.overflow, a.underruns, db(a.mic_peak), db(a.rx_peak)
+        a.decoded, a.fec, a.concealed, a.late, a.overflow, a.underruns, db(a.mic_peak), db(a.mic_mean), if a.echo_cancelling { " (aec)" } else { "" }, db(a.rx_peak)
     ) + &share_stats(&s.share) + &camera_stats(&s.camera)
 }
 
