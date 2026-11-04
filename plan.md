@@ -222,6 +222,7 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
 - Capture with ScreenCaptureKit: one window or display, downscaled on the GPU, at an adaptive 5–30 fps.
 - Encode with VideoToolbox hardware H.264, only sending frames that changed.
 - Verify: share a 4K or Retina screen for 60 s, measuring CPU, energy impact and RAM against official Teams sharing the same content. The numbers go in `progress.md`.
+- **Status (2026-11-04):** pipeline, signaling, probe and UI done (docs/calling.md §15). Offline 60 s benchmark done (2.5 % CPU / 17 MB static, 4.2 % / 18 MB moving at 28 fps). **Live verification against the MP and the in-call measurement are pending** (live calls paused while Boss was in a meeting). The official-Teams comparison and a true full-display run are Boss's deferred checks (`progress.md`).
 
 - [ ] **M13 Full meeting and calling parity**
 - Meeting features:
