@@ -764,6 +764,14 @@ Code: `crates/teams-media`: `mcp` (data channel framing and handshake, pure), `d
 - **No queues:** the decode queue holds 4 access units for all lines; when full, the line starts over at the next keyframe (PLI). Each line keeps only its latest frame; the UI is woken once per frame at most (a dirty flag), so a slow UI drops frames instead of piling them up.
 - **Only what is shown is decoded:** the call screen tells the decoder which lines it draws; hidden lines (and every line while the call screen is minimized) are depacketized and dropped; showing them again starts at a keyframe.
 
+**Verified live (2026-11-04, alone with our own endpoints and camout's synthetic camera in the dev meeting):**
+- Remote share (probe A, synthetic window, static): decoded 1640×1080, the right picture (luma dump), CSRC 212 = A's share `sourceId`, every access unit decoded.
+- Remote camera (camout's synthetic camera, probe B `--watch`): `sr` at 720p → decoded 640×360, then **1280×720 mid-stream** (new SPS → new decoder session), 775 frames in ~40 s (~19–20 fps), 0 lost, 0 PLI; the camera off in the roster → `sr` −1 → `sr_res ok`.
+- App (debug build, `MSTEAMS_DEBUG_OPEN=call:dev`): share on the stage with the camera in the strip (camera re-requested at 180p: 320×180 arrives), share stop → gallery, camera re-requested at 360p; 0 loss on both lines.
+- **CPU/RAM:** probe B (debug, unoptimized, whole process incl. Trouter/TLS/SRTP), one 720p camera at ~20 fps: 3.58 s user + 0.77 s sys over 55.5 s = **7.8 % of one core, 39 MB max RSS**. The app (debug) while showing a 1640×1080 share + a 180p camera: 30–58 % of a core, 271–278 MB RSS (the whole app; the window is re-rendered for every decoded frame, see progress.md). A release build was not measured (a rebuilt release binary stops on a Keychain prompt).
+- **Not yet seen:** a moving share at 1–2 Mbit/s forwarded (the MP's downlink budget starts at 360 kbit/s video); the official client as the remote (Boss's check); packet loss in practice (none occurred; the loss path is unit-tested).
+- **Talking rings:** the MP lists every source that sends audio packets as a CSRC, including continuous silence or a test tone, so with our test endpoints every tile rings. Real clients send DTX silence (no packets), which should keep the ring to actual talkers; not verified with a real talker.
+
 **Call screen:** a gallery of 16:9 tiles (the grid with the largest tiles for the stage), camera picture cropped to fill, avatar otherwise, name, mute and talking ring on every tile. Our other devices in the call get their own tile ("(other device)"). Someone sharing: the share on the main stage fitted at its aspect ratio ("X is presenting"), the first cameras that fit in a strip below (180p each). Subscriptions follow the layout: joins, leaves, camera or share start/stop and window size changes re-send only what changed.
 
 ## How to refetch the bundles (tooling, gitignored)

@@ -3026,6 +3026,9 @@ impl Render for Shell {
         });
         let main = match &self.state {
             State::SignedOut { busy, error } => self.render_signed_out(*busy, error.clone(), cx),
+            // The call screen covers it all: drawing only it keeps video frames (up to 30 a
+            // second per tile) from re-rendering the chat list and conversation under it.
+            State::Ready(_) if call_screen.is_some() => div().size_full().children(call_screen.clone()).into_any_element(),
             State::Ready(_) => div()
                 .relative()
                 .flex()

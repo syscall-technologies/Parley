@@ -845,6 +845,10 @@ async fn in_call(
                         }
                         if watch {
                             teams_core::calling::merge_roster(&mut video.roster, r);
+                            let eps: Vec<String> = video.roster.iter().flat_map(|p| &p.endpoints)
+                                .map(|e| format!("{}{} cam {:?} share {:?}", &e.id[..8.min(e.id.len())], if e.id == call.me.endpoint_id { " (us)" } else { "" }, e.video, e.share))
+                                .collect();
+                            log(format!("roster endpoints: {}", eps.join(", ")));
                             video.subscribe(session, call, running.as_ref(), log).await;
                         }
                     }
