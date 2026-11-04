@@ -44,3 +44,29 @@ Do the rename in one dedicated worker, at a quiet moment: no other worker runnin
 3. Boss: allow notifications again, and re-pin the app to the Dock.
 4. Repo, GitHub, Orca workspace and Santa moves (coordinator plus Boss).
 5. Optionally, after a few weeks, remove the migration code.
+
+## Name, tagline and description (Boss, 2026-11-04)
+
+The rename worker uses these for the README, the About screen, the splash line and `parley.rs`.
+
+- **Name:** Parley. This refers to "I invoke the right of parley!" in Pirates of the Caribbean. Never put "Teams" in the name (trademark: ArmCord was forced to rename to Legcord).
+- **Tagline:** *A fast, native client for Microsoft Teams.*
+- **Splash / About line:** *Invoke the right of parley.*
+- **Alternatives kept for later:**
+  - "Microsoft Teams, without the weight."
+  - "Talk to your mates, not your fans." (MATES is an anagram of TEAMS.)
+  - "Everything Teams does. A fraction of what Teams costs your Mac."
+- **Short description** (repo, store subtitle, website header):
+  > Parley is a native Microsoft Teams client written in Rust. Chat, channels, calendar, calls and meetings, with screen sharing that doesn't melt your laptop.
+- **Long description** (README / website intro):
+  > **Parley** is a fast, native client for Microsoft Teams, written in Rust.
+  >
+  > It speaks the same protocol as the official app: chats, channels, threads, reactions, files, Activity, calendar, presence, and now calls and meetings. It does all that without a browser engine underneath. It starts instantly, idles at a few percent CPU and uses a fraction of the memory. On macOS, screen sharing goes through ScreenCaptureKit and hardware video encoding, so presenting doesn't spin up your fans.
+  >
+  > Sign in with your normal work account, MFA included. Your session stays in the system Keychain.
+  >
+  > *The code is more what you'd call guidelines than actual rules.*
+  >
+  > Parley is an independent project, not affiliated with or endorsed by Microsoft. Microsoft Teams is a trademark of Microsoft Corporation.
+- **Keep the disclaimer** wherever the name appears publicly.
+- **After M12,** replace the generic claims with measured numbers, for example the CPU while screen sharing compared with official Teams.
