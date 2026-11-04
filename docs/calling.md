@@ -1,6 +1,6 @@
 # Calling and meetings: protocol notes (M8 recon)
 
-Status (2026-11-04): **signaling verified on the wire** from Boss's four captures: HTTP requests (§5d–5f), Trouter callbacks (§4, §5g), our offer and the MP's answer (§7). Still not seen: the calling Trouter **registration** values, the TRAP request and the data-channel (MCP) content. Sections still marked **[capture]** are static-only.
+Status (2026-11-04): **signaling verified on the wire** from Boss's four captures: HTTP requests (§5d–5f), Trouter callbacks (§4, §5g), our offer and the MP's answer (§7). The calling Trouter **registration** and **TRAP** come from the startup netlog (§4, §7 "ICE / TURN"). **M9: our own client signals a Meet now and the echo test call live** (§12); it is not in the roster until media connects. Still not seen: the data-channel (MCP) content. Sections still marked **[capture]** are static-only.
 
 Wire sources (2026-11-04, gitignored `captures/`, Chrome "sanitized" HARs: `Authorization` and `Cookie` headers are stripped, `X-Skypetoken` is kept):
 - `call-a-meetnow.har`: Meet now alone, mute/unmute, camera about 5 s, raise/lower hand, one reaction, leave.
@@ -9,6 +9,7 @@ Wire sources (2026-11-04, gitignored `captures/`, Chrome "sanitized" HARs: `Auth
 - `call-*-webrtc.txt`: `getUserMedia` only; `PeerConnections` is empty, so there is no remote SDP.
 - None of the HARs has a websocket entry, a registrar POST or a TRAP request: each HAR starts at the Meet now / test call click, after the app had loaded.
 - `call-d-netlog.json` (`chrome://net-export` with raw bytes): Meet now alone, camera on/off, mute, share a window, raise hand, reaction, leave. The Trouter websocket frames were decoded from the TLS plaintext. The sockets were already open when logging started, so there is still no registrar POST and no TRAP request.
+- `startup-netlog.json` (`chrome://net-export` with raw bytes, Teams startup, no call): the registrar POSTs of the chat and calling Trouter sockets, the ECS `MDN_TRAP` config and the TRAP `GET /trap/tokens`.
 - `call-d-rtcstats_dump.txt`: the PeerConnection config (`iceServers` without credentials), `createOffer`/`setLocalDescription` and the one `setRemoteDescription` (the answer after the client's `fromMsSdp`).
 
 Static sources (2026-11-03):
@@ -46,7 +47,7 @@ Everything marked **[capture]** or **still open** must be confirmed before M9 co
 | `callingS2S_*` (Broker, CallController, ConversationService, MediaController, PlatformMediaAgent, …) | `api.*.skype.com` | no: service-to-service |
 
 - Backends seen behind the flightproxy (the cluster changes per call): `conv-<dc>-NN-prod-aks.conv.skype.com/conv/<convId>` (conversation), `cc-<dc>-NN-prod-aks.cc.skype.com/cc/v1/{callHub,active,mcProxy}/<callId>/…` (call controller), `broker-<dc>-NN-prod-aks.broker.skype.com/api/v1/{subscribe,publish}/<uuid>` (broker). `<dc>` was `frce`, `euno` and `swce` for a Paris user.
-- The TURN credential endpoint (TRAP, `relayConfig.Service.tokenUrl`) is **not** in `regionGtms`. The host app pushes it in through `relayConfig`, from a chunk we did not fetch. **Still open:** no TRAP request in the captures (fetched before the HAR started, or from a worker).
+- The TURN credential endpoint (TRAP) is **not** in `regionGtms`. **Answered by the startup netlog:** it comes from the ECS config (`GET https://config.teams.microsoft.com/config/v1/Skype/1415_1.0.0.0?tenantId=…&aadUserId=…&userId=…`, key `MDN_TRAP`): `Service{url:"https://teams.cloud.microsoft/trap", tokenUrl:"https://teams.cloud.microsoft/trap/tokens", supportedTokenTypes:"skype AAD CAE"}`, `Relay.Turn{fqdns:["gateway-eu.az.relay.teams.cloud.microsoft"], realm:"rtcmedia", udpPort:3478, tcpPort:443, tlsPort:443}`, `Token{earlyRefreshMinutes:9720, earlyRefreshPercentage:4}`, `Http{connectionTimeout:30, requestTimeout:60}`. See §7 "ICE / TURN".
 - Call history: chat service `GET /v1/users/ME/conversations/48:calllogs/messages?view=msnp24Equivalent&pageSize=N` (verified live, see §8).
 
 ## 3. Headers and auth (P:38072–38135)
@@ -80,7 +81,14 @@ Content-Type: application/json
 ## 4. Trouter for calling
 
 - The socket and registrar are the ones we already run for chat (`crates/teams-core/src/trouter.rs`, `docs/protocol.md` "Real-time"). The registrar body has the same shape: `clientDescription{appId, templateKey, platform, languageId, aesKey:"", platformUIVersion, productContext?}`, `registrationId`, `transports.TROUTER[{context, path:surl, ttl}]`. Unregister with `DELETE <registrar>/<registrationId>`.
-- **The calling registration values (`appId`, `templateKey`, `context`) are not in the fetched chunks. Still open:** no capture holds the registrar POST. Without the right registration, incoming-call pushes (eventId 107) will not reach us.
+- **Calling registration (startup netlog, confirmed):** the calling socket connects with `tc={"cv":"2026.40.01.1","ua":"SkypeSpaces","hr":"","v":"1415/26101515216"}` (the chat one with `"ua":"TeamsCDL"`), each with its own `epid` (= `registrationId`). About 0.2 s after `trouter.connected` it POSTs `https://teams.cloud.microsoft/registrar/prod/V2/registrations` (Bearer ic3 token; we use `X-Skypetoken`, accepted) → 202:
+  ```
+  {"clientDescription":{"appId":"SkypeSpacesWeb","aesKey":"","languageId":"en-US","platform":"chrome",
+     "templateKey":"SkypeSpacesWeb_2.6","platformUIVersion":"1415/26101515216"},
+   "registrationId":"<calling epid>","nodeId":"",
+   "transports":{"TROUTER":[{"context":"","path":"<calling surl>","ttl":3600}]}}
+  ```
+  The chat registration is the same with `TeamsCDLWebWorker` / `TeamsCDLWebWorker_2.7`. `context` is empty for both. Only these two registrations happen at startup. Without the calling one, incoming-call pushes (eventId 107) will not reach us. `crates/teams-core/src/calling.rs` `TROUTER` uses these values (verified live, §12).
 - **Corrected by capture d: the web client runs a second, calling-only Trouter connection.** The tab had three Trouter sockets:
   - `wss://pub-ent-<dc>-NN-t…/v4/c?…`, the chat one: `…/messaging` and `…/unifiedPresenceService` pushes.
   - `wss://go-eu.trouter.teams.microsoft.com/v4/c?…&dom=teams.cloud.microsoft`, the calling one: every `callAgent/…` callback and the root-path `evt` pushes.
@@ -422,7 +430,7 @@ Browser side (rtcstats, capture d):
 - `createDataChannel("main-channel", {ordered:true})`, 1 audio + 11 video transceivers, `setLocalDescription` (offer), then exactly **one** `setRemoteDescription` (answer) for the whole call. Camera and screenshare caused no renegotiation.
 - The browser did gather srflx, relay (via our TURN server), IPv6 and TCP-active candidates; none was signaled, and the offer kept only the first host candidate.
 
-Still missing: the data-channel (MCP) payloads (inside DTLS, not in any capture), the TRAP request and the calling registrar POST.
+Still missing: the data-channel (MCP) payloads (inside DTLS, not in any capture). The TRAP request and the calling registrar POST are now known (§4, "ICE / TURN").
 
 ### MS-SDP dialect (`toMsSdp` P:70498, reversed by `fromMsSdp`)
 - Every m-line is labelled `a=label:main-audio | main-video | applicationsharing-video | data`.
@@ -454,7 +462,12 @@ Still missing: the data-channel (MCP) payloads (inside DTLS, not in any capture)
   turns:<fqdn>:<tlsPort>
   ```
   with `username`/`credential` from **TRAP**.
-- TRAP is `GET <tokenUrl>` with `api-version: 2`, Bearer (AAD) or `X-Skypetoken`. The response is `{expires, tokens:[{realm:"rtcmedia", username, password}]}`, refreshed early. **TURN servers confirmed (capture d):** `turn:gateway-eu.az.relay.teams.cloud.microsoft:3478?transport=udp`, `turn:…:443?transport=tcp`, `turns:…:443`. **Still open:** the TRAP URL and the TTL. No TRAP request is in the captures. Since the offer carries only a host candidate, TURN only matters as a fallback: a relay candidate would reach the MP as peer-reflexive without signaling. That is an inference, not seen.
+- TRAP is `GET <tokenUrl>` with `api-version: 2`, Bearer (AAD) or `X-Skypetoken`. **TURN servers confirmed (capture d):** `turn:gateway-eu.az.relay.teams.cloud.microsoft:3478?transport=udp`, `turn:…:443?transport=tcp`, `turns:…:443`.
+- **TRAP confirmed (startup netlog, 1.6 s after the calling registration):** `GET https://teams.cloud.microsoft/trap/tokens` with headers `X-Skypetoken`, `api-version: 2`, `Accept: application/json, text/javascript` (no Bearer) → 200, `api-supported-versions: 1.0, 2.0`:
+  ```
+  {"tokens":[{"realm":"\"rtcmedia\"","username":"<base64, 56 chars>","password":"<base64, 28 chars>"}],"expires":604800}
+  ```
+  So the **TTL is 604800 s (7 days)**. Note the realm comes back with literal quotes (`"\"rtcmedia\""`), matching ECS `Relay.Turn.realm:"rtcmedia"`. ECS `Token.earlyRefreshMinutes: 9720` (6.75 days) means refreshing about 6 h before expiry. Since the offer carries only a host candidate, TURN only matters as a fallback: a relay candidate would reach the MP as peer-reflexive without signaling. That is an inference, not seen. Not yet called by us (M10).
 - **Server ICE-lite: no** (capture d). The MP answer has no `a=ice-lite` and offers relay-type candidates on UDP 3480 / TCP 3478 (§7, "The MP's answer"). The alternative Waimea path (off by default) builds a remote SDP with `a=ice-lite`, TCP-passive server candidates and a non-standard `a=sctp-init`.
 
 ### Security
@@ -531,11 +544,11 @@ M10 spike order:
 Sources: crates.io pages for `str0m`, `dimpl`, `is`, `rtc`, `webrtc`, `turn-client-proto`; github.com/algesten/str0m, github.com/webrtc-rs/rtc, webrtc.rs/blog/2026/01/31/async-friendly-webrtc-architecture.html, github.com/firezone/firezone (rust/), github.com/ystreet/turn-proto.
 
 ## 10. Open questions (status after the 2026-11-04 captures a–d)
-1. **Calling Trouter registration: partly answered.** Capture d shows that calling uses its **own** Trouter socket (`go-eu…/v4/c?…&dom=teams.cloud.microsoft`), which receives every `callAgent/…` callback and the `evt` 115/116 pushes (§4). The registrar body values (`appId`/`templateKey`/`context`) are **still open**: the socket predates the capture. Callbacks are path-routed, so for outgoing calls and joins our existing socket should do (inference). Incoming calls need the registration.
+1. **Calling Trouter registration: answered** (startup netlog, §4). Its own socket (`ua:"SkypeSpaces"`), registered as `appId:"SkypeSpacesWeb"`, `templateKey:"SkypeSpacesWeb_2.6"`, `context:""`, TTL 3600. Verified live by M9: on such a socket every `callAgent/…` callback of our calls arrives (§12).
 2. **Token: confirmed.** epconv, conv, cc and broker all accept `X-Skypetoken` (no 401, no retry) (§3).
 3. **Client header and body values: confirmed.** These are the exact `X-Microsoft-Skype-Client`, `endpointCapabilities: 73463`, `clientEndpointCapabilities: 114259690` and `endpointMetadata: {holographicCapabilities:3}` (§3, §6a). **Corrected:** there is no `applicationType`.
 4. **Meeting join URL: confirmed for Meet now.** MT `POST /beta/me/calendarEvents/privateMeeting/schedulingService/create` returns the `19:meeting_…` thread, the `meetup-join` link and `shortJoinUrl` (meetingCode + passcode). epconv with `groupChat.threadId` + `meetingInfo{tenantId, organizerId}` returns the `conversationController`, and the join is POSTed there (§5d). The `evt 115` push repeats `conversationController` + `groupContext` + `meetingInfo`. **Still open:** for an existing *scheduled* meeting we assume the same epconv call with the event's thread id and organizer, but it hasn't been seen.
-5. **TURN: hosts confirmed** (`gateway-eu.az.relay.teams.cloud.microsoft`, UDP 3478, TCP 443, TLS 443). **The TRAP URL and TTL are still open.** The offer carries no relay candidate, so TURN is only a fallback.
+5. **TURN: answered.** Hosts `gateway-eu.az.relay.teams.cloud.microsoft` (UDP 3478, TCP 443, TLS 443) from capture d and ECS `MDN_TRAP`; credentials from `GET https://teams.cloud.microsoft/trap/tokens` (`X-Skypetoken`, `api-version: 2`), **TTL 604800 s** (§7). The offer carries no relay candidate, so TURN is only a fallback.
 6. **Wire SDP: confirmed both ways** (§7). Ours has 13 m-lines and one host candidate. The MP's has no ICE-lite, relay-type candidates on UDP 3480 / tcp-pass 3478 with `MTURNID`, `setup:passive`, its own PT numbers, `x-source-streamid`, `x-plaza-msi-range` and `x-mediabw`.
 7. **Screenshare path: confirmed reinviteless** in captures b, c and d (one `setRemoteDescription` per call). It is `updateParticipantProperties{screenSharerAttributes}`, then `updateMediaDescriptions` with mid 11 `sendonly` and tag `<participantId>;ss_N` (§5f). The camera works the same way (mid 1, tag `v_1`, plus `applyChannelParameters`).
 8. **MCP JSON schemas: still open.** They travel inside DTLS/SCTP and are in no capture. They need our own client (M10) or a DevTools hook on `RTCDataChannel.send`/`onmessage`.
@@ -543,8 +556,10 @@ Sources: crates.io pages for `str0m`, `dimpl`, `is`, `rtc`, `webrtc`, `turn-clie
 10. **Acks and keepalive: confirmed.** `callAcceptanceAcknowledgement` is the Trouter **reply body**; there is no `mediaAnswer`/`mediaAcknowledgement` for a meeting join; `callKeepAliveInterval` is 2700 s (§5g).
 11. **1:1 call to a person:** probably epconv + `/add` like the test call. **Not verified.**
 
+12. **Roster without media: answered by M9 (live).** The server does not list us until media connects (§12). Moved to M10's verify.
+
 ### Next capture (only if needed)
-Only the registrar POST and TRAP are left. Both happen once at app start, so: open `chrome://net-export`, tick **Include raw bytes**, start logging, **then** load Teams in a fresh tab and wait until the chat list appears. Stop logging, save as `captures/startup-netlog.json`. No call is needed. The MCP content cannot be captured this way.
+The registrar POST and TRAP are answered by `startup-netlog.json`. Nothing else is needed for M9/M10 except the MCP content, which cannot be captured this way.
 
 ## 11. CAPTURE CHECKLIST (for Boss)
 
@@ -592,6 +607,35 @@ Only the registrar POST and TRAP are left. Both happen once at app start, so: op
 - the TRAP token URL
 - our MS-SDP offer and the MP's answer
 - `updateEndpointState` (mute), the screenshare renegotiation, and leave.
+
+## 12. M9: our own signaling, live (2026-11-04)
+Code: `crates/teams-core/src/calling.rs` (pure builders/parsers + async calls, unit-tested on capture-shaped payloads) and `probe call meetnow|echo [secs]`. Five live runs against Boss's tenant, all alone (one echo test call, four Meet now meetings with nobody invited), each ended by our `leave` (204) and the server's `call/end` `CallEndReasonLocalUserInitiated`.
+
+Observed sequence (`probe call meetnow 30`, times from start):
+```
+ 1.02 calling Trouter connected (ua SkypeSpaces) + registered (SkypeSpacesWeb_2.6) → 2xx
+      (2× trouter.message_loss right after connecting: harmless, nothing to resync)
+ 2.16 POST MT schedulingService/create                  → 201, 19:meeting_… thread, shortJoinUrl
+ 2.62 POST epconv (meeting, no SDP)                     → 201, conversationType scheduledMeeting, 29 links
+ 2.84 ⇐ conversation/conversationUpdate ×4 (by 3.3 s)
+ 2.89 POST conversationController (join + our offer)    → 200 after 0.27–0.50 s, roster {participants:{}}
+ 3.65 ⇐ call/acceptance (gzip): MP SDP answer, 13 m-lines, setup:passive, no ice-lite, relay candidates
+      UDP 3478 + tcp-pass 3478 (v4 and v6, MTURNID), callKeepAliveInterval 2700
+      ⇒ our Trouter reply 200 with callAcceptanceAcknowledgement (accepted: no retry, no error)
+ 5.14 POST links.updateEndpointState (seq 1, post-join)  → 200
+ 8.95 POST updateEndpointState {isMuted:true}            → 200
+12.95 POST updateEndpointState {isMuted:false}           → 200
+15.95 POST callAcceptance.links.callLeg {callParticipantUpdate:{}} (keepalive) → 200
+15.96 POST links.getAllParticipants {from}               → {"participants":[]}
+32.89 POST links.leave                                   → 204
+32.98 ⇐ call/end {code 0, CallEndReasonLocalUserInitiated}
+```
+- **Echo test call:** epconv with the offer → 201 `adHocMeeting`, 32 links; `POST links.addParticipantAndModality` (the `28:` echo bot) → 202, but only after **~8.8 s** (run 1 stamped callbacks at print time, so whether `call/acceptance` came before the 202 is not known; it was there when the POST returned). Mute, keepalive and leave as above.
+- **What the MP does without ICE:** nothing visible. It answers, never sends a packet to our host candidate (0 UDP packets; it couldn't reach a LAN address anyway), and **kept the media-less call for the full 120 s** run (the longest allowed) without `call/end`. No ICE timeout was observed within 2 minutes.
+- **Roster: we are not in it without media.** No `rosterUpdate` callback, no root `evt 115` (`ACTIVE_CALL_STARTED`), and `POST getAllParticipants` (`{from}` body; GET is 405) returns `{"participants":[]}`. In capture d the web client's first `rosterUpdate` and `evt 115` came about 1 s after `call/acceptance`, i.e. once ICE+DTLS connected. So **appearing in the roster needs media connectivity**; it moves to M10's verify. (The cc `activeModalities.call.links.participants` GET answers 401 "SEAL artifact validation exception", subCode 71005: it needs a token we don't have.)
+- The callbacks reach the calling socket we registered; the chat socket is not involved. The broker `subscribe` long-poll was kept running; it never carried a message.
+- **Not done by us:** the thread `PUT`s (topic, meeting, alerts), presence `InACall`, `updateEndpointMetadata`, `updateParticipantProperties` (aiVoiceConsent) that the web client sends after joining; joining real scheduled meetings; incoming calls.
+- Side effect: each Meet now run leaves a "msteams-rework probe" meeting chat in the chat list (as Meet now does in Teams).
 
 ## How to refetch the bundles (tooling, gitignored)
 1. Read the current `runtime-<hash>.js` URL from `https://teams.cloud.microsoft/v2/` (unauthenticated GET).

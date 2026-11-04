@@ -16,6 +16,8 @@
 //!     probe sections-selftest <conv> <conv>   create/rename/add/reorder/delete a throwaway section
 //!     probe nss-selftest <team> <channel>   set a channel to Feed, read back, restore
 //!     probe listen [secs]      print real-time Trouter events
+//!     probe call meetnow [secs]   create a Meet now (nobody invited), join it, toggle mute, leave
+//!     probe call echo [secs]      echo test call, hang up after secs (default 30, max 120)
 //!     probe sync               refresh sidebar (teams, channels, chats) + profiles into the cache
 //!     probe chats [n]          list cached chats, most recent first (* = unread)
 //!     probe history <n|id> [--older]   sync and print a conversation (n = index from `chats`)
@@ -153,6 +155,9 @@ fn main() {
             println!("restored: {:?}", n::get_channel(&session, &args[1], &args[2]).await?);
             Ok(())
         }),
+        Some("call") if matches!(args.get(1).map(String::as_str), Some("meetnow" | "echo")) => {
+            rt.block_on(call(&args[1], args.get(2).and_then(|s| s.parse().ok()).unwrap_or(30)))
+        }
         Some("listen") => rt.block_on(listen(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(60))),
         Some("chats") => chats(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(30)),
         Some("history") if args.len() >= 2 => rt.block_on(history(&args[1], args.get(2).is_some_and(|a| a == "--older"))),
@@ -510,4 +515,304 @@ async fn presence_cmd(set: Option<&str>) -> Result<()> {
         println!("{:?} / {}", u.presence.availability, u.presence.activity);
     }
     Ok(())
+}
+
+/// A live call with no media (M9): logs the signaling sequence with timings. Always leaves,
+/// also on errors, Ctrl-C and timeout.
+async fn call(kind: &str, secs: u64) -> Result<()> {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use teams_core::calling::{self, Call, Me, OfferParams};
+    use teams_core::trouter::{self, Event};
+
+    let secs = secs.clamp(5, 120);
+    let session = Arc::new(Session::restore(http_client())?);
+    let account = session.account().await;
+    let t = Instant::now();
+    let log = |what: String| println!("{:7.2}s {what}", t.elapsed().as_secs_f32());
+
+    // The calling Trouter socket, registered as SkypeSpacesWeb.
+    let (tx, mut raw) = tokio::sync::mpsc::unbounded_channel();
+    let epid = trouter::uuid_v4();
+    let trouter_task = tokio::spawn(trouter::run_as(session.clone(), epid.clone(), &calling::TROUTER, tx));
+    // Stamp events on arrival: the call loop is busy during its own POSTs.
+    let (stamped, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(ev) = raw.recv().await {
+            if stamped.send((t.elapsed().as_secs_f32(), ev)).is_err() {
+                break;
+            }
+        }
+    });
+    let surl = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match rx.recv().await {
+                Some((_, Event::Connected { surl })) => return Ok(surl),
+                Some((_, Event::SignedOut(e) | Event::Disconnected(e))) => return Err(Error::Other(e)),
+                Some(_) => {}
+                None => return Err(Error::Other("trouter stopped".into())),
+            }
+        }
+    })
+    .await
+    .map_err(|_| Error::Other("calling trouter: no connection in 20 s".into()))??;
+    log(format!("calling trouter connected + registered (SkypeSpacesWeb), surl host {}", surl.split('/').nth(2).unwrap_or("")));
+
+    let me = Me {
+        mri: format!("8:orgid:{}", account.oid),
+        display_name: account.name.clone(),
+        endpoint_id: trouter::uuid_v4(),
+        participant_id: trouter::uuid_v4(),
+    };
+    let mut call = Call::new(me, &surl);
+    let sock = tokio::net::UdpSocket::from_std({
+        let s = calling::host_candidate_socket().map_err(|e| Error::Other(e.to_string()))?;
+        s.set_nonblocking(true).map_err(|e| Error::Other(e.to_string()))?;
+        s
+    })
+    .map_err(|e| Error::Other(e.to_string()))?;
+    let local = sock.local_addr().map_err(|e| Error::Other(e.to_string()))?;
+    let offer = calling::offer_sdp(&OfferParams::new(local.ip(), local.port(), calling::dtls_fingerprint()?));
+    log(format!("offer: 13 m-lines, host candidate {local}, chain id {}", call.chain_id));
+
+    let result = tokio::select! {
+        r = run_call(kind, secs, &session, &account, &mut call, &offer, &mut rx, &sock, &log) => r,
+        _ = tokio::signal::ctrl_c() => Err(Error::Other("interrupted".into())),
+    };
+    if let Err(e) = &result {
+        log(format!("error: {e}"));
+    }
+    if call.conversation.is_some() {
+        match call.leave(&session).await {
+            Ok(()) => log("POST leave -> ok".into()),
+            Err(e) => log(format!("POST leave failed: {e}")),
+        }
+        // Drain the end callbacks (call/end, conversationEnd, evt 116).
+        let _ = tokio::time::timeout(Duration::from_secs(4), async {
+            while let Some((at, ev)) = rx.recv().await {
+                print_trouter_event(&mut call, at, ev);
+            }
+        })
+        .await;
+    }
+    trouter_task.abort();
+    if let Err(e) = trouter::unregister(&session, &epid).await {
+        log(format!("registrar DELETE failed: {e}"));
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_call(
+    kind: &str,
+    secs: u64,
+    session: &std::sync::Arc<Session>,
+    account: &teams_core::session::Account,
+    call: &mut teams_core::calling::Call,
+    offer: &str,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<(f32, teams_core::trouter::Event)>,
+    sock: &tokio::net::UdpSocket,
+    log: &impl Fn(String),
+) -> Result<()> {
+    use std::time::Duration;
+    use teams_core::calling::{self, MeetingRef};
+
+    match kind {
+        "meetnow" => {
+            let m = calling::create_meet_now(session, "msteams-rework probe").await?;
+            log(format!("MT schedulingService/create -> {} (code {})", m.thread_id, m.meeting_code));
+            let mref = MeetingRef {
+                thread_id: m.thread_id,
+                tenant_id: account.tenant.clone(),
+                organizer_id: account.oid.clone(),
+                meeting_code: Some(m.meeting_code),
+                passcode: Some(m.passcode),
+            };
+            call.open_meeting(session, &mref).await?;
+            let c = call.conversation.as_ref().unwrap();
+            log(format!("POST epconv -> {} conversation, {} links", c.conversation_type, c.links.len()));
+            let sent = Instant::now();
+            let roster = call.join_meeting(session, &mref, offer).await?;
+            log(format!("POST conversationController (join + offer) -> ok after {:.2} s, roster has {} participants",
+                sent.elapsed().as_secs_f32(), roster.len()));
+        }
+        _ => {
+            call.start_test_call(session, offer).await?;
+            let c = call.conversation.as_ref().unwrap();
+            log(format!("POST epconv (test call + offer) -> {} conversation, {} links", c.conversation_type, c.links.len()));
+            let sent = Instant::now();
+            call.add_echo_bot(session).await?;
+            log(format!("POST add (echo bot) -> ok after {:.2} s", sent.elapsed().as_secs_f32()));
+        }
+    }
+
+    // Keep the broker long-poll going like the web client.
+    let poll = call.conversation.as_ref().and_then(|c| c.link("subscribe")).map(|url| {
+        let (session, chain, mut url) = (session.clone(), call.chain_id.clone(), url.to_string());
+        tokio::spawn(async move {
+            loop {
+                match calling::subscribe(&session, &chain, &url).await {
+                    Ok(next) => url = next,
+                    Err(e) => {
+                        eprintln!("broker subscribe: {e}");
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                }
+            }
+        })
+    });
+    let result = in_call(secs, &session, call, rx, sock, log).await;
+    if let Some(p) = poll {
+        p.abort();
+    }
+    result
+}
+
+/// Until the deadline or the call ends: print callbacks, then mute, unmute and send one
+/// keepalive once the call is accepted.
+async fn in_call(
+    secs: u64,
+    session: &Session,
+    call: &mut teams_core::calling::Call,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<(f32, teams_core::trouter::Event)>,
+    sock: &tokio::net::UdpSocket,
+    log: &impl Fn(String),
+) -> Result<()> {
+    use std::time::Duration;
+    use teams_core::calling::CallEvent;
+
+    let deadline = tokio::time::sleep(Duration::from_secs(secs));
+    tokio::pin!(deadline);
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut accepted_at: Option<std::time::Instant> = None;
+    let mut step = 0;
+    let mut udp = [0u8; 2048];
+    let mut udp_packets = 0;
+    loop {
+        tokio::select! {
+            _ = &mut deadline => {
+                log(format!("{secs} s elapsed; {udp_packets} UDP packets reached our host candidate"));
+                return Ok(());
+            }
+            r = sock.recv_from(&mut udp) => if let Ok((n, from)) = r {
+                udp_packets += 1;
+                if udp_packets <= 3 {
+                    log(format!("UDP {n} bytes from {from} on our host candidate"));
+                }
+            },
+            ev = rx.recv() => match ev {
+                Some((at, ev)) => match print_trouter_event(call, at, ev) {
+                    Some(CallEvent::Accepted(_)) => {
+                        accepted_at.get_or_insert_with(std::time::Instant::now);
+                    }
+                    Some(CallEvent::Ended { .. }) => {
+                        log(format!("the server ended the call; {udp_packets} UDP packets reached our host candidate"));
+                        return Ok(());
+                    }
+                    _ => {}
+                },
+                None => return Err(teams_core::Error::Other("trouter stopped".into())),
+            },
+            _ = tick.tick() => {
+                let Some(at) = accepted_at else { continue };
+                let after = at.elapsed().as_secs();
+                // Post-join state, mute, unmute, one keepalive: like the web client, compressed.
+                let action = match (step, after) {
+                    (0, 1..) => Some(None),
+                    (1, 5..) => Some(Some(true)),
+                    (2, 9..) => Some(Some(false)),
+                    _ => None,
+                };
+                if let Some(muted) = action {
+                    step += 1;
+                    let what = match muted { None => "post-join state", Some(true) => "mute", Some(false) => "unmute" };
+                    match call.update_endpoint_state(session, muted).await {
+                        Ok(()) => log(format!("POST updateEndpointState ({what}) -> ok")),
+                        Err(e) => log(format!("POST updateEndpointState ({what}) failed: {e}")),
+                    }
+                } else if step == 3 && after >= 12 {
+                    step += 1;
+                    match call.keepalive(session).await {
+                        Ok(()) => log("POST callLeg keepalive -> ok".into()),
+                        Err(e) => log(format!("POST callLeg keepalive failed: {e}")),
+                    }
+                    // Who the server thinks is in the call (read-only).
+                    if let Some(url) = call.conversation.as_ref().and_then(|c| c.link("getAllParticipants")) {
+                        let body = serde_json::json!({"from": call.me.json()});
+                        match teams_core::calling::post(session, &call.chain_id, url, &body).await {
+                            Ok(v) => log(format!("POST getAllParticipants -> {:.800}", v.to_string())),
+                            Err(e) => log(format!("POST getAllParticipants failed: {e:.600}")),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Logs one event of the calling Trouter socket and applies it to the call.
+fn print_trouter_event(call: &mut teams_core::calling::Call, at: f32, ev: teams_core::trouter::Event) -> Option<teams_core::calling::CallEvent> {
+    let log = |what: String| println!("{at:7.2}s {what}");
+    use teams_core::calling::{self, CallEvent};
+    use teams_core::trouter::Event;
+    let push = match ev {
+        Event::Push(p) => {
+            // PROBE_CALL_DUMP=<dir>: keep every callback body for analysis (contains ids).
+            if let Ok(dir) = std::env::var("PROBE_CALL_DUMP") {
+                let name = p.path.split("/callAgent/").nth(1).unwrap_or("root").replace('/', "_");
+                let _ = std::fs::write(format!("{dir}/{at:07.2}-{name}.json"), serde_json::to_string_pretty(&p.body).unwrap_or_default());
+            }
+            p
+        }
+        other => {
+            log(format!("trouter: {other:?}"));
+            return None;
+        }
+    };
+    let Some(event) = call.on_callback(&push.path, &push.body) else {
+        match calling::parse_root_event(&push.body) {
+            Some((evt, payload)) => {
+                let mine = payload.get("correlationId").and_then(|v| v.as_str()) == Some(call.chain_id.as_str());
+                log(format!("<= evt {evt} ({}){}", match evt { 115 => "ACTIVE_CALL_STARTED", 116 => "NO_ACTIVE_CALLS", _ => "?" },
+                    if mine { ", this call" } else { "" }));
+            }
+            None => log(format!("<= push {}", push.path)),
+        }
+        return None;
+    };
+    match &event {
+        CallEvent::Accepted(a) => {
+            let setup = a.answer_sdp.lines().find(|l| l.starts_with("a=setup:")).unwrap_or("");
+            log(format!(
+                "<= call/acceptance (acked in the reply): keepalive {} s, {} m-lines, {setup}, ice-lite {}, MP {}",
+                a.keepalive_secs,
+                a.answer_sdp.matches("\nm=").count(),
+                a.answer_sdp.contains("a=ice-lite"),
+                a.media_processor.split('/').nth(2).unwrap_or("?"),
+            ));
+            for c in calling::sdp_candidates(&a.answer_sdp) {
+                log(format!("     MP candidate {c}"));
+            }
+        }
+        CallEvent::Roster(ps) => {
+            log(format!("<= rosterUpdate: {} participants", ps.len()));
+            for p in ps {
+                let eps: Vec<String> = p
+                    .endpoints
+                    .iter()
+                    .map(|e| {
+                        let mine = e.id == call.me.endpoint_id;
+                        format!("{}{}{}{}", &e.id[..8.min(e.id.len())], if mine { " (us)" } else { "" },
+                            if e.in_call { " in call" } else if e.in_lobby { " in lobby" } else { " gone" },
+                            e.muted.map(|m| if m { ", muted" } else { ", unmuted" }).unwrap_or(""))
+                    })
+                    .collect();
+                log(format!("     {} [{}] state={} endpoints: {}", p.name, p.mri, p.state, eps.join("; ")));
+            }
+        }
+        CallEvent::ConversationUpdate(c) => log(format!("<= conversationUpdate ({}, {} links)", c.conversation_type, c.links.len())),
+        CallEvent::Ended { code, phrase } => log(format!("<= end: code {code} {phrase}")),
+        CallEvent::Other(kind) => log(format!("<= {kind}")),
+    }
+    Some(event)
 }
