@@ -97,6 +97,9 @@ pub struct ShareStats {
     pub nacks: u64,
     pub remote_reports: bool,
     pub remote_lost: u64,
+    /// The MP's highest received sequence number (RR) for our SSRC, and our last one sent.
+    pub remote_seq: u64,
+    pub last_seq: u64,
     pub rtt_ms: u32,
     pub twcc_bps: u64,
     pub remb_bps: u64,
@@ -259,6 +262,8 @@ impl Media {
         let mut next_stats = Instant::now() + STATS_EVERY;
         let mut remote = None;
         let (mut seq, mut ts) = (rand::random::<u16>() as u64, rand::random::<u32>());
+        // Mid 11's numbering outlives each share (one SSRC and SRTP context for the call).
+        let mut share_rtp = share::RtpClock::new(rand::random(), rand::random(), Instant::now());
         while !stop.load(Ordering::Relaxed) {
             let timeout = loop {
                 match self.rtc.poll_output() {
@@ -298,7 +303,8 @@ impl Media {
                         Event::MediaEgressStats(e) if e.mid == SHARE_MID.into() => {
                             stats.share.nacks = e.nacks;
                             stats.share.remote_reports |= e.remote.is_some();
-                            stats.share.remote_lost = e.remote.map(|r| r.packets_lost).unwrap_or(0);
+                            stats.share.remote_lost = e.remote.as_ref().map(|r| r.packets_lost).unwrap_or(0);
+                            stats.share.remote_seq = e.remote.as_ref().map(|r| *r.maximum_sequence_number).unwrap_or(0);
                             stats.share.rtt_ms = e.rtt.map(|d| d.as_millis() as u32).unwrap_or(0);
                         }
                         Event::RtpPacket(p) => {
@@ -355,10 +361,11 @@ impl Media {
                 }
                 // One encoded frame per drain, like the audio frame below.
                 if let Ok(frame) = sh.frames.try_recv() {
-                    let n = sh.send(&mut self.rtc, self.share_ssrc.0, &frame, now);
+                    let n = sh.send(&mut self.rtc, self.share_ssrc.0, &mut share_rtp, &frame, now);
                     stats.share.frames += 1;
                     stats.share.keyframes += frame.keyframe as u64;
                     stats.share.packets += n as u64;
+                    stats.share.last_seq = share_rtp.last_seq();
                     stats.share.bytes += frame.data.len() as u64;
                     continue;
                 }
@@ -440,31 +447,26 @@ enum ShareCmd {
     Stop,
 }
 
-/// One share on the media thread: the capture (macOS), its encoded frames, the adapter and
-/// our RTP state on mid 11.
+/// One share on the media thread: the capture (macOS), its encoded frames and the adapter.
 struct Sharing {
     #[cfg(target_os = "macos")]
     capture: screen::Capture,
     frames: Receiver<share::Encoded>,
     controls: Arc<share::Controls>,
     adapter: share::Adapter,
-    seq: u64,
-    ts_base: u32,
-    started: Instant,
 }
 
 impl Sharing {
     /// Packetizes one access unit onto our mid 11 stream; returns the packet count.
-    fn send(&mut self, rtc: &mut Rtc, ssrc: u32, frame: &share::Encoded, now: Instant) -> usize {
+    fn send(&mut self, rtc: &mut Rtc, ssrc: u32, rtp: &mut share::RtpClock, frame: &share::Encoded, now: Instant) -> usize {
         let nalus = h264::avcc_nalus(&frame.data);
         let payloads = h264::packetize(&nalus, VIDEO_MTU);
-        let ts = self.ts_base.wrapping_add((frame.at.saturating_duration_since(self.started).as_micros() * 9 / 100) as u32);
+        let ts = rtp.timestamp(frame.at);
         let mut api = rtc.direct_api();
         let Some(tx) = api.stream_tx(&Ssrc::from(ssrc)) else { return 0 };
         let n = payloads.len();
         for (i, p) in payloads.into_iter().enumerate() {
-            tx.write_rtp(RtpWrite::new(SHARE_PT.into(), self.seq.into(), ts, now, p).marker(i + 1 == n).nackable(true));
-            self.seq += 1;
+            tx.write_rtp(RtpWrite::new(SHARE_PT.into(), rtp.next_seq().into(), ts, now, p).marker(i + 1 == n).nackable(true));
         }
         n
     }
@@ -516,9 +518,6 @@ impl Running {
             frames,
             controls,
             adapter: share::Adapter::new(share::ceiling(size, quality.max_fps), quality.max_fps),
-            seq: rand::random::<u16>() as u64,
-            ts_base: rand::random(),
-            started: Instant::now(),
         };
         self.share.send(ShareCmd::Start(Box::new(sharing))).map_err(|_| "media stopped".to_string())?;
         Ok(size)
