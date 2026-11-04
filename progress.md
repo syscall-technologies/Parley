@@ -119,6 +119,25 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-04: video in: other participants' cameras and screen shares in the call screen
+What: we now receive, decode and show remote cameras and screen shares (docs/calling.md §16).
+- **Protocol (bundle + live):** the MP sends a source only after a **source request**. The web client sends it as MCP `sr` on the SCTP data channel; the HTTP forms (`applyChannelParameters`, legacy `controlVideoStreaming`) answer 2xx but nothing comes. We open the in-band channel `main-channel` (str0m SCTP client), `syn` → the MP's `ack` → `sr` per receive line (`sourceId` from the roster, `streamMsid` = our line's `x-source-streamid`, size in macroblocks) → `sr_res ok`; heartbeats; the HTTP form stays as a fallback when the handshake fails. Cameras take the first free line of mids 2–10, a share goes on mid 11; `sourceId -1` stops a line.
+- **Surprises found live:** the MP sends with **our offer's PTs** (H.264 102 / RTX 103, not its answer's 107/99; str0m dropped them until registered); video CSRC = the source's roster `sourceId`; the MP forwards only within its downlink budget (`bwe.video_bw`, 360 kbit/s at the start); our own other device's share is forwarded (the web client shows it too).
+- **Media:** `depacketize` (RFC 6184 single NAL/STAP-A/FU-A, reordering, 150 ms wait for a NACK repair, then drop + PLI + wait for an IDR), `decode` (VideoToolbox, one session per line, re-made on new SPS/PPS = resolution change; output IOSurface full-range NV12 that gpui's `surface()` draws with no copy), `video` (one decode thread, a 4-deep queue that resets to a keyframe when full, latest frame per line, at most one UI wake per frame, hidden lines not decoded), `speakers` (talking rings from the audio CSRCs), transport-cc feedback on.
+- **UI** (`app/src/video_tile.rs`, `call.rs`): a gallery of 16:9 tiles (camera or avatar, name, mute, talking ring); someone sharing → the share on the stage fitted to its aspect ratio + a camera strip; subscriptions follow the layout (sizes by tile count and height, like the web client); our other devices get their own tile; the minimized call screen decodes nothing.
+- **Probe:** `probe call meetnow --watch` (subscribe to every other endpoint, decode counters, `PROBE_VIDEO_DUMP=<dir>` saves the last frame as PGM).
+
+Verified live (dev meeting; only our own endpoints and camout's, each call under 2 min, always left):
+- Remote share (our probe A → probe B): 1640×1080 decoded, correct picture. Remote camera (camout's synthetic camera → probe B): 640×360 then 1280×720 mid-stream, ~19–20 fps, 0 loss; camera off → unsubscribed. App: share on stage + camera strip, then gallery with the camera tile (screenshots in the session scratchpad, not in the repo).
+- CPU/RAM: probe B (debug build) with one 720p camera: 7.8 % of a core, 39 MB RSS. The app (debug) with a 1080p share + a 180p camera: 30–58 % of a core, ~275 MB RSS.
+
+Not verified / gaps:
+- **App CPU:** every decoded frame re-renders the whole window, including the chat list and conversation under the call screen (the shell draws them under the call overlay). Proposed fix: render only the call screen while it is visible (shell.rs); not done. A release build was not measured (a rebuilt release binary waits on a Keychain prompt).
+- A moving share at 1–2 Mbit/s was not forwarded in a 20 s call (the MP's downlink budget starts at 360 kbit/s); whether it ramps up with time and our TWCC feedback is open.
+- Talking rings ring on every tile with our test endpoints (they send continuous tone/silence, which the MP lists as CSRCs); real clients with DTX are expected to ring only while talking. Not verified.
+- The official client as the remote (Boss's check from another device); real packet loss (unit-tested only); more than one camera at once; colour: gpui's NV12 shader uses BT.601, senders BT.709 (slight hue shift).
+- Merge with camout: `teams_core::video::next_sequence` should also number camout's `maxVideoSendCapabilities`; both touch `Media::start`, the RtpPacket branch and `MediaEvent`.
+
 ## 2026-11-04: macOS menu bar with Quit (⌘Q); Quit leaves a running call first
 
 Before this, the app had no menus, so the only way to quit was the Dock's right-click menu.

@@ -27,6 +27,9 @@
 //!                                 (M12), stop 12 s before leaving; --res/--fps raise the caps (default
 //!                                 1080p, 30 fps, like Teams); secs must come before them; --shares N
 //!                                 shares N times with an 8 s pause after each (stop → start cycles)
+//!     probe call meetnow [secs] --watch        also receive video (§16): subscribe to every other endpoint's
+//!                                 camera and share, print decode counters; PROBE_VIDEO_DUMP=<dir> saves the
+//!                                 last frame of each line as a luma PGM at the end (combine with --share)
 //!     probe call echo [secs] [--audio|--tone]      echo test call, hang up after secs (default 30, max 120)
 //!     probe share-bench <display|title> [secs] [--bitrate bps] [--ramp] [--dump file.h264] [--res ..] [--fps ..]
 //!                                 capture + encode + packetize locally, no network (M12 CPU/energy
@@ -200,6 +203,7 @@ fn main() {
                     file.display(), teams_core::calling::DEV_MEETING_TOPIC);
                 std::process::exit(1);
             }
+            WATCH.store(args.iter().any(|a| a == "--watch"), std::sync::atomic::Ordering::Relaxed);
             rt.block_on(call(&args[1], secs, audio, share.map(|s| (s, share_quality(&args), share_count(&args)))))
         }
         Some("call") if args.get(1).is_some_and(|a| a == "dev-meeting-restore") => {
@@ -592,6 +596,9 @@ async fn presence_cmd(set: Option<&str>) -> Result<()> {
 
 /// A live call (M9 signaling, M10 media: ICE + DTLS-SRTP, Opus silence out): logs the
 /// sequence with timings. Always leaves, also on errors, Ctrl-C and timeout.
+/// `call … --watch`: receive other endpoints' video.
+static WATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 async fn call(kind: &str, secs: u64, audio: teams_media::audio::AudioConfig, share: Option<(String, teams_media::share::Quality, u64)>) -> Result<()> {
     use std::sync::Arc;
     use std::time::Duration;
@@ -778,14 +785,26 @@ async fn in_call(
     let mut accepted_at: Option<std::time::Instant> = None;
     let mut step = 0;
     let (media_tx, mut media_rx) = tokio::sync::mpsc::unbounded_channel();
+    let watch = WATCH.load(std::sync::atomic::Ordering::Relaxed);
+    let mut video = Watch::default();
     loop {
         tokio::select! {
             _ = &mut deadline => {
                 log(format!("{secs} s elapsed"));
+                video.dump(log);
                 return Ok(());
             }
             Some(ev) = media_rx.recv() => log(match ev {
                 teams_media::MediaEvent::Stats(s) => media_stats(&s),
+                teams_media::MediaEvent::VideoStats(v) => video_stats(&v),
+                teams_media::MediaEvent::Talking(t) => format!("media: talking sources {t:?}"),
+                teams_media::MediaEvent::Mcp(ev) => {
+                    if matches!(ev, teams_media::mcp::McpEvent::Unavailable(_)) && !video.http {
+                        video.http = true;
+                        video.resend(session, call, log).await;
+                    }
+                    format!("media: MCP {ev:?}")
+                }
                 ev => format!("media: {ev:?}"),
             }),
             r = async { add.as_mut().unwrap().await }, if add.is_some() => {
@@ -799,9 +818,15 @@ async fn in_call(
                 Some((at, ev)) => match print_trouter_event(call, at, ev) {
                     Some(CallEvent::Accepted(a)) => {
                         accepted_at.get_or_insert_with(std::time::Instant::now);
-                        if let Some(m) = media.take() {
+                        if let Some(mut m) = media.take() {
                             let answer = teams_media::msdp::parse_answer(&a.answer_sdp).map_err(teams_core::Error::Other)?;
                             let tx = media_tx.clone();
+                            if watch {
+                                let frames = teams_media::video::VideoFrames::new(|| {});
+                                m = m.with_video(frames.clone());
+                                video.frames = Some(frames);
+                                video.stream_ids = answer.media.iter().filter_map(|l| Some((l.mid.clone(), l.stream_id?))).collect();
+                            }
                             *running = Some(m.start(&answer, audio.clone(), move |ev| {
                                 let _ = tx.send(ev);
                             }).map_err(teams_core::Error::Other)?);
@@ -812,9 +837,19 @@ async fn in_call(
                         log("the server ended the call".into());
                         return Ok(());
                     }
-                    Some(CallEvent::Roster(r)) if share.is_some() => {
-                        for p in r.iter().filter(|p| p.mri == call.me.mri) {
-                            log(format!("roster: we are {}sharing", if p.endpoints.iter().any(|e| e.sharing) { "" } else { "not " }));
+                    Some(CallEvent::Roster(r)) => {
+                        if share.is_some() {
+                            for p in r.iter().filter(|p| p.mri == call.me.mri) {
+                                log(format!("roster: we are {}sharing", if p.endpoints.iter().any(|e| e.sharing) { "" } else { "not " }));
+                            }
+                        }
+                        if watch {
+                            teams_core::calling::merge_roster(&mut video.roster, r);
+                            let eps: Vec<String> = video.roster.iter().flat_map(|p| &p.endpoints)
+                                .map(|e| format!("{}{} cam {:?} share {:?}", &e.id[..8.min(e.id.len())], if e.id == call.me.endpoint_id { " (us)" } else { "" }, e.video, e.share))
+                                .collect();
+                            log(format!("roster endpoints: {}", eps.join(", ")));
+                            video.subscribe(session, call, running.as_ref(), log).await;
                         }
                     }
                     _ => {}
@@ -882,6 +917,87 @@ async fn in_call(
             }
         }
     }
+}
+
+/// `--watch`: the roster, our subscriptions and the received frames.
+#[derive(Default)]
+struct Watch {
+    roster: Vec<teams_core::calling::Participant>,
+    subs: teams_core::video::Subscriptions,
+    frames: Option<std::sync::Arc<teams_media::video::VideoFrames>>,
+    stream_ids: std::collections::HashMap<String, u32>,
+    /// MCP failed: requests go over HTTP.
+    http: bool,
+}
+
+impl Watch {
+    /// Every other endpoint's camera (720p) and the first share (1080p), our own other
+    /// endpoints included (the remote in a test is often our own second endpoint).
+    async fn subscribe(&mut self, session: &Session, call: &teams_core::calling::Call, media: Option<&teams_media::Running>, log: &impl Fn(String)) {
+        use teams_core::video::{FS_720P, FS_1080P, Want};
+        if self.stream_ids.is_empty() {
+            return; // no answer yet; the next roster update subscribes
+        }
+        let others = || self.roster.iter().flat_map(|p| &p.endpoints).filter(|e| e.in_call && e.id != call.me.endpoint_id);
+        let cameras: Vec<Want> = others().filter_map(|e| Some(Want { source: e.video?, max_fs: FS_720P })).collect();
+        let share = others().find_map(|e| Some(Want { source: e.share?, max_fs: FS_1080P }));
+        let requests = self.subs.update(&cameras, share);
+        self.send(session, call, media, requests, log).await;
+        if let Some(f) = &self.frames {
+            f.set_visible(self.subs.lines().map(|(m, _)| m.to_string()));
+        }
+    }
+
+    /// MCP `sr` while it works, else (or with PROBE_SR=http) the HTTP form.
+    async fn send(&self, session: &Session, call: &teams_core::calling::Call, media: Option<&teams_media::Running>, requests: Vec<teams_core::video::Request>, log: &impl Fn(String)) {
+        let how = std::env::var("PROBE_SR").unwrap_or_default();
+        for r in requests {
+            let Some(&msid) = self.stream_ids.get(&r.mid) else { continue };
+            let sent = match (how.as_str(), media) {
+                ("", Some(m)) if !self.http => {
+                    m.send_mcp(teams_core::video::sr_message(&r, msid));
+                    Ok("(MCP sr)".into())
+                }
+                _ => teams_core::video::send_request(session, call, &r, msid).await.map(|v| v.to_string()),
+            };
+            match sent {
+                Ok(v) => log(format!("video: mid {} <- source {:?} ({} MB/frame) -> {v:.300}", r.mid, r.source, r.max_fs)),
+                Err(e) => log(format!("video: request mid {} failed: {e:.400}", r.mid)),
+            }
+        }
+    }
+
+    async fn resend(&self, session: &Session, call: &teams_core::calling::Call, log: &impl Fn(String)) {
+        self.send(session, call, None, self.subs.all(), log).await;
+    }
+
+    /// `PROBE_VIDEO_DUMP=<dir>`: the last frame of each line as `mid<N>.pgm`.
+    fn dump(&self, log: &impl Fn(String)) {
+        let (Some(dir), Some(frames)) = (std::env::var_os("PROBE_VIDEO_DUMP"), &self.frames) else { return };
+        for (mid, slot) in frames.take() {
+            #[cfg(target_os = "macos")]
+            {
+                let path = std::path::Path::new(&dir).join(format!("mid{mid}.pgm"));
+                let r = std::fs::write(&path, slot.frame.luma_pgm());
+                log(format!("video: mid {mid} frame {:?} (csrc {:?}, {} decoded) -> {} {r:?}", slot.frame.size(), slot.csrc, slot.decoded, path.display()));
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (&dir, mid, slot);
+        }
+    }
+}
+
+fn video_stats(v: &[(String, teams_media::video::VideoStats)]) -> String {
+    let lines: Vec<String> = v
+        .iter()
+        .map(|(mid, s)| {
+            format!(
+                "mid {mid}: {} pkts, {} AUs, {} decoded {}x{}, lost {} skipped {} dropped {} PLI {}",
+                s.packets, s.frames, s.decoded, s.width, s.height, s.lost, s.skipped, s.dropped, s.keyframe_requests
+            )
+        })
+        .collect();
+    format!("video: {}", if lines.is_empty() { "nothing received".into() } else { lines.join(" | ") })
 }
 
 /// One line of media counters; levels are the loudest 20 ms frame in dBFS (RMS).
