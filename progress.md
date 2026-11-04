@@ -117,14 +117,15 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
-## 2026-11-04: M12 follow-up: screenshare colours and text sharpness
+## 2026-11-04: M12 follow-up: screenshare colours, text sharpness, resolution/frame-rate settings
 
-Boss saw our share from official Teams and his phone: "text a little bit blurry, colours a bit faded". Details and numbers: docs/calling.md §15 "Picture quality".
+Boss saw our share from official Teams and his phone: "text a little bit blurry, colours a bit faded". Then (added scope) Boss asked for optional Resolution and Frame rate settings up to 4K and 60 fps. Details and numbers: docs/calling.md §15 "Picture quality" and "Settings → Screen sharing".
 
 **Code:**
 - `screen`: SCK outputs **sRGB with the BT.709 matrix** (it gave the display's Display P3 before), and VideoToolbox writes BT.709 primaries/transfer/matrix into the SPS VUI. **Quality refresh:** once changed content has been still for 700 ms, or the bitrate has grown by half since the last keyframe, the last frame is re-encoded as a keyframe at the current bitrate (policy `share::refresh_due`, at most 20 % of the bitrate spent on such keyframes). `CaptureStats`/`ShareStats` count `refreshes`.
 - Probe: `share-bench … [--ramp] [--dump out.h264]` (start at the call's start target for 3 s; write Annex B for ffmpeg); the live share stats show `refresh N`. `tools/share-test-window.swift --large`: a borderless 2560×1440 pt window (a 5K display's pixels) parked off-screen (40 pt corner at the bottom left of the main display), for offline checks that do not cover the screen.
-- 1 new unit test (refresh policy). `cargo test --workspace`: 139 pass; `cargo build -p msteams`: no new warnings.
+- **Settings → Screen sharing:** Resolution (Auto / 1080p / 1440p / 4K-native) and Frame rate (Auto / 15 / 30 / 60), Teams-style dropdowns, saved in settings, used from the next call on (`Backend::start_call` takes the caps). Auto = 1080p, 30 fps, i.e. the policy above unchanged. `share::Quality`, `share::ceiling` (bitrate ceiling = 2.4 Mbit/s × pixels/1080p × fps/30, never below 2.4 Mbit/s; also the BWE maximum), `share::capped_fps` (the ladder relative to that ceiling, stretched to the cap). A red hint under the settings when they go past 1080p30. Probe: `--res 1080p|1440p|native --fps N` for `call meetnow --share` and `share-bench` (bench bitrate defaults to the ceiling). Screenshot (local, shows Boss's chat list): `target/tmp/sharequality-settings.png`; the section renders with Auto/Auto; the dropdowns and the hint were not clicked (that would change Boss's saved settings).
+- 4 new unit tests (refresh policy, ceiling, capped fps, settings → caps incl. old saved settings). `cargo test --workspace`: 142 pass; `cargo build -p msteams`: no new warnings.
 
 **Verified offline (decoding our own stream with ffmpeg):**
 - Colours: sRGB colour bars decoded back within a few levels (green (102,251,65) → (0,255,1); summed error over 8 bars 505 → 54); range limited as before; `ffprobe`: bt709 everywhere.
@@ -139,13 +140,19 @@ Boss saw our share from official Teams and his phone: "text a little bit blurry,
 | moving (60 Hz) | 5.6 % → 5.7 % | 5.6 → 5.7 | 17 MB → 17 MB | 2.3 Mbit/s, 28 fps (no refreshes) |
 
 **Live (1 probe run in the dev meeting, alone, 65 s, left: leave ok, `end` code 0; no new meeting, nobody invited):** static synthetic window. The target started at 173 kbit/s (TWCC 204), climbed to 2.4 Mbit/s in about 25 s; **3 quality refreshes** came as it climbed (at ≈ 586 kbit/s, 1.6 Mbit/s, 2.4 Mbit/s); 5 PLI/FIR at the start as before, 0 NACK, RR 0 lost, RTT 12 ms; the roster showed us sharing.
-**Not verified:** the picture on a receiver (no viewer in the run): Boss's check below.
+
+**Settings scope, measured:**
+- Offline (release `share-bench`, `--large --moving` 5K-pixel window, 60 s of `top`): 1080p30 4.5 % CPU (27 fps, 2.3 Mbit/s), **1440p60 5.6 %** (51 fps, 4.8 Mbit/s), **4K60 3.9 %** (43 fps, 7.3 Mbit/s; the window itself draws no faster), 4K60 static 0.4 %; RAM 12–18 MB. VideoToolbox encodes 4096×2304 at level 5.1.
+- Live (3 more probe runs in the dev meeting, alone, 77 s each, each left: leave ok, `end` code 0; 4 live runs in total for this task): **the MP accepts >1080p and >2.4 Mbit/s** (no clamp, no rejection): 1440p60 twice, 4K60 once, the estimate climbed to 6.2 / 9.5 Mbit/s and the target to 5.3 / 8 Mbit/s, RR 0 lost, RTT 10–15 ms, 5 PLI/FIR at the start only, 0 NACK. Whole probe, `ps` CPU time over 40 s of sharing: **1440p60 12.6 % of a core, 63 MB RSS; 4K60 13.6 %, 59 MB** (M12 1080p live: 8.6–9.3 %, 23 MB).
+- **Not verified:** >30 fps on the wire (the estimate stayed below the 60 fps rung, about 7.8 Mbit/s at 1440p60; 30 fps max live), and whether any receiver shows >1080p or >30 fps (no viewer; the answer's fmtp still says 720p/30 fps). Hence the hint, not a block.
+**Not verified:** the picture on a receiver (no viewer in the runs): Boss's check below.
 
 ### Boss's by-eye check (pending)
 1. Join the dev meeting ("msteams-rework dev meeting", join URL in `~/Library/Application Support/msteams-rework/dev-meeting.json`) from your phone and/or official Teams, camera and mic off.
 2. Share from us: `swift tools/share-test-window.swift &` then `cargo run --release -p probe -- call meetnow 90 --share "msteams share test"`; or the app: `cargo build --release -p msteams` (bundle as usual) and `MSTEAMS_DEBUG_OPEN=call:dev ./target/release/msteams.app/Contents/MacOS/msteams`, Share → a window or your screen.
 3. Expect: the colour bars saturated (pure yellow, cyan, green, magenta, red, blue; compare with the window itself), and text that sharpens visibly within about 10–25 s after the share starts (the refresh) and again about 1 s after scrolling stops.
-4. Result here: colours ☐ OK ☐ still faded; text ☐ sharp enough ☐ still blurry (if blurry on a 5K screen share: say so, the next step would be trying 2560×1440 with you watching on the phone).
+4. Result here: colours ☐ OK ☐ still faded; text ☐ sharp enough ☐ still blurry.
+5. Higher caps: the same with `--res 1440p --fps 60` (or Settings → Screen sharing → 1440p / 60 fps, then join): does the phone/Teams show the picture, sharper, smoother? Then `--res native`. Result: 1440p ☐ shown ☐ black/frozen; 4K ☐ shown ☐ black/frozen; 60 fps ☐ smoother ☐ no difference.
 
 ## 2026-11-04: dev meeting file restored to a stable location; no more accidental Meet now
 

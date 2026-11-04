@@ -328,7 +328,7 @@ impl Media {
             match share_cmds.try_recv() {
                 Ok(ShareCmd::Start(sh)) => {
                     // Probe up to the sharing ceiling; the estimate drives the encoder.
-                    self.rtc.bwe().set_bitrate(Bitrate::bps(share::MIN_BITRATE as u64), Bitrate::bps(share::MAX_BITRATE as u64));
+                    self.rtc.bwe().set_bitrate(Bitrate::bps(share::MIN_BITRATE as u64), Bitrate::bps(sh.adapter.max_bitrate() as u64));
                     stats.share = ShareStats { active: true, ..Default::default() };
                     sharing = Some(*sh);
                 }
@@ -500,22 +500,22 @@ pub struct Running {
 }
 
 impl Running {
-    /// Starts capturing and sending `source` on mid 11 and returns the encoded size. The
-    /// signaling (`Call::start_sharing`) follows once this succeeds.
+    /// Starts capturing and sending `source` on mid 11 within the `quality` caps and returns
+    /// the encoded size. The signaling (`Call::start_sharing`) follows once this succeeds.
     #[cfg(target_os = "macos")]
-    pub fn start_share(&self, source: &screen::Source) -> Result<(u32, u32), String> {
+    pub fn start_share(&self, source: &screen::Source, quality: share::Quality) -> Result<(u32, u32), String> {
         if !self.share_ok {
             return Err("the media processor did not accept H.264 on the sharing line".into());
         }
         let controls = Arc::new(share::Controls::default());
         let (tx, frames) = std::sync::mpsc::channel();
-        let capture = screen::Capture::start(source, controls.clone(), tx)?;
+        let capture = screen::Capture::start(source, quality.max_size, controls.clone(), tx)?;
         let size = capture.size;
         let sharing = Sharing {
             capture,
             frames,
             controls,
-            adapter: share::Adapter::new(share::MAX_BITRATE),
+            adapter: share::Adapter::new(share::ceiling(size, quality.max_fps), quality.max_fps),
             seq: rand::random::<u16>() as u64,
             ts_base: rand::random(),
             started: Instant::now(),

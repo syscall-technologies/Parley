@@ -1,5 +1,5 @@
 //! Screen sharing capture and encode on macOS (M12): ScreenCaptureKit captures one display
-//! or one window, scaled on the GPU to at most 1920×1080 in NV12 (sRGB, BT.709), and VideoToolbox encodes
+//! or one window, scaled on the GPU to at most 1920×1080 (or the user's cap) in NV12 (sRGB, BT.709), and VideoToolbox encodes
 //! it in hardware to H.264 Constrained Baseline (low-latency rate control, no B-frames).
 //! Only frames whose content changed are encoded (SCK marks unchanged display frames `idle`;
 //! window frames are compared, see [`same_pixels`]), plus a
@@ -46,8 +46,6 @@ use objc2_video_toolbox::{
 
 use crate::share::{self, Controls, Encoded};
 
-/// The top of Teams' sharing ladder (`getDisplayMedia` asks for at most 1920×1080).
-pub const MAX_SIZE: (u32, u32) = (1920, 1080);
 const TICK: Duration = Duration::from_millis(50);
 const MOTION_WINDOW: Duration = Duration::from_secs(2);
 const BLOCK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -587,7 +585,8 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn start(source: &Source, controls: Arc<Controls>, out: Sender<Encoded>) -> Result<Capture, String> {
+    /// Encodes at most `max_size` (see [`share::Quality`]), never upscaled.
+    pub fn start(source: &Source, max_size: (u32, u32), controls: Arc<Controls>, out: Sender<Encoded>) -> Result<Capture, String> {
         if !has_permission() {
             return Err("Screen Recording permission is not granted".into());
         }
@@ -595,7 +594,7 @@ impl Capture {
         let target = find(&content, source).ok_or_else(|| format!("{} is no longer available", source.title))?;
         let filter = filter(&content, &target);
         let (pw, ph) = pixel_size(&filter);
-        let (w, h) = share::fit(pw, ph, MAX_SIZE.0, MAX_SIZE.1);
+        let (w, h) = share::fit(pw, ph, max_size.0, max_size.1);
         let fps = controls.fps.load(Ordering::Relaxed);
         let bitrate = controls.bitrate.load(Ordering::Relaxed);
 
