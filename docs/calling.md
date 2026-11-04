@@ -794,7 +794,9 @@ Code: `crates/teams-media`: `camera` (pure: layer requests, rate, preview, synth
 
 **Self-preview:** every ~66 ms the capture writes a 320×180 BGRA copy, mirrored, into a slot the call screen polls; each frame is a new gpui `RenderImage` and the previous one is dropped from the GPU atlas.
 
-**Not done / open:** simulcast (we send one layer, so a 720p viewer and a 180p viewer both get the size of the largest request; the MP may then drop it for the small one; `max-streams 1` is what we announce); a data channel with MCP `vdclc` (videoin's `mcp.rs` would let us take requests the web client's way); `presence` while the camera is on; Linux/Windows capture. Real webcam: tried once in the app (FaceTime HD Camera opened, on 9 s, off, left), with no viewer, so nothing encoded; Boss to check the picture and the light.
+**After the merge with video in (2026-11-04 18:08 UTC, our app sending, our `probe --watch` viewing):** the app now opens the data channel (MCP ack: the MP *sends* `vdclc`), but our `syn` does not list `vdclc`, so the MP keeps sending the camera requests over the `call/controlVideoStreaming` callback (360p, then 720p, `max-br` up to 1106). The viewer decoded 1280×720 at about 27 fps, 898 frames, 0 lost; the frame's luma ran 255 → 0 across the bars, so the stream is not mirrored (only the self-preview is).
+
+**Not done / open:** simulcast (we send one layer, so a 720p viewer and a 180p viewer both get the size of the largest request; the MP may then drop it for the small one; `max-streams 1` is what we announce); taking requests as MCP `vdclc` (the data channel exists now; adding `vdclc` to our `syn` would move them there, untested); `presence` while the camera is on; Linux/Windows capture. Real webcam: tried once in the app (FaceTime HD Camera opened, on 9 s, off, left), with no viewer, so nothing encoded; Boss to check the picture and the light.
 
 ## How to refetch the bundles (tooling, gitignored)
 1. Read the current `runtime-<hash>.js` URL from `https://teams.cloud.microsoft/v2/` (unauthenticated GET).
