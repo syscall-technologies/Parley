@@ -33,8 +33,15 @@ pub enum Layout {
     Share { strip: usize, tile: (f32, f32) },
 }
 
-/// The gallery grid with the biggest 16:9 tiles for `n` people in `w` × `h`, or the share
-/// stage with as many strip tiles as fit across.
+/// A place on the stage: x, y, w, h from its top left.
+pub type Rect = (f32, f32, f32, f32);
+
+/// The stage's padding.
+pub const PAD: f32 = 16.;
+
+/// The gallery (Teams' grid: 2 side by side, then 2 × 2, 3 × 3 and so on, each tile the largest
+/// 16:9 that fits its cell) for `n` people in `w` × `h`, or the share stage with as many strip
+/// tiles as fit across.
 pub fn layout(n: usize, share: bool, w: f32, h: f32) -> Layout {
     if share {
         let tile_h = STRIP_H - GAP;
@@ -43,23 +50,34 @@ pub fn layout(n: usize, share: bool, w: f32, h: f32) -> Layout {
         return Layout::Share { strip: strip.min(n), tile: (tile_w, tile_h) };
     }
     let n = n.max(1);
-    let mut best = Layout::Gallery { cols: 1, rows: n, tile: (0., 0.) };
-    let mut best_area = 0.;
-    for cols in 1..=n {
-        let rows = n.div_ceil(cols);
-        let cell_w = (w - GAP * (cols - 1) as f32) / cols as f32;
-        let cell_h = (h - GAP * (rows - 1) as f32) / rows as f32;
-        if cell_w <= 0. || cell_h <= 0. {
-            continue;
-        }
-        // The largest 16:9 tile inside the cell.
-        let tile = if cell_w / cell_h > ASPECT { (cell_h * ASPECT, cell_h) } else { (cell_w, cell_w / ASPECT) };
-        if tile.0 * tile.1 > best_area {
-            best_area = tile.0 * tile.1;
-            best = Layout::Gallery { cols, rows, tile };
-        }
-    }
-    best
+    let cols = (n as f32).sqrt().ceil() as usize;
+    let rows = n.div_ceil(cols);
+    let cell_w = ((w - GAP * (cols - 1) as f32) / cols as f32).max(0.);
+    let cell_h = ((h - GAP * (rows - 1) as f32) / rows as f32).max(0.);
+    let tile = if cell_w / cell_h.max(1.) > ASPECT { (cell_h * ASPECT, cell_h) } else { (cell_w, cell_w / ASPECT) };
+    Layout::Gallery { cols, rows, tile }
+}
+
+/// Where the gallery's `n` tiles go in `w` × `h`, in order: the grid centred, a short last row
+/// centred too.
+pub fn gallery_rects(n: usize, cols: usize, tile: (f32, f32), w: f32, h: f32) -> Vec<Rect> {
+    let rows = n.div_ceil(cols.max(1));
+    let top = ((h - rows as f32 * (tile.1 + GAP) + GAP) / 2.).max(0.);
+    (0..n)
+        .map(|i| {
+            let (row, col) = (i / cols, i % cols);
+            let in_row = (n - row * cols).min(cols);
+            let left = ((w - in_row as f32 * (tile.0 + GAP) + GAP) / 2.).max(0.);
+            (left + col as f32 * (tile.0 + GAP), top + row as f32 * (tile.1 + GAP), tile.0, tile.1)
+        })
+        .collect()
+}
+
+/// Our own camera, floating in the bottom right corner of `w` × `h` (Teams' self view).
+pub fn self_rect(w: f32, h: f32) -> Rect {
+    let tw = (w * 0.2).clamp(160., 280.).min(w - 2. * PAD).max(0.);
+    let th = tw / ASPECT;
+    (w - PAD - tw, h - PAD - th, tw, th)
 }
 
 /// The people whose tile is on screen, in order: everyone in the gallery, the first `strip`
@@ -157,21 +175,62 @@ mod tests {
         Person { mri: name.into(), name: name.into(), muted: false, talking: false, camera, me }
     }
 
+    /// Every rect inside `w` × `h`, none overlapping, 16:9.
+    fn assert_fits(rects: &[Rect], w: f32, h: f32) {
+        for (i, r) in rects.iter().enumerate() {
+            assert!(r.0 >= 0. && r.1 >= 0. && r.0 + r.2 <= w + 0.01 && r.1 + r.3 <= h + 0.01, "{r:?} outside {w}×{h}");
+            assert!((r.2 / r.3 - ASPECT).abs() < 0.001, "{r:?} not 16:9");
+            for q in &rects[i + 1..] {
+                assert!(r.0 + r.2 <= q.0 + 0.01 || q.0 + q.2 <= r.0 + 0.01 || r.1 + r.3 <= q.1 + 0.01 || q.1 + q.3 <= r.1 + 0.01, "{r:?} overlaps {q:?}");
+            }
+        }
+    }
+
+    fn grid(n: usize, w: f32, h: f32) -> (usize, usize, Vec<Rect>) {
+        let Layout::Gallery { cols, rows, tile } = layout(n, false, w, h) else { panic!() };
+        let rects = gallery_rects(n, cols, tile, w, h);
+        assert_fits(&rects, w, h);
+        (cols, rows, rects)
+    }
+
     #[test]
-    fn gallery_picks_the_biggest_tiles() {
-        // One person: one tile, as big as 16:9 allows.
+    fn gallery_is_teams_grid_and_fits_the_stage() {
+        // One person: one tile, as big as 16:9 allows, centred.
         assert_eq!(layout(1, false, 1600., 900.), Layout::Gallery { cols: 1, rows: 1, tile: (1600., 900.) });
-        // Two on a wide stage: side by side.
-        let Layout::Gallery { cols, rows, .. } = layout(2, false, 1600., 600.) else { panic!() };
+        let (_, _, r) = grid(1, 1300., 900.);
+        assert_eq!(r, vec![(0., (900. - 1300. / ASPECT) / 2., 1300., 1300. / ASPECT)]);
+        // Two: side by side, also on a squarish stage (Boss's shot: two stacked full-width tiles
+        // ran over the header and the status bar).
+        let (cols, rows, r) = grid(2, 1270., 960.);
         assert_eq!((cols, rows), (2, 1));
-        // Two on a tall stage: stacked.
-        let Layout::Gallery { cols, rows, .. } = layout(2, false, 600., 1000.) else { panic!() };
-        assert_eq!((cols, rows), (1, 2));
-        // Five on 16:9: 3 × 2.
-        let Layout::Gallery { cols, rows, tile } = layout(5, false, 1600., 900.) else { panic!() };
-        assert_eq!((cols, rows), (3, 2));
-        assert!(tile.0 * 3. + GAP * 2. <= 1600.01 && tile.1 * 2. + GAP <= 900.01);
-        assert!((tile.0 / tile.1 - ASPECT).abs() < 0.001);
+        assert_eq!(r[0].1, r[1].1, "same row");
+        // Then 2 × 2, 3 × 3: 3 is 2 + 1 with the last one centred, 5 is 3 + 2.
+        assert_eq!(grid(3, 1600., 900.).0, 2);
+        let (_, _, r) = grid(3, 1600., 900.);
+        assert!((r[2].0 + r[2].2 / 2. - 800.).abs() < 0.01, "last row centred");
+        let shape = |n| {
+            let (cols, rows, _) = grid(n, 1600., 900.);
+            (cols, rows)
+        };
+        assert_eq!([shape(4), shape(5), shape(9), shape(10)], [(2, 2), (3, 2), (3, 3), (4, 3)]);
+        // Any window size, tiny and tall ones too (resize).
+        for n in 1..=12 {
+            for (w, h) in [(1600., 900.), (700., 1200.), (300., 200.), (1270., 960.), (2400., 500.)] {
+                grid(n, w, h);
+            }
+        }
+    }
+
+    #[test]
+    fn self_view_floats_in_the_corner() {
+        let (w, h) = (1270., 960.);
+        let r = self_rect(w, h);
+        assert_fits(&[r], w, h);
+        assert_eq!((r.0 + r.2, r.1 + r.3), (w - PAD, h - PAD), "bottom right, inside the padding");
+        assert_eq!(r.2, 254., "a fifth of the stage's width");
+        assert_eq!(self_rect(400., 300.).2, 160., "never smaller than 160");
+        assert_eq!(self_rect(3000., 2000.).2, 280., "nor larger than 280");
+        assert_fits(&[self_rect(150., 120.)], 150., 120.);
     }
 
     #[test]

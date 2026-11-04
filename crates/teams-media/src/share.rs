@@ -11,6 +11,9 @@ pub const START_BITRATE: u32 = 600_000;
 pub const MIN_BITRATE: u32 = 100_000;
 pub const MAX_BITRATE: u32 = 2_400_000;
 pub const MIN_FPS: u32 = 5;
+/// Until the MP's first request: a new viewer's budget starts at `video_bw` 360 kbit/s (the
+/// moving shares that started above it were not forwarded, live 2026-11-04).
+const FIRST_CAP: u32 = 150_000;
 /// The default frame-rate cap (Teams sends at most 30).
 pub const MAX_FPS: u32 = 30;
 /// The highest cap the settings offer.
@@ -127,6 +130,9 @@ pub struct Adapter {
     remb: Option<u64>,
     max_bitrate: u32,
     max_fps: u32,
+    /// The MP's caps (`call/controlVideoStreaming`), bitrate and frame rate: it forwards our
+    /// share only within its viewers' downlink budgets and drops a stream above them.
+    requested: (Option<u32>, Option<u32>),
     keyframe_wanted: bool,
     last_keyframe: Option<Instant>,
 }
@@ -135,7 +141,7 @@ impl Adapter {
     /// `max_bitrate` from [`ceiling`] (or the MP's lower cap), `max_fps` the user's cap.
     pub fn new(max_bitrate: u32, max_fps: u32) -> Self {
         let max_fps = max_fps.clamp(MIN_FPS, MAX_FPS_LIMIT);
-        Self { twcc: None, remb: None, max_bitrate: max_bitrate.max(MIN_BITRATE), max_fps, keyframe_wanted: true, last_keyframe: None }
+        Self { twcc: None, remb: None, max_bitrate: max_bitrate.max(MIN_BITRATE), max_fps, requested: (Some(FIRST_CAP), None), keyframe_wanted: true, last_keyframe: None }
     }
 
     pub fn max_bitrate(&self) -> u32 {
@@ -151,15 +157,28 @@ impl Adapter {
         self.remb = Some(bps);
     }
 
-    /// The lower of the two estimates, with headroom for audio and RTX.
+    /// The MP's request for our share: half its `max-br` (bit/s) and its `max-fps` cap ours
+    /// until the next request, `KeyFrame=1` asks for a keyframe. Half: `max-br` runs a quarter
+    /// above the viewer's budget (378 × 1200 for `video_bw` 360000); live (2026-11-04) a
+    /// moving share was forwarded in 3 of 7 runs at 0.3–0.5 × `max-br` and in none of 6 at
+    /// 0.6–1 ×, and once forwarded the MP raised `max-br` with the viewer's budget (to 3236:
+    /// 1.9 Mbit/s sent).
+    pub fn on_request(&mut self, max_br: Option<u32>, max_fps: Option<u32>, keyframe: bool) {
+        self.requested = (max_br.map(|b| b / 2), max_fps);
+        self.keyframe_wanted |= keyframe;
+    }
+
+    /// The lower of the two estimates, with headroom for audio and RTX, within the MP's caps.
     pub fn target(&self) -> Target {
         let estimate = match (self.twcc, self.remb) {
             (Some(a), Some(b)) => a.min(b),
             (Some(e), None) | (None, Some(e)) => e,
             (None, None) => START_BITRATE as u64,
         };
-        let bitrate = ((estimate * 85 / 100).min(u32::MAX as u64) as u32).clamp(MIN_BITRATE, self.max_bitrate);
-        Target { bitrate, fps: capped_fps(bitrate, self.max_bitrate, self.max_fps) }
+        let cap = self.requested.0.map_or(self.max_bitrate, |r| r.min(self.max_bitrate)).max(MIN_BITRATE);
+        let max_fps = self.requested.1.map_or(self.max_fps, |r| r.min(self.max_fps)).max(MIN_FPS);
+        let bitrate = ((estimate * 85 / 100).min(u32::MAX as u64) as u32).clamp(MIN_BITRATE, cap);
+        Target { bitrate, fps: capped_fps(bitrate, self.max_bitrate, max_fps) }
     }
 
     /// A PLI or FIR for our sharing stream.
@@ -279,6 +298,7 @@ mod tests {
     #[test]
     fn bitrate_follows_the_lower_estimate() {
         let mut a = Adapter::new(MAX_BITRATE, MAX_FPS);
+        a.on_request(None, None, false); // the MP asked, without caps
         assert_eq!(a.target(), Target { bitrate: 510_000, fps: 10 });
         a.on_twcc(2_000_000);
         assert_eq!(a.target(), Target { bitrate: 1_700_000, fps: 24 });
@@ -291,8 +311,32 @@ mod tests {
         assert_eq!(a.target(), Target { bitrate: MAX_BITRATE, fps: MAX_FPS });
         // The MP's own cap.
         let mut b = Adapter::new(1_000_000, MAX_FPS);
+        b.on_request(None, None, false);
         b.on_twcc(100_000_000);
         assert_eq!(b.target(), Target { bitrate: 1_000_000, fps: 15 });
+    }
+
+    #[test]
+    fn requests_cap_bitrate_and_frame_rate() {
+        // Live (2026-11-04): the MP asked our moving share for max-br 343 (×1200), 15 fps,
+        // while its viewer's budget was 360 kbit/s, and dropped the 2.3 Mbit/s we sent.
+        let t = Instant::now();
+        let mut a = Adapter::new(MAX_BITRATE, MAX_FPS);
+        a.on_twcc(100_000_000);
+        assert_eq!(a.target(), Target { bitrate: FIRST_CAP, fps: MIN_FPS }, "low until the MP asks");
+        assert!(a.take_keyframe(t));
+        a.on_request(Some(411_600), Some(15), false);
+        assert_eq!(a.target(), Target { bitrate: 205_800, fps: 5 });
+        assert!(!a.take_keyframe(t + KEYFRAME_GAP));
+        // Raised as the viewer's budget grows; a keyframe when asked.
+        a.on_request(Some(3_883_200), Some(15), true);
+        assert_eq!(a.target(), Target { bitrate: 1_941_600, fps: 12 });
+        assert!(a.take_keyframe(t + KEYFRAME_GAP));
+        // Never below our floor, and a request without caps lifts them.
+        a.on_request(Some(79_200), None, false);
+        assert_eq!(a.target().bitrate, MIN_BITRATE);
+        a.on_request(None, None, false);
+        assert_eq!(a.target(), Target { bitrate: MAX_BITRATE, fps: MAX_FPS });
     }
 
     #[test]
@@ -323,6 +367,7 @@ mod tests {
         let top = ceiling(SIZE_1440P, 60);
         assert_eq!([600_000, 2_400_000, 6_000_000, top].map(|b| capped_fps(b, top, 60)), [10, 20, 48, 60]);
         let mut a = Adapter::new(top, 60);
+        a.on_request(None, None, false);
         a.on_twcc(100_000_000);
         assert_eq!(a.target(), Target { bitrate: top, fps: 60 });
         // An MP cap below the default ceiling keeps the plain ladder.

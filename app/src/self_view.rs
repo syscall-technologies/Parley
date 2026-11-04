@@ -1,10 +1,10 @@
 //! Our camera in the call screen: the Camera button's on/off state and the self-preview tile,
 //! drawn from the captured frames (mirrored, like Teams), not from the network.
 
-use std::sync::Arc;
+use gpui::App;
+use teams_media::camera::PreviewSlot;
 
-use gpui::{App, RenderImage};
-use teams_media::camera::{Preview, PreviewSlot};
+use crate::video_tile::Frame;
 
 /// The Camera button. A press while it starts is ignored, so on/off requests never overlap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -42,46 +42,29 @@ impl CameraState {
     }
 }
 
-/// The newest preview frame as a gpui image. Each frame is a new `RenderImage`, so the last one
-/// is dropped from the GPU atlas by hand (gpui keeps raw images there until told: 230 KB per
-/// frame, 15 frames a second).
+/// The newest preview frame: the capture's full size, mirrored, in an IOSurface the call screen
+/// draws like a received frame (`video_tile::picture`), so nothing is uploaded or converted.
 #[derive(Default)]
 pub struct SelfView {
-    image: Option<Arc<RenderImage>>,
-    serial: u64,
+    frame: Option<Frame>,
 }
 
 impl SelfView {
     /// Takes a new frame from `slot`; true if the picture changed.
-    pub fn refresh(&mut self, slot: &PreviewSlot, cx: &mut App) -> bool {
-        let Some(p) = slot.lock().unwrap().take() else { return false };
-        if p.serial == self.serial {
-            return false;
-        }
-        self.serial = p.serial;
-        let Some(image) = render_image(p) else { return false };
-        if let Some(old) = self.image.replace(image) {
-            cx.drop_image(old, None);
-        }
+    pub fn refresh(&mut self, slot: &PreviewSlot, _cx: &mut App) -> bool {
+        let Some(frame) = slot.lock().unwrap().take() else { return false };
+        self.frame = Some(frame);
         true
     }
 
-    pub fn image(&self) -> Option<Arc<RenderImage>> {
-        self.image.clone()
+    pub fn frame(&self) -> Option<Frame> {
+        self.frame.clone()
     }
 
-    /// Camera off or call over: the picture goes, and out of the atlas.
-    pub fn clear(&mut self, cx: &mut App) {
-        if let Some(old) = self.image.take() {
-            cx.drop_image(old, None);
-        }
+    /// Camera off or call over: the picture goes (its buffer back to the capture's pool).
+    pub fn clear(&mut self, _cx: &mut App) {
+        self.frame = None;
     }
-}
-
-/// gpui's `RenderImage` holds BGRA, which is what the preview is.
-fn render_image(p: Preview) -> Option<Arc<RenderImage>> {
-    let buffer = image::RgbaImage::from_raw(p.width, p.height, p.bgra)?;
-    Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
 }
 
 #[cfg(test)]
@@ -115,21 +98,22 @@ mod tests {
         assert_eq!(s, CameraState::Off);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn preview_frames_replace_each_other_in_the_atlas() {
+    fn preview_frames_replace_each_other() {
         let app = gpui::TestAppContext::single();
         let slot = PreviewSlot::default();
         let mut view = SelfView::default();
-        let frame = |serial| Preview { width: 4, height: 2, bgra: vec![0x80; 32], serial };
-        *slot.lock().unwrap() = Some(frame(1));
+        *slot.lock().unwrap() = Frame::blank(4, 2);
         assert!(app.update(|cx| view.refresh(&slot, cx)));
-        let first = view.image().unwrap();
+        assert!(slot.lock().unwrap().is_none(), "taken, so the capture makes the next one");
+        let first = view.frame().unwrap();
         // Nothing new: no change.
         assert!(!app.update(|cx| view.refresh(&slot, cx)));
-        *slot.lock().unwrap() = Some(frame(2));
+        *slot.lock().unwrap() = Frame::blank(4, 2);
         assert!(app.update(|cx| view.refresh(&slot, cx)));
-        assert!(!Arc::ptr_eq(&first, &view.image().unwrap()));
+        assert!(!std::ptr::eq(&*first.0, &*view.frame().unwrap().0));
         app.update(|cx| view.clear(cx));
-        assert!(view.image().is_none());
+        assert!(view.frame().is_none());
     }
 }

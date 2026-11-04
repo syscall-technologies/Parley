@@ -119,6 +119,26 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-04: video polish: Teams grid and floating self view, cached call chrome, dominant-speaker rings, 1080p camera, share caps
+
+**What** (branch `videopolish`, after Boss's live test; details in `docs/calling.md` §18):
+- **Layout** (Boss's shot: two stacked full-width tiles over the call bar and under the status bar). The stage measures itself and places tiles absolutely: Teams' grid (2 side by side, 2 × 2, 3 × 3 …), 16:9, centred, clipped to the stage; window resizes re-lay it out. Our camera floats bottom-right (a fifth of the stage, 160–280 pt); alone we are the one tile; the share layout keeps the camera strip. `video_tile::{layout, gallery_rects, self_rect}`, unit-tested (inside the stage, no overlaps, 16:9, 1–12 tiles × 5 window shapes).
+- **CPU:** in this gpui a notify re-renders the view and all its ancestors; only cached siblings are reused. New `VideoStage` view (frames, self view, size, subscriptions) is the only thing frames and preview frames notify; the top bar and participants list are cached `Part` views of `CallView` (same code), redrawn on call changes only.
+- **Talking rings:** follow the MP's dominant speaker (MCP `dsh`, newest first) while that source is still in the audio CSRCs; CSRC-only without MCP. `speakers`, `mcp::take_dominant`, unit-tested.
+- **Camera (helper):** best capture format up to 1080p30 (`420f`), full-size mirrored IOSurface self view drawn with `surface()` (was 320×180 BGRA stretched ~4×), encode/request logging. Profile stays Constrained Baseline (the MP answers `42C02A`).
+- **Moving shares (helper):** the MP's `controlVideoStreaming` for our share went to the camera; requests are now routed by `sourceId`, the share starts ≤ 150 kbit/s, runs at half of `max-br`, re-forces dropped keyframes.
+- Dev aids: `MSTEAMS_DEBUG_CAMERA_ON=1` (camera on at connect), `MSTEAMS_DEBUG_CALL_AUDIO=silence`.
+
+**Verified live** (dev meeting, our endpoints only, every call < 2 min and left; screenshots in the session scratchpad):
+- App (debug): 1 remote camera = one big tile + our floating mirrored camera; 2 remotes side by side; a remote share on the stage with the strip and our camera at its corner; the top bar and status bar never covered.
+- Rings: app tone + silent probes → `dsh` `[840,201]`, only our ring; app silent + probe tone → `dsh` `[1266,840]`, only the probe's tile and list entry ring.
+- Camera (real FaceTime HD, helper): captured 1920×1080 at 30 fps; viewer decoded 1280×720 at ~27–29 fps, 0 lost; the MP ramped `max-br` to 1482 and we encoded up to 2 Mbit/s. Remote sharpness (mean |Laplacian|) the same before and after on a plain scene; the self view is clearly sharper.
+- Moving share: came through at ~1.9 Mbit/s (1640×1080, ~10 fps, 0 lost, B's `bwe` 0.6 → 12.5 Mbit/s) in **3 of ~11 runs** only.
+
+**Measured CPU (release, 1 remote synthetic camera + our synthetic camera):** first HEAD run 20.2 % of a core (main thread 446/2294 busy samples, `Window::draw` 336); back to back later under the same load HEAD 29.6 % (`Window::draw` 61) vs this branch 31.2 % (`Window::draw` 39–51) while decoding 1280×720 instead of 960×540. The window's drawing is now ~2 % of a core; the media thread (~10–12 %) and the display link dominate. The totals are noisy (other builds and agents ran) and the first run's heavy redraw did not reproduce, so the gain is shown by the profile, not by the total.
+
+**Not done / open:** why the MP forwards a moving share only sometimes (one request without `ssrc` then silence; ideas: `vdclc` in our `syn`, `ssbwe`, a smaller share); High profile (not negotiated); two real talkers and DTX'd clients for the rings; the official client as viewer (Boss's own devices don't see each other's cameras). Leftover: `target/before/` (5 GB build cache from the helper) can be deleted.
+
 ## 2026-11-04: camera out: our webcam on mid 1, Camera button, self-preview
 
 **What:** our camera in calls (branch `camout`). Signaling as captured (applyChannelParameters `maxVideoSendCapabilities` + updateMediaDescriptions mid 1 `sendrecv`/`main-video`, tag `v_N`; off = mid 1 `recvonly`); AVFoundation capture (NV12 720p, device from Settings → Devices → Camera) or `MSTEAMS_DEBUG_CAMERA=synthetic` (colour bars + moving box); VideoToolbox H.264 with the share's settings; one RTP clock for mid 1 per call; the call bar's Camera button (joins off) and a mirrored self-preview in our tile from the captured frames. Code: `teams-media` `camera.rs`, `webcam.rs`; `calling::Call::start_camera/stop_camera`, `control_video_streaming`; `app/src/self_view.rs`; `probe call meetnow --camera N`. Details: `docs/calling.md` §17, `docs/protocol.md`.

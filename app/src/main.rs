@@ -17,6 +17,7 @@ mod links;
 mod shell;
 mod stats;
 mod theme;
+mod video_stage;
 mod video_tile;
 
 use gpui::{App, AppContext, Bounds, KeyBinding, Menu, MenuItem, WindowBounds, WindowOptions, actions, px, size};

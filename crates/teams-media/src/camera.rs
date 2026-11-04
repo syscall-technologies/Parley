@@ -1,6 +1,6 @@
 //! Our camera (pure): the encoder's size, bitrate and frame rate from the MP's layer requests
-//! (`call/controlVideoStreaming`) and the bandwidth estimates, the mirrored self-preview, and
-//! the synthetic test pattern. Like the web client, nothing is encoded until the MP asks: it
+//! (`call/controlVideoStreaming`) and the bandwidth estimates, the capture format, and the
+//! synthetic test pattern. Like the web client, nothing is encoded until the MP asks: it
 //! asks once someone watches, for the size their tile needs (360p for two tiles), and drops
 //! frames larger than that. The capture and the encoder are in `webcam`; the media thread sends
 //! on mid 1. docs/calling.md §17.
@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use crate::share;
 
-/// What we capture and encode: the web client asks `getUserMedia` for exactly 1280×720 at
-/// 15–30 fps, and the MP answers H.264 Constrained Baseline up to 720p30 (`max-fs=3600`).
+/// The largest we encode, and the synthetic camera's size: the web client asks `getUserMedia`
+/// for exactly 1280×720 at 15–30 fps, and the MP answers H.264 Constrained Baseline up to
+/// 720p30 (`max-fs=3600`).
 pub const SIZE: (u32, u32) = (1280, 720);
 pub const MAX_FPS: u32 = 30;
 /// Below this the frame rate halves rather than the picture turning to blocks.
@@ -20,22 +21,33 @@ const LOW_BITRATE: u32 = 300_000;
 pub const MIN_BITRATE: u32 = 150_000;
 /// The MP's fmtp `max-br=2000` (kbit/s) on the video lines; WebRTC sends 720p30 at 1.5–2.5 Mbit/s.
 pub const MAX_BITRATE: u32 = 2_000_000;
-/// The self-preview: a small mirrored copy of what we capture, about 15 times a second.
-pub const PREVIEW_SIZE: (u32, u32) = (320, 180);
-pub const PREVIEW_EVERY: Duration = Duration::from_millis(66);
+/// How often the call screen looks for a new self-preview frame: the capture's own rate (each
+/// frame is a mirrored copy in an IOSurface, drawn without an upload).
+pub const PREVIEW_EVERY: Duration = Duration::from_millis(33);
+/// The largest capture: cameras that can do 1080p30 give the self-preview their full
+/// sharpness; the encoder scales down to what the MP asks for (720p at most).
+pub const CAPTURE_MAX: (u32, u32) = (1920, 1080);
 
-/// A small BGRA picture of our camera, mirrored like Teams' self view.
-#[derive(Debug, Clone)]
-pub struct Preview {
-    pub width: u32,
-    pub height: u32,
-    pub bgra: Vec<u8>,
-    /// Counts previews, so a reader sees whether it is new.
-    pub serial: u64,
-}
+/// Our camera mirrored like Teams' self view, at the capture's full size: full-range NV12 in
+/// an IOSurface, which the call screen draws as is (macOS).
+#[cfg(target_os = "macos")]
+pub type Preview = crate::decode::Frame;
+#[cfg(not(target_os = "macos"))]
+pub type Preview = ();
 
-/// The newest preview, written by the capture and read by the UI.
+/// The newest preview, written by the capture and taken by the UI.
 pub type PreviewSlot = Arc<Mutex<Option<Preview>>>;
+
+/// Which of a camera's formats (`width`, `height`, highest frame rate) to capture with: the
+/// largest up to [`CAPTURE_MAX`] that does [`MAX_FPS`] (cameras say 29.97 or 30.000030), else
+/// the fastest. `None` for an empty list.
+pub fn pick_format(formats: &[(u32, u32, f64)]) -> Option<usize> {
+    let full_rate = |fps: f64| fps >= MAX_FPS as f64 - 1.0;
+    let key = |&(w, h, fps): &(u32, u32, f64)| (full_rate(fps), if full_rate(fps) { 0 } else { (fps * 100.0) as u32 }, w as u64 * h as u64);
+    // On a tie the first listed (`max_by_key` keeps the last, hence `rev`).
+    let fitting = formats.iter().enumerate().rev().filter(|(_, f)| f.0 <= CAPTURE_MAX.0 && f.1 <= CAPTURE_MAX.1);
+    fitting.max_by_key(|(_, f)| key(f)).map(|(i, _)| i).or_else(|| (!formats.is_empty()).then_some(0))
+}
 
 /// From the media thread to the encoder: the share's rate controls, plus the largest frame
 /// the MP asked for, in macroblocks (0: nobody watches, encode nothing).
@@ -110,7 +122,11 @@ pub struct Adapter {
 
 impl Default for Adapter {
     fn default() -> Self {
-        Self { inner: share::Adapter::new(MAX_BITRATE, MAX_FPS), max_fps: MAX_FPS, max_bitrate: MAX_BITRATE, max_fs: 0 }
+        // The camera keeps its own caps from the requests (it sends nothing before the first),
+        // so none of the share's.
+        let mut inner = share::Adapter::new(MAX_BITRATE, MAX_FPS);
+        inner.on_request(None, None, false);
+        Self { inner, max_fps: MAX_FPS, max_bitrate: MAX_BITRATE, max_fs: 0 }
     }
 }
 
@@ -165,29 +181,6 @@ pub fn fps_for(bitrate: u32) -> u32 {
 /// share's 2 ms slack dropped every one that came early (19 fps sent from 30 captured, live).
 pub fn frame_due(since: Option<Duration>, fps: u32, keyframe: bool) -> bool {
     since.is_none_or(|s| keyframe || s >= Duration::from_secs(1) * 3 / (fps.clamp(1, MAX_FPS) * 4))
-}
-
-/// Downscales an NV12 frame (luma `y`, interleaved chroma `uv`, with their row strides) to
-/// `out_w`×`out_h` BGRA, mirrored left to right, by nearest sample. BT.709 limited range, what
-/// cameras and our synthetic source deliver.
-#[allow(clippy::too_many_arguments)]
-pub fn preview_bgra(y: &[u8], y_stride: usize, uv: &[u8], uv_stride: usize, w: u32, h: u32, out_w: u32, out_h: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity((out_w * out_h * 4) as usize);
-    for oy in 0..out_h {
-        let sy = (oy as u64 * h as u64 / out_h as u64) as usize;
-        for ox in 0..out_w {
-            // Mirrored: the left of the preview is the right of the picture.
-            let sx = ((out_w - 1 - ox) as u64 * w as u64 / out_w as u64) as usize;
-            let luma = y.get(sy * y_stride + sx).copied().unwrap_or(16) as f32;
-            let c = (sy / 2) * uv_stride + (sx / 2) * 2;
-            let (cb, cr) = (uv.get(c).copied().unwrap_or(128) as f32 - 128.0, uv.get(c + 1).copied().unwrap_or(128) as f32 - 128.0);
-            let l = (luma - 16.0) * 1.164;
-            let px = |v: f32| v.round().clamp(0.0, 255.0) as u8;
-            let (r, g, b) = (px(l + 1.793 * cr), px(l - 0.213 * cb - 0.533 * cr), px(l + 2.112 * cb));
-            out.extend_from_slice(&[b, g, r, 255]);
-        }
-    }
-    out
 }
 
 /// The synthetic camera (`MSTEAMS_DEBUG_CAMERA=synthetic`): colour bars with a white box that
@@ -338,15 +331,17 @@ mod tests {
     }
 
     #[test]
-    fn preview_is_mirrored_and_converted() {
-        // 4×2 NV12: left half white, right half black (stride 6 with padding).
-        let y = [235, 235, 16, 16, 0, 0, 235, 235, 16, 16, 0, 0];
-        let uv = [128, 128, 128, 128, 0, 0];
-        let out = preview_bgra(&y, 6, &uv, 6, 4, 2, 2, 1);
-        assert_eq!(out.len(), 2 * 4);
-        // Mirrored: black first, then white.
-        assert_eq!(&out[..4], &[0, 0, 0, 255]);
-        assert_eq!(&out[4..], &[255, 255, 255, 255]);
+    fn capture_format_is_the_largest_at_full_rate() {
+        // A FaceTime HD camera's list (live order varies): 1080p30 wins over 720p30.
+        let cam = [(640, 480, 30.0), (1280, 720, 30.0), (1920, 1080, 30.000030), (1760, 1328, 30.0)];
+        assert_eq!(pick_format(&cam), Some(2));
+        // 4K and 4:3 above 1080 lines are too big; 29.97 counts as 30; 1080p at 15 loses to 720p30.
+        assert_eq!(pick_format(&[(3840, 2160, 30.0), (1920, 1080, 15.0), (1280, 720, 29.97)]), Some(2));
+        // Nothing at 30: the fastest, then the largest.
+        assert_eq!(pick_format(&[(1920, 1080, 15.0), (1280, 720, 24.0), (640, 360, 24.0)]), Some(1));
+        // Only formats above the cap: the first rather than none; none for no formats.
+        assert_eq!(pick_format(&[(3840, 2160, 30.0)]), Some(0));
+        assert_eq!(pick_format(&[]), None);
     }
 
     #[test]

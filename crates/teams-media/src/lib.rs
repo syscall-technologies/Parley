@@ -259,6 +259,7 @@ impl Media {
         // from updateMediaDescriptions, the SDP line is negotiated up front).
         let share = answer.line(SHARE_MID);
         self.share_ok = share.is_some_and(|l| l.pt("H264") == Some(SHARE_PT));
+        let share_source = share.and_then(|l| l.stream_id);
         if !self.share_ok {
             log::warn!("media: sharing unavailable, mid {SHARE_MID} answers {:?}", share.map(|l| &l.codecs));
         }
@@ -306,7 +307,7 @@ impl Media {
                 move || self.run(&stop, audio, controls, share_rx, camera_rx, mcp_rx, on_event)
             })
             .map_err(|e| e.to_string())?;
-        Ok(Running { stop, controls, share: share_tx, share_ok, camera: camera_tx, camera_ok, mcp: mcp_tx, thread: Some(thread) })
+        Ok(Running { stop, controls, share: share_tx, share_ok, share_source, camera: camera_tx, camera_ok, mcp: mcp_tx, thread: Some(thread) })
     }
 
     /// The canonical str0m loop: drain `poll_output` to a timeout, then wait for one input
@@ -420,6 +421,9 @@ impl Media {
                         }
                         Event::ChannelData(d) if self.mcp.as_ref().is_some_and(|(c, _)| *c == d.id) => {
                             if let Some((out, ev)) = self.mcp.as_mut().map(|(_, m)| m.on_data(&d.data, Instant::now())) {
+                                if let Some(history) = self.mcp.as_mut().and_then(|(_, m)| m.take_dominant()) {
+                                    talking.on_dominant(&history);
+                                }
                                 self.write_mcp(out);
                                 ev.into_iter().for_each(|e| on_event(MediaEvent::Mcp(e)));
                             }
@@ -462,6 +466,14 @@ impl Media {
                     sharing = None;
                     stats.share.active = false;
                 }
+                Ok(ShareCmd::Request(layers)) => {
+                    if let Some(sh) = &mut sharing {
+                        let top = |f: fn(&camera::Layer) -> Option<u32>| layers.iter().filter_map(f).max();
+                        sh.adapter.on_request(top(|l| l.max_br), top(|l| l.max_fps), layers.iter().any(|l| l.keyframe));
+                        let t = sh.adapter.target();
+                        log::info!("media: share request: max-fs {:?}, now {} kbit/s at {} fps", top(|l| l.max_fs), t.bitrate / 1000, t.fps);
+                    }
+                }
                 Err(_) => {}
             }
             match camera_cmds.try_recv() {
@@ -480,6 +492,8 @@ impl Media {
                     }
                     if let Some(c) = &mut cam {
                         c.adapter.on_request(&layers);
+                        let t = c.adapter.target();
+                        log::info!("media: camera request: max-fs {}, now {} kbit/s at {} fps", c.adapter.max_fs(), t.bitrate / 1000, t.fps);
                     }
                 }
                 Err(_) => {}
@@ -661,6 +675,8 @@ impl Media {
 enum ShareCmd {
     Start(Box<Sharing>),
     Stop,
+    /// The MP's `controlVideoStreaming` for our share.
+    Request(Vec<camera::Layer>),
 }
 
 /// One share on the media thread: the capture (macOS), its encoded frames and the adapter.
@@ -748,6 +764,8 @@ pub struct Running {
     controls: Arc<audio::Controls>,
     share: Sender<ShareCmd>,
     share_ok: bool,
+    /// Our share's roster `sourceId` (the answer's mid 11 `x-source-streamid`).
+    share_source: Option<u32>,
     camera: Sender<CameraCmd>,
     camera_ok: bool,
     /// MCP messages (JSON objects) for the data channel.
@@ -801,9 +819,14 @@ impl Running {
         let _ = self.camera.send(CameraCmd::Stop);
     }
 
-    /// The MP's layer request for our camera (`call/controlVideoStreaming`).
-    pub fn camera_request(&self, layers: Vec<camera::Layer>) {
-        let _ = self.camera.send(CameraCmd::Request(layers));
+    /// The MP's layer request (`call/controlVideoStreaming`) for our share or camera, by the
+    /// `sourceId` it names.
+    pub fn video_request(&self, source: u64, layers: Vec<camera::Layer>) {
+        if self.share_source.is_some_and(|s| s as u64 == source) {
+            let _ = self.share.send(ShareCmd::Request(layers));
+        } else {
+            let _ = self.camera.send(CameraCmd::Request(layers));
+        }
     }
 
     /// Sends one MCP message (a JSON object, e.g. a source request) once the handshake is

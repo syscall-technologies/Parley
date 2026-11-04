@@ -1,8 +1,10 @@
-//! Our camera on macOS: AVFoundation captures one camera at 1280×720 NV12 (or the synthetic
-//! pattern of [`camera::synthetic_frame`] for automated runs), VideoToolbox encodes it with the
-//! share's H.264 settings ([`screen::configure_h264`]) at the size the MP asked for (it scales
-//! on the way in), and every ~66 ms a small mirrored BGRA copy goes to the self-preview. Dropping the [`Capture`] stops the session, so the camera's
-//! light goes out. The rate policy is [`crate::camera`].
+//! Our camera on macOS: AVFoundation captures one camera in its largest format up to 1080p30,
+//! full-range NV12 (or the synthetic pattern of [`camera::synthetic_frame`] for automated
+//! runs), VideoToolbox encodes it with the share's H.264 settings ([`screen::configure_h264`])
+//! at the size the MP asked for (it scales on the way in), and a mirrored full-size copy in an
+//! IOSurface goes to the self-preview whenever the UI took the last one. Dropping the
+//! [`Capture`] stops the session, so the camera's light goes out. The rate policy is
+//! [`crate::camera`].
 
 use std::ffi::c_void;
 use std::ptr::{NonNull, null_mut};
@@ -21,12 +23,14 @@ use objc2_av_foundation::{
     AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeExternal, AVCaptureOutput, AVCaptureSession, AVCaptureSessionPreset1280x720,
     AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate, AVMediaTypeVideo,
 };
+use objc2_core_media::CMVideoFormatDescriptionGetDimensions;
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{CMSampleBuffer, CMTime, kCMTimeInvalid};
 use objc2_core_video::{
-    CVImageBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight,
-    CVPixelBufferGetHeightOfPlane, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
-    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    CVImageBuffer, CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight,
+    CVPixelBufferGetHeightOfPlane, CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferPool, CVPixelBufferUnlockBaseAddress, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSString};
 use objc2_video_toolbox::{
@@ -34,7 +38,8 @@ use objc2_video_toolbox::{
     kVTEncodeFrameOptionKey_ForceKeyFrame,
 };
 
-use crate::camera::{self, PREVIEW_EVERY, PREVIEW_SIZE, Preview, PreviewSlot};
+use crate::camera::{self, PreviewSlot};
+use crate::decode::{Frame, surface_attributes};
 use crate::screen::{CaptureStats, SendBox, configure_h264, create_session, dictionary, not_sync, parameter_sets, set_property};
 use crate::camera::Controls;
 use crate::share::{self, Encoded};
@@ -100,10 +105,11 @@ struct State {
     session: Option<CFRetained<VTCompressionSession>>,
     size: (u32, u32),
     last_encode: Option<Instant>,
-    last_preview: Option<Instant>,
-    previews: u64,
+    mirror: Option<Mirror>,
     bitrate: u32,
     fps: u32,
+    /// The frame rate and bitrate last logged.
+    logged: (u32, u32),
 }
 
 struct Shared {
@@ -147,12 +153,10 @@ impl Shared {
         let now = Instant::now();
         let mut st = self.state.lock().unwrap();
         let st = &mut st.0;
-        if st.last_preview.is_none_or(|t| now - t >= PREVIEW_EVERY) {
-            st.last_preview = Some(now);
-            st.previews += 1;
-            if let Some(p) = preview(buffer, st.previews) {
-                *self.preview.lock().unwrap() = Some(p);
-            }
+        // The UI takes each preview; until it has, copying a newer one is wasted (minimized).
+        if self.preview.lock().unwrap().is_none() {
+            let p = mirrored(&mut st.mirror, buffer);
+            *self.preview.lock().unwrap() = p;
         }
         // Nobody watches yet: the MP asks before it forwards anything (and so does the web
         // client before it encodes).
@@ -170,11 +174,10 @@ impl Shared {
             if let Some(old) = st.session.take() {
                 unsafe { old.invalidate() };
             }
-            log::info!("camera: encoding {}x{} (max-fs {max_fs})", size.0, size.1);
             match create_session(size.0, size.1, Some(encoded), self as *const Shared as *mut c_void) {
                 Ok(s) => {
                     configure_h264(&s);
-                    (st.session, st.size, st.bitrate, st.fps) = (Some(s), size, 0, 0);
+                    (st.session, st.size, st.bitrate, st.fps, st.logged) = (Some(s), size, 0, 0, (0, 0));
                 }
                 Err(e) => {
                     self.stats.encode_errors.fetch_add(1, Ordering::Relaxed);
@@ -193,6 +196,12 @@ impl Shared {
             st.fps = fps;
             set_property(&session, unsafe { kVTCompressionPropertyKey_ExpectedFrameRate }, &CFNumber::new_i32(fps as i32));
         }
+        // What we send, each time the frame rate or the bitrate (by a quarter) changes.
+        if (fps, bitrate) != st.logged && (fps != st.logged.0 || bitrate.abs_diff(st.logged.1) * 4 > st.logged.1) {
+            st.logged = (fps, bitrate);
+            let (w, h) = st.size;
+            log::info!("camera: encoding {w}x{h} H.264 Constrained Baseline at {fps} fps, {} kbit/s (max-fs {max_fs})", bitrate / 1000);
+        }
         let force = rate.keyframe.swap(false, Ordering::Relaxed);
         let props = force.then(|| dictionary(&[(unsafe { kVTEncodeFrameOptionKey_ForceKeyFrame }, CFBoolean::new(true))]));
         let pts = unsafe { CMTime::new((now - self.start).as_micros() as i64, 1_000_000) };
@@ -205,23 +214,61 @@ impl Shared {
     }
 }
 
-/// The mirrored self-preview of an NV12 frame, fitted into [`PREVIEW_SIZE`].
-fn preview(buffer: &CVImageBuffer, serial: u64) -> Option<Preview> {
+/// The self-preview's buffers: IOSurfaces the size of the capture, reused once the UI drops them.
+struct Mirror {
+    pool: CFRetained<CVPixelBufferPool>,
+    size: (u32, u32),
+}
+
+/// One plane of pixels, for vImage.
+#[repr(C)]
+struct VImageBuffer {
+    data: *mut c_void,
+    height: usize,
+    width: usize,
+    row_bytes: usize,
+}
+
+#[link(name = "Accelerate", kind = "framework")]
+unsafe extern "C" {
+    fn vImageHorizontalReflect_Planar8(src: &VImageBuffer, dest: &VImageBuffer, flags: u32) -> isize;
+    fn vImageHorizontalReflect_Planar16U(src: &VImageBuffer, dest: &VImageBuffer, flags: u32) -> isize;
+}
+
+/// A mirrored copy of an NV12 frame (like Teams' self view), full size, in a full-range
+/// IOSurface gpui draws without a conversion. vImage reflects the luma plane by bytes and the
+/// interleaved chroma plane by 16-bit pairs, so Cb and Cr stay together.
+fn mirrored(mirror: &mut Option<Mirror>, buffer: &CVImageBuffer) -> Option<Frame> {
+    let size = (CVPixelBufferGetWidth(buffer) as u32, CVPixelBufferGetHeight(buffer) as u32);
+    if mirror.as_ref().is_none_or(|m| m.size != size) {
+        let (w, h) = (CFNumber::new_i32(size.0 as i32), CFNumber::new_i32(size.1 as i32));
+        let attrs = surface_attributes(&[(unsafe { kCVPixelBufferWidthKey }, &w), (unsafe { kCVPixelBufferHeightKey }, &h)]);
+        let mut pool: *mut CVPixelBufferPool = null_mut();
+        let status = unsafe { CVPixelBufferPool::create(None, None, Some(attrs.as_opaque()), NonNull::from(&mut pool)) };
+        *mirror = NonNull::new(pool).filter(|_| status == 0).map(|p| Mirror { pool: unsafe { CFRetained::from_raw(p) }, size });
+    }
+    let mut out: *mut CVPixelBuffer = null_mut();
+    let status = unsafe { CVPixelBufferPool::create_pixel_buffer(None, &mirror.as_ref()?.pool, NonNull::from(&mut out)) };
+    let out = Frame(unsafe { CFRetained::from_raw(NonNull::new(out).filter(|_| status == 0)?) });
     unsafe {
         if CVPixelBufferLockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly) != 0 {
             return None;
         }
-        let (w, h) = (CVPixelBufferGetWidth(buffer) as u32, CVPixelBufferGetHeight(buffer) as u32);
-        let (y, uv) = (CVPixelBufferGetBaseAddressOfPlane(buffer, 0) as *const u8, CVPixelBufferGetBaseAddressOfPlane(buffer, 1) as *const u8);
-        let p = (!y.is_null() && !uv.is_null()).then(|| {
-            let (ys, uvs) = (CVPixelBufferGetBytesPerRowOfPlane(buffer, 0), CVPixelBufferGetBytesPerRowOfPlane(buffer, 1));
-            let y = std::slice::from_raw_parts(y, ys * CVPixelBufferGetHeightOfPlane(buffer, 0));
-            let uv = std::slice::from_raw_parts(uv, uvs * CVPixelBufferGetHeightOfPlane(buffer, 1));
-            let (pw, ph) = share::fit(w, h, PREVIEW_SIZE.0, PREVIEW_SIZE.1);
-            Preview { width: pw, height: ph, bgra: camera::preview_bgra(y, ys, uv, uvs, w, h, pw, ph), serial }
-        });
+        let ok = CVPixelBufferLockBaseAddress(&out.0, CVPixelBufferLockFlags(0)) == 0;
+        let plane = |b: &CVPixelBuffer, i| VImageBuffer {
+            data: CVPixelBufferGetBaseAddressOfPlane(b, i),
+            height: CVPixelBufferGetHeightOfPlane(b, i),
+            width: CVPixelBufferGetWidthOfPlane(b, i),
+            row_bytes: CVPixelBufferGetBytesPerRowOfPlane(b, i),
+        };
+        let (src, dst) = ([plane(buffer, 0), plane(buffer, 1)], [plane(&out.0, 0), plane(&out.0, 1)]);
+        let ok = ok
+            && src.iter().chain(&dst).all(|p| !p.data.is_null())
+            && vImageHorizontalReflect_Planar8(&src[0], &dst[0], 0) == 0
+            && vImageHorizontalReflect_Planar16U(&src[1], &dst[1], 0) == 0;
+        CVPixelBufferUnlockBaseAddress(&out.0, CVPixelBufferLockFlags(0));
         CVPixelBufferUnlockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly);
-        p
+        ok.then_some(out)
     }
 }
 
@@ -289,6 +336,39 @@ fn synthetic(shared: Arc<Shared>, quit: Arc<AtomicBool>) {
     }
 }
 
+/// Switches `device` to its best format for us ([`camera::pick_format`]) at 30 fps at most,
+/// and says which it is. The longest frame duration stays the camera's, so it may slow down
+/// in a dark room to keep the picture bright. Call between adding it to a session and
+/// committing the configuration (a preset set later would undo it).
+unsafe fn best_format(device: &AVCaptureDevice) -> String {
+    unsafe {
+        let formats = device.formats();
+        let list: Vec<(u32, u32, f64)> = formats
+            .iter()
+            .map(|f| {
+                let d = CMVideoFormatDescriptionGetDimensions(&f.formatDescription());
+                let fps = f.videoSupportedFrameRateRanges().iter().map(|r| r.maxFrameRate()).fold(0.0, f64::max);
+                (d.width as u32, d.height as u32, fps)
+            })
+            .collect();
+        let Some(i) = camera::pick_format(&list) else { return "no formats".into() };
+        let (w, h, fps) = list[i];
+        if let Err(e) = device.lockForConfiguration() {
+            return format!("the preset (cannot pick {w}x{h}: {})", e.localizedDescription());
+        }
+        let format = formats.objectAtIndex(i);
+        device.setActiveFormat(&format);
+        // 30 fps if the format's ranges allow it (outside them AVFoundation throws), else its fastest.
+        let ranges = format.videoSupportedFrameRateRanges();
+        let fastest = ranges.iter().max_by(|a, b| a.maxFrameRate().total_cmp(&b.maxFrameRate()));
+        let thirty = ranges.iter().any(|r| r.minFrameRate() <= camera::MAX_FPS as f64 && camera::MAX_FPS as f64 <= r.maxFrameRate());
+        let rate = if thirty { CMTime::new(1, camera::MAX_FPS as i32) } else { fastest.map_or(CMTime::new(1, camera::MAX_FPS as i32), |r| r.minFrameDuration()) };
+        device.setActiveVideoMinFrameDuration(rate);
+        device.unlockForConfiguration();
+        format!("{w}x{h} up to {:.0} fps", fps.min(camera::MAX_FPS as f64))
+    }
+}
+
 /// A running camera: the AVFoundation session (or the synthetic thread) and the encoder.
 pub struct Capture {
     shared: Arc<Shared>,
@@ -299,7 +379,7 @@ pub struct Capture {
 impl Capture {
     pub fn start(source: &Source, controls: Arc<Controls>, out: Sender<Encoded>, preview: PreviewSlot) -> Result<Capture, String> {
         let shared = Arc::new(Shared {
-            state: Mutex::new(SendBox(State { session: None, size: (0, 0), last_encode: None, last_preview: None, previews: 0, bitrate: 0, fps: 0 })),
+            state: Mutex::new(SendBox(State { session: None, size: (0, 0), last_encode: None, mirror: None, bitrate: 0, fps: 0, logged: (0, 0) })),
             controls,
             out,
             start: Instant::now(),
@@ -331,7 +411,7 @@ impl Capture {
         let session = unsafe { AVCaptureSession::new() };
         let output = unsafe { AVCaptureVideoDataOutput::new() };
         let delegate = Output::new(shared.clone());
-        unsafe {
+        let mode = unsafe {
             session.beginConfiguration();
             if session.canSetSessionPreset(AVCaptureSessionPreset1280x720) {
                 session.setSessionPreset(AVCaptureSessionPreset1280x720);
@@ -340,10 +420,10 @@ impl Capture {
                 return Err(format!("{name} cannot be used"));
             }
             session.addInput(&input);
-            // NV12, limited range: what the encoder takes without a conversion.
+            // NV12, full range: what the encoder takes without a conversion, and what gpui draws.
             let key: &NSString = &*(kCVPixelBufferPixelFormatTypeKey as *const CFString as *const NSString);
-            let format = NSNumber::new_u32(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
-            output.setVideoSettings(Some(&NSDictionary::from_slices(&[key], &[&*format as &objc2::runtime::AnyObject])));
+            let pixels = NSNumber::new_u32(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+            output.setVideoSettings(Some(&NSDictionary::from_slices(&[key], &[&*pixels as &objc2::runtime::AnyObject])));
             output.setAlwaysDiscardsLateVideoFrames(true);
             let queue = dispatch2::DispatchQueue::new("msteams.camera", None);
             output.setSampleBufferDelegate_queue(Some(ProtocolObject::from_ref(&*delegate)), Some(&queue));
@@ -351,10 +431,13 @@ impl Capture {
                 return Err(format!("{name}: no video output"));
             }
             session.addOutput(&output);
+            // The camera's best format replaces the preset (which tops out at 720p).
+            let mode = best_format(&device);
             session.commitConfiguration();
             session.startRunning();
-        }
-        log::info!("camera: capturing {name}");
+            mode
+        };
+        log::info!("camera: capturing {name}, {mode}");
         Ok(Capture { shared, session: Some(SendBox((session, delegate))), synthetic: None })
     }
 
@@ -384,3 +467,52 @@ impl Drop for Capture {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The planes of an NV12 buffer as (luma rows, chroma rows), `w` bytes per row.
+    fn planes(f: &Frame) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let (w, h) = f.size();
+        unsafe {
+            CVPixelBufferLockBaseAddress(&f.0, CVPixelBufferLockFlags::ReadOnly);
+            let rows = |i, n| {
+                let (base, stride) = (CVPixelBufferGetBaseAddressOfPlane(&f.0, i) as *const u8, CVPixelBufferGetBytesPerRowOfPlane(&f.0, i));
+                (0..n).map(|r| std::slice::from_raw_parts(base.add(r * stride), w as usize).to_vec()).collect::<Vec<_>>()
+            };
+            let p = (rows(0, h as usize), rows(1, h as usize / 2));
+            CVPixelBufferUnlockBaseAddress(&f.0, CVPixelBufferLockFlags::ReadOnly);
+            p
+        }
+    }
+
+    #[test]
+    fn preview_is_mirrored_with_chroma_pairs_kept() {
+        let (w, h) = (8u32, 4u32);
+        let src = Frame::blank(w, h).unwrap();
+        unsafe {
+            CVPixelBufferLockBaseAddress(&src.0, CVPixelBufferLockFlags(0));
+            for (i, rows) in [(0, h), (1, h / 2)] {
+                let (base, stride) = (CVPixelBufferGetBaseAddressOfPlane(&src.0, i) as *mut u8, CVPixelBufferGetBytesPerRowOfPlane(&src.0, i));
+                for r in 0..rows as usize {
+                    // Luma 0..8 per row; chroma Cb = 10 + pair, Cr = 20 + pair.
+                    let row = std::slice::from_raw_parts_mut(base.add(r * stride), w as usize);
+                    for (x, v) in row.iter_mut().enumerate() {
+                        *v = if i == 0 { x as u8 } else { (10 + 10 * (x % 2) + x / 2) as u8 };
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(&src.0, CVPixelBufferLockFlags(0));
+        }
+        let mut mirror = None;
+        let out = mirrored(&mut mirror, &src.0).unwrap();
+        assert_eq!(out.size(), (w, h), "full size");
+        let (y, uv) = planes(&out);
+        assert_eq!(y[3], vec![7, 6, 5, 4, 3, 2, 1, 0]);
+        assert_eq!(uv[1], vec![13, 23, 12, 22, 11, 21, 10, 20], "Cb before Cr, pairs reversed");
+        // The pool is kept for the next frame of the same size.
+        assert!(mirrored(&mut mirror, &src.0).is_some());
+        assert_eq!(mirror.as_ref().map(|m| m.size), Some((w, h)));
+    }
+}

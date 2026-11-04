@@ -301,6 +301,8 @@ Verified live by us (M9, 2026-11-04, `probe call meetnow|echo`, alone, no media;
 - `links.updateEndpointState` (mute/unmute) → 200, `callAcceptance.links.callLeg` keepalive → 200, `links.addParticipantAndModality` (echo bot) → 202, `links.getAllParticipants` (POST `{from}`) → `{"participants":[…]}`, `links.leave` → 204, broker `links.subscribe` → 202.
 - **Video in (2026-11-04, `docs/calling.md` §16):** remote cameras and shares are requested with an MCP `sr` message on the SCTP data channel (`main-channel`, after `syn`/`ack`), not over HTTP: `POST callAcceptance.links.applyChannelParameters` with a `controlVideoStreaming` media parameter, and the legacy `POST callAcceptance.links.controlVideoStreaming`, answer 2xx but the MP sends nothing.
 - Without media we are **not** in the roster (`getAllParticipants` empty, no `rosterUpdate`); the MP kept the media-less call for 120 s.
+- **MCP `dsh` (2026-11-04, `docs/calling.md` §18):** the MP's dominant speaker history, MP → client whenever it changes (we list `dsh` in our `syn`): `{"type":"dsh","history":[1266,840]}`, roster audio `sourceId`s, newest first, from the MP's own voice detection (a tone beats silence). Our talking ring follows `history[0]` while it is in the audio CSRCs. MCP `bwe` `{"type":"bwe","bw":…,"video_bw":…}`: the MP's estimate of our downlink, rising once video is forwarded.
+- **`call/controlVideoStreaming` for our share (2026-11-04, §18):** the MP also sends it for our share's `sourceId` (`max-br=343;max-fps=1500;max-fs=8160;…`, sometimes without `ssrc`/`sequence-number`); requests are routed by `sourceId` (camera or share).
 
 
 Verified live by us (camera out, 2026-11-04, `probe call meetnow --camera N` and the app, synthetic camera; details in `docs/calling.md` §17):

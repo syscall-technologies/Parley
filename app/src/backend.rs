@@ -1102,11 +1102,11 @@ async fn call_loop(
                     }
                     Some(CallEvent::Ended { code, phrase }) => return Err(format!("the call ended ({code} {phrase})")),
                     Some(CallEvent::Other(kind)) if kind == "call/controlVideoStreaming" => {
-                        // The MP asks our camera for layers (we send one: its caps apply).
+                        // The MP asks our camera or share for layers (each sends one: its caps apply).
                         for (source, params) in calling::control_video_streaming(&push.body) {
                             log::info!("call: controlVideoStreaming for source {source}: {params:?}");
                             if let Some(m) = running.as_ref() {
-                                m.camera_request(params.iter().map(|p| teams_media::camera::Layer::parse(p)).collect());
+                                m.video_request(source, params.iter().map(|p| teams_media::camera::Layer::parse(p)).collect());
                             }
                         }
                     }
