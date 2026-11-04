@@ -55,6 +55,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - `RUST_LOG=…`
   - Screenshots: `target/tmp/shot.sh` runs a private instance and closes only its own PID.
   - `MSTEAMS_DEBUG_CLICKS="wait:20;move:x,y;left:x,y;right:x,y;key:escape"`: real mouse and key input through gpui (`Window::dispatch_event`), for click tests without Accessibility access. Points are from the content's top-left, 28 pt under the window's title bar; steps are 1.5 s apart, counted from sign-in.
+  - `MSTEAMS_DEBUG_SHARE_ONLY=<title>`: the share picker lists only that source (e.g. `msteams share test` from `tools/share-test-window.swift`), for scripted share clicks.
 - Requirements:
   - Rust 1.99.1 (pinned in `rust-toolchain.toml`) and Xcode's Metal toolchain.
   - Santa: `AllowedPathRegex` for this repo's `target/` (edited profile `~/Downloads/santa_standalone.msteams-rework.mobileconfig`).
@@ -117,6 +118,28 @@ These are listed in `plan.md` under "Deferred checks":
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-04: memory after a call: share picker thumbnails leaked GPU memory (fixed); no per-call growth
+
+**Why:** Boss saw 288 MB during a call with sharing and 271 MB after leaving (120–160 MB idle before).
+
+**Measured** (private debug instances at opt-level 3, dev meeting, alone; `footprint`, `vmmap --summary`, `leaks`, `heap`, `malloc_history`; scripts and logs in `target/tmp/callmem/`):
+- Boss's instance after its call: footprint 240 MB, of which **153 MB `IOAccelerator (graphics)`** (gpui's GPU atlas), 50 MB IOSurface (window drawables), only 13 MB dirty malloc. The other running instance, with no call: 27 MB IOAccelerator.
+- **Cause, ours:** the share picker's thumbnails are raw `Arc<RenderImage>`s. gpui keeps those in the window's sprite atlas until `drop_image` is called (only its image cache does that). Every picker opening added **about 8.5 MB** of atlas textures that stayed for the life of the process: 5 open/cancel rounds in one call, IOAccelerator 10 → 51 MB, still 49–51 MB after Leave. With the fix: 10 → 18 → 10 MB on each opening and close, 8–10 MB after Leave.
+- **Leak check:** `leaks --atExit` on a probe call with 35 s of sharing: **0 leaks** (str0m, sockets, SCK, VideoToolbox, opus, cpal, jitter buffers, calling Trouter). `leaks` on the app after 2 calls: 3 leaks, 656 bytes (AppKit objects).
+- **5 cycles in one app process** (join → Share → the test window → 20 s → Stop sharing → Leave, each about 51 s, all left; `MSTEAMS_DEBUG_CLICKS`): footprint after each Leave **129, 131, 133, 128, 130 MB**, RSS 201–207 MB: flat, no per-call growth.
+- **Release-like numbers** (2 more cycles with the debug-only join backtrace switched off locally, not committed; a real release build would ask Boss for Keychain access): idle **121 MB footprint / 140 MB RSS**, peak while sharing **133 / 167**, after Leave **119 / 155**. Footprint returns to idle. The RSS that stays is clean, shared framework pages (CoreAudio, VideoToolbox, ScreenCaptureKit; `vmmap` "mapped file" resident 14 → 47 MB in debug), which the system reclaims when it needs to. It is not ours to free. **Footprint is the honest number** (Activity Monitor's "Memory"). Our status bar shows RSS.
+- **Debug builds only:** the join's backtrace log (`join_dev_meeting`, `cfg(debug_assertions)`) makes std parse and cache the binary's DWARF: about 22 MB of heap and 450 MB of mostly clean virtual memory after the first join. Not in release; left as is.
+- **Allocator retention:** after a call, Malloc Small is a few MB above the live heap. `malloc_zone_pressure_relief(NULL, 0)` 5 s after the call freed **0 bytes** and changed nothing (tried, not kept).
+
+**Teardown checked in code:** `run_call` leaves, stops the media thread (`Running::stop` joins it; `Media`, the `Rtc` and the UDP socket drop with the thread; `Pipeline` with the cpal streams and opus state drops there too), aborts the calling Trouter task and unregisters. `Capture::drop` stops the tick thread, stops SCK, removes the output, drops the last frame, and completes and invalidates the VideoToolbox session. `CallView` drops the picker and the outline window on Leave/Ended, and the shell drops the `CallView` on `CallClosed`. The picker thumbnails were the only thing left behind.
+
+**Code:**
+- `share_picker`: the thumbnails are dropped from the GPU atlas when the picker is released (`cx.on_release` → `cx.drop_image`). Dev aid `MSTEAMS_DEBUG_SHARE_ONLY=<title>`: the picker lists only that source (the synthetic test window), so scripted clicks cannot pick anything else.
+- `call`: **debug builds crashed the moment sharing started** (gpui's `debug_assert` "hover style already set": the red Stop sharing button added its own hover on top of `bar_button`'s). It now builds on `bar_button_unhovered`. Release builds were not affected (the last hover wins). The one crashed run could not send its leave; the server drops such an endpoint once media stops.
+- Test `thumbnails_leave_the_atlas_with_the_picker` (gpui `TestAppContext`): the thumbnail is in the atlas while the picker is shown and gone after it closes; it fails without the release hook. `cargo test --workspace`: 147 pass; `cargo build -p msteams`: no new warnings.
+
+**Not verified / open:** a real release build (Keychain prompt). In the first 5-cycle run, the 4th join stalled the UI for about 80 s and the process then stayed at about 59 % CPU redrawing the chat. That call ran 2 min, the only one over a minute. The cause is unknown (possibly App Nap or an occluded window); it did not happen again in the next 10 cycles. 25 joins of the dev meeting in total for this task (24 app, 1 probe), all alone. All were left except the crashed one, three of them by SIGTERM.
 
 ## 2026-11-04: fix: the meeting chat Join did nothing (join guard lost its hover state)
 

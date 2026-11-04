@@ -293,7 +293,7 @@ impl CallView {
     #[cfg(target_os = "macos")]
     fn share_button(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.sharing.is_some() {
-            return Self::bar_button("call-share", "icons/screen-share-off.svg", "Stop sharing", true)
+            return Self::bar_button_unhovered("call-share", "icons/screen-share-off.svg", "Stop sharing", true)
                 .bg(rgb(LEAVE))
                 .hover(|d| d.bg(rgb(LEAVE)).opacity(0.9))
                 .on_click(cx.listener(|view, _, _, cx| view.stop_sharing(cx)))
@@ -423,6 +423,12 @@ impl CallView {
     }
 
     fn bar_button(id: &'static str, icon: &'static str, label: &'static str, active: bool) -> gpui::Stateful<gpui::Div> {
+        Self::bar_button_unhovered(id, icon, label, active).hover(|d| d.bg(rgb(TILE)))
+    }
+
+    /// Without the hover style, for a button with its own (gpui allows one: a second one
+    /// panics in debug builds).
+    fn bar_button_unhovered(id: &'static str, icon: &'static str, label: &'static str, active: bool) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
             .flex()
@@ -435,7 +441,6 @@ impl CallView {
             .cursor_pointer()
             .text_xs()
             .text_color(rgb(if active { TEXT } else { MUTED_TEXT }))
-            .hover(|d| d.bg(rgb(TILE)))
             .child(Icon::empty().path(icon))
             .child(label)
     }
