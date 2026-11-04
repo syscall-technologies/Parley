@@ -55,6 +55,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - `RUST_LOG=…`
   - Screenshots: `target/tmp/shot.sh` runs a private instance and closes only its own PID.
   - `MSTEAMS_DEBUG_CLICKS="wait:20;move:x,y;left:x,y;right:x,y;key:escape"`: real mouse and key input through gpui (`Window::dispatch_event`), for click tests without Accessibility access. Points are from the content's top-left, 28 pt under the window's title bar; steps are 1.5 s apart, counted from sign-in.
+  - `MSTEAMS_DEBUG_TRAY="<secs>:<menu item title>|close|shot:<png>;…"`: presses menu bar icon items through the real menu (for when a menu bar manager such as Thaw hides the icon), closes the window, or saves the icon as PNG; each step logs the menu.
   - `MSTEAMS_DEBUG_SHARE_ONLY=<title>`: the share picker lists only that source (e.g. `msteams share test` from `tools/share-test-window.swift`), for scripted share clicks.
 - Requirements:
   - Rust 1.99.1 (pinned in `rust-toolchain.toml`) and Xcode's Metal toolchain.
@@ -112,12 +113,35 @@ These are listed in `plan.md` under "Deferred checks":
 - `app/`: the gpui desktop app.
   - Window: `shell` (main window), `chat_list` (list builder), `conversation`, `composer`, `calendar`, `calls`, `call` (in-call screen).
   - Search, settings and look: `search`, `settings`, `theme`, `avatar`, `links`.
-  - Infrastructure: `backend` (tokio bridge, caches), `platform` (dock badge, idle time), `stats`.
+  - Infrastructure: `backend` (tokio bridge, caches), `platform` (dock badge, idle time), `tray` (menu bar icon), `stats`.
 - `tools/probe`: CLI for protocol work.
 - `docs/protocol.md`: every endpoint we use, as observed and verified.
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-04: menu bar (tray) icon: Open, status, unread, Leave call, Quit; Dock click reopens the window
+
+**What** (branch `tray`):
+- **`app/src/tray.rs`:** an `NSStatusItem` made directly with objc2 (no `tray-icon` crate: gpui owns the run loop, and AppKit menus need nothing more). Created once in `main` (`tray::init`), kept as a gpui global, so reopening the window never adds a second icon; it goes away with the process. Menu clicks go from an objc2 target class (`trayItemClicked:`, the item's tag) through a channel to a gpui task that runs the command with `&mut App`.
+- **Menu:** Open msteams; the current status as a submenu title with Available, Busy, Do not disturb, Be right back, Away, Appear offline (`presence::SELECTABLE`, current one checked, same `Shell::set_status` as the avatar menu); "N unread" (same count as the dock badge, now `Shell::unread_count`); "In a call" + Leave call (`CallView::leave`) during a call; Quit msteams (`cx.quit()`, whose hook leaves a call first). Names use `APP_NAME`.
+- **State:** `tray::attach` observes the main window's `Shell` (`tray_state`: status, unread, in call) and rebuilds the menu only when that changes. Closing the window drops the `Shell` (and its session), so the menu falls back to Open and Quit until the window is back.
+- **Open / Dock:** `main::show_main_window` activates the app and fronts the window, or opens a new one (new `Shell`, session restored from the Keychain). It also handles `on_reopen` (Dock icon clicked with no window open).
+- **Icon:** `app/assets/tray-icon.svg`, an 18 × 18 pt template SVG (placeholder: a speech bubble outline). With unread chats a dot is drawn top-right, cut out of the artwork (`with_dot`, works on any single `<svg>`). How to replace it: `docs/assets.md`.
+- Unit tests (4): menu with no session, status submenu with the current status checked (BusyIdle → Busy), unread and call items and their commands, the dot SVG transform.
+
+**Verified (private debug instance from the worktree, Boss's instance untouched):**
+- The status item exists (AX `AXExtrasMenuBar` of our pid, 36 × 24 pt) and its menu read through AX: Open msteams, Available ▸ (✓Available …), 8 unread, Quit msteams. It doesn't show on Boss's screen: Thaw keeps new items in its hidden section, and its AX exposure came and went, so the rest went through `MSTEAMS_DEBUG_TRAY` (real `NSMenu.performActionForItemAtIndex` → target → channel → command).
+- Status: Busy from the tray (once through AX, once scripted): `probe presence` read `Busy / Busy`; Available back: `Available / Available`; the submenu check moved with it.
+- Close the window → 0 windows, menu = Open + Quit; Open msteams → 1 window with the full menu again. Close again, then a real reopen Apple event (`kAEReopenApplication`, what a Dock click sends) to our pid → 1 window.
+- Echo test call (`MSTEAMS_DEBUG_OPEN=call:echo`, silence): menu showed In a call + Leave call; Leave call logged `call: left` and the items went away.
+- Quit msteams: the process exited (so the icon is gone).
+- The button rendered to PNG: the bubble outline with the unread dot, cut cleanly.
+- `cargo test --workspace` and `cargo build -p msteams` pass with no new warnings.
+
+**Not verified / found:**
+- Seeing the icon on a menu bar by eye (hidden by Boss's Thaw) and a physical Dock click (the same Apple event was sent instead).
+- **Pre-existing bug:** Reset status (`DELETE me/forceavailability/`) fails with HTTP 401 `{"substatuscode":{"value":40102}}`, from the app's avatar menu and from the probe alike; the HARs only have the `PUT`. So it isn't in the tray. After the test Boss's status was set back to Available with a `PUT`, which is a *forced* Available (no auto-Away) until the reset is fixed or Boss picks another status.
 
 ## 2026-11-04: video polish: Teams grid and floating self view, cached call chrome, dominant-speaker rings, 1080p camera, share caps
 

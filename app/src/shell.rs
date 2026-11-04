@@ -355,6 +355,22 @@ impl Shell {
         .detach();
     }
 
+    /// Leaves the running call, if any (menu bar icon).
+    pub fn leave_call(&mut self, cx: &mut Context<Self>) {
+        if let Some(call) = &self.call {
+            call.update(cx, |call, cx| call.leave(cx));
+        }
+    }
+
+    /// What the menu bar icon shows.
+    pub fn tray_state(&self, cx: &App) -> crate::tray::State {
+        crate::tray::State {
+            status: matches!(self.state, State::Ready(_)).then(|| self.my_presence.as_ref().map(|(a, _)| *a)).flatten(),
+            unread: self.unread_count(),
+            in_call: self.call.as_ref().is_some_and(|call| !call.read(cx).ended()),
+        }
+    }
+
     fn leave_call_blocking(&self, cx: &App) {
         if let Some(call) = &self.call {
             call.read(cx).leave_blocking();
@@ -1786,7 +1802,12 @@ impl Shell {
     }
 
     fn update_badge(&self) {
-        platform::set_badge(self.chats.iter().filter(|r| r.unread && !r.muted).count());
+        platform::set_badge(self.unread_count());
+    }
+
+    /// Unread chats that aren't muted (dock badge, menu bar icon).
+    fn unread_count(&self) -> usize {
+        self.chats.iter().filter(|r| r.unread && !r.muted).count()
     }
 
     /// 1:1 chats show the other person's status under the title.
@@ -1803,7 +1824,7 @@ impl Shell {
         view.update(cx, |view, cx| view.set_subtitle(subtitle.map(Into::into), cx));
     }
 
-    fn set_status(&mut self, status: Option<Availability>, cx: &mut Context<Self>) {
+    pub fn set_status(&mut self, status: Option<Availability>, cx: &mut Context<Self>) {
         self.status_menu_open = false;
         let Some(backend) = self.backend() else { return };
         let task = backend.set_status(status);
