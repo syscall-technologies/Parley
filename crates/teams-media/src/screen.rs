@@ -1,9 +1,10 @@
 //! Screen sharing capture and encode on macOS (M12): ScreenCaptureKit captures one display
-//! or one window, scaled on the GPU to at most 1920×1080 in NV12, and VideoToolbox encodes
+//! or one window, scaled on the GPU to at most 1920×1080 (or the user's cap) in NV12 (sRGB, BT.709), and VideoToolbox encodes
 //! it in hardware to H.264 Constrained Baseline (low-latency rate control, no B-frames).
 //! Only frames whose content changed are encoded (SCK marks unchanged display frames `idle`;
 //! window frames are compared, see [`same_pixels`]), plus a
-//! 1 s repeat and keyframes on request; the policy is [`crate::share`]. Encoded access units
+//! 1 s repeat, keyframes on request and a keyframe once changed content settles (quality
+//! refresh); the policy is [`crate::share`]. Encoded access units
 //! go to the media thread over a channel. Needs macOS 14 (screenshots, content info).
 
 use std::ffi::c_void;
@@ -26,7 +27,8 @@ use objc2_core_media::{
 use objc2_core_video::{
     CVImageBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane,
     CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane,
-    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA,
+    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVImageBufferColorPrimaries_ITU_R_709_2,
+    kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVPixelFormatType_32BGRA,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString};
@@ -36,15 +38,14 @@ use objc2_screen_capture_kit::{
 };
 use objc2_video_toolbox::{
     VTCompressionSession, VTEncodeInfoFlags, VTSession, VTSessionSetProperty, kVTCompressionPropertyKey_AllowFrameReordering,
-    kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
-    kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime, kVTEncodeFrameOptionKey_ForceKeyFrame,
+    kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+    kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
+    kVTCompressionPropertyKey_YCbCrMatrix, kVTEncodeFrameOptionKey_ForceKeyFrame,
     kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel, kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
 };
 
 use crate::share::{self, Controls, Encoded};
 
-/// The top of Teams' sharing ladder (`getDisplayMedia` asks for at most 1920×1080).
-pub const MAX_SIZE: (u32, u32) = (1920, 1080);
 const TICK: Duration = Duration::from_millis(50);
 const MOTION_WINDOW: Duration = Duration::from_secs(2);
 const BLOCK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -265,6 +266,10 @@ pub struct CaptureStats {
     pub encode_errors: AtomicU64,
     /// Frames the encoder's rate control dropped.
     pub dropped: AtomicU64,
+    /// Keyframes of settled content ([`share::refresh_due`]), included in `keyframes`.
+    pub refreshes: AtomicU64,
+    /// The size of the newest keyframe.
+    pub keyframe_bytes: AtomicU64,
 }
 
 struct State {
@@ -280,6 +285,11 @@ struct State {
     /// What the encoder and SCK are set to.
     bitrate: u32,
     fps: u32,
+    /// The last forced keyframe: when, at what bitrate, and whether new content was encoded
+    /// since (for [`share::refresh_due`]).
+    last_keyframe: Option<Instant>,
+    keyframe_bitrate: u32,
+    changed_since_keyframe: bool,
 }
 
 struct Shared {
@@ -397,13 +407,27 @@ impl Shared {
         }
         let changed_per_sec = st.changes.len() as f32 / MOTION_WINDOW.as_secs_f32();
         let fps = self.controls.fps.load(Ordering::Relaxed).min(share::motion_cap(changed_per_sec, st.fps.max(share::MIN_FPS)));
-        let keyframe = self.controls.keyframe.load(Ordering::Relaxed);
+        let still_for = st.changes.back().map_or(MOTION_WINDOW, |t| now - *t);
+        let refresh = !st.dirty
+            && st.last_keyframe.is_some_and(|t| {
+                let (bitrate, bytes) = (self.controls.bitrate.load(Ordering::Relaxed), self.stats.keyframe_bytes.load(Ordering::Relaxed));
+                share::refresh_due(still_for, now - t, st.changed_since_keyframe, st.keyframe_bitrate, bitrate, bytes)
+            });
+        let keyframe = self.controls.keyframe.load(Ordering::Relaxed) || refresh;
         let (Some(buffer), Some(session)) = (st.latest.clone(), st.session.clone()) else { return };
         if !share::frame_due(st.last_encode.map(|t| now - t), st.dirty, fps, keyframe) {
             return;
         }
         self.apply_rates(st, fps);
-        let force = self.controls.keyframe.swap(false, Ordering::Relaxed);
+        let force = self.controls.keyframe.swap(false, Ordering::Relaxed) || refresh;
+        if force {
+            (st.last_keyframe, st.keyframe_bitrate, st.changed_since_keyframe) = (Some(now), st.bitrate, false);
+            if refresh {
+                self.stats.refreshes.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if st.dirty {
+            st.changed_since_keyframe = true;
+        }
         let props = force.then(|| dictionary(&[(unsafe { kVTEncodeFrameOptionKey_ForceKeyFrame }, CFBoolean::new(true))]));
         let pts = unsafe { CMTime::new((now - self.start).as_micros() as i64, 1_000_000) };
         let status = unsafe {
@@ -491,6 +515,7 @@ unsafe extern "C-unwind" fn encoded(refcon: *mut c_void, _frame: *mut c_void, st
     shared.stats.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
     if keyframe {
         shared.stats.keyframes.fetch_add(1, Ordering::Relaxed);
+        shared.stats.keyframe_bytes.store(data.len() as u64, Ordering::Relaxed);
     }
     let _ = shared.out.send(Encoded { data, keyframe, at: captured });
 }
@@ -560,7 +585,8 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn start(source: &Source, controls: Arc<Controls>, out: Sender<Encoded>) -> Result<Capture, String> {
+    /// Encodes at most `max_size` (see [`share::Quality`]), never upscaled.
+    pub fn start(source: &Source, max_size: (u32, u32), controls: Arc<Controls>, out: Sender<Encoded>) -> Result<Capture, String> {
         if !has_permission() {
             return Err("Screen Recording permission is not granted".into());
         }
@@ -568,7 +594,7 @@ impl Capture {
         let target = find(&content, source).ok_or_else(|| format!("{} is no longer available", source.title))?;
         let filter = filter(&content, &target);
         let (pw, ph) = pixel_size(&filter);
-        let (w, h) = share::fit(pw, ph, MAX_SIZE.0, MAX_SIZE.1);
+        let (w, h) = share::fit(pw, ph, max_size.0, max_size.1);
         let fps = controls.fps.load(Ordering::Relaxed);
         let bitrate = controls.bitrate.load(Ordering::Relaxed);
 
@@ -577,6 +603,11 @@ impl Capture {
             config.setWidth(w as usize);
             config.setHeight(h as usize);
             config.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+            // sRGB values with the BT.709 matrix (limited range: 420v). Left alone, SCK gives
+            // the display's own colour space (Display P3 on recent Macs), which receivers read
+            // as BT.709: every colour looked faded.
+            config.setColorSpaceName(objc2_core_graphics::kCGColorSpaceSRGB);
+            config.setColorMatrix(objc2_core_graphics::kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
             config.setMinimumFrameInterval(CMTime::new(1, fps as i32));
             config.setShowsCursor(true);
             config.setScalesToFit(true);
@@ -596,6 +627,9 @@ impl Capture {
                 changes: Default::default(),
                 bitrate: 0,
                 fps: 0,
+                last_keyframe: None,
+                keyframe_bitrate: 0,
+                changed_since_keyframe: false,
             })),
             controls,
             out,
@@ -609,6 +643,10 @@ impl Capture {
         set_property(&session, unsafe { kVTCompressionPropertyKey_RealTime }, CFBoolean::new(true));
         set_property(&session, unsafe { kVTCompressionPropertyKey_ProfileLevel }, unsafe { kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel });
         set_property(&session, unsafe { kVTCompressionPropertyKey_AllowFrameReordering }, CFBoolean::new(false));
+        // Signalled in the SPS (VUI colour description), so decoders do not have to guess.
+        set_property(&session, unsafe { kVTCompressionPropertyKey_ColorPrimaries }, unsafe { kCVImageBufferColorPrimaries_ITU_R_709_2 });
+        set_property(&session, unsafe { kVTCompressionPropertyKey_TransferFunction }, unsafe { kCVImageBufferTransferFunction_ITU_R_709_2 });
+        set_property(&session, unsafe { kVTCompressionPropertyKey_YCbCrMatrix }, unsafe { kCVImageBufferYCbCrMatrix_ITU_R_709_2 });
         // Keyframes come on PLI/FIR; this only bounds the damage of a lost request.
         set_property(&session, unsafe { kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration }, &CFNumber::new_i32(120));
         {

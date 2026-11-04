@@ -11,7 +11,15 @@ pub const START_BITRATE: u32 = 600_000;
 pub const MIN_BITRATE: u32 = 100_000;
 pub const MAX_BITRATE: u32 = 2_400_000;
 pub const MIN_FPS: u32 = 5;
+/// The default frame-rate cap (Teams sends at most 30).
 pub const MAX_FPS: u32 = 30;
+/// The highest cap the settings offer.
+pub const MAX_FPS_LIMIT: u32 = 60;
+/// Encoded size caps: Teams' 1080p, 1440p, and H.264's largest frame (level 5.2, 36864
+/// macroblocks) for "native".
+pub const SIZE_1080P: (u32, u32) = (1920, 1080);
+pub const SIZE_1440P: (u32, u32) = (2560, 1440);
+pub const SIZE_4K: (u32, u32) = (4096, 2304);
 /// Documents, slides and code (Teams' `contentHint "text"`, 15 fps ideal): above this only
 /// for content that really changes every frame (video, scrolling).
 pub const TEXT_FPS: u32 = 15;
@@ -20,6 +28,32 @@ pub const KEYFRAME_GAP: Duration = Duration::from_millis(500);
 /// Unchanged content is re-sent this often, so the stream never looks dead (Chrome's
 /// zero-hertz screencast mode does the same).
 pub const IDLE_REPEAT: Duration = Duration::from_secs(1);
+/// Content unchanged this long counts as settled (see [`refresh_due`]).
+pub const SETTLE: Duration = Duration::from_millis(700);
+/// Quality refreshes spend at most this share of the bitrate.
+const REFRESH_SHARE: f64 = 0.2;
+
+/// The user's caps on the encoded size and frame rate (Settings → Screen sharing). The
+/// default is what Teams sends: 1080p, 30 fps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quality {
+    pub max_size: (u32, u32),
+    pub max_fps: u32,
+}
+
+impl Default for Quality {
+    fn default() -> Self {
+        Self { max_size: SIZE_1080P, max_fps: MAX_FPS }
+    }
+}
+
+/// The bitrate ceiling for an encoded size and frame-rate cap: the MP's 2.4 Mbit/s up to
+/// 1080p at 30 fps, scaled by the pixel count and the frame rate above that.
+pub fn ceiling(size: (u32, u32), max_fps: u32) -> u32 {
+    let area = (size.0 as f64 * size.1 as f64 / (SIZE_1080P.0 as f64 * SIZE_1080P.1 as f64)).max(1.0);
+    let rate = (max_fps as f64 / MAX_FPS as f64).max(1.0);
+    (MAX_BITRATE as f64 * area * rate) as u32
+}
 
 /// What the encoder should do now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,13 +93,20 @@ pub struct Adapter {
     twcc: Option<u64>,
     remb: Option<u64>,
     max_bitrate: u32,
+    max_fps: u32,
     keyframe_wanted: bool,
     last_keyframe: Option<Instant>,
 }
 
 impl Adapter {
-    pub fn new(max_bitrate: u32) -> Self {
-        Self { twcc: None, remb: None, max_bitrate: max_bitrate.clamp(MIN_BITRATE, MAX_BITRATE), keyframe_wanted: true, last_keyframe: None }
+    /// `max_bitrate` from [`ceiling`] (or the MP's lower cap), `max_fps` the user's cap.
+    pub fn new(max_bitrate: u32, max_fps: u32) -> Self {
+        let max_fps = max_fps.clamp(MIN_FPS, MAX_FPS_LIMIT);
+        Self { twcc: None, remb: None, max_bitrate: max_bitrate.max(MIN_BITRATE), max_fps, keyframe_wanted: true, last_keyframe: None }
+    }
+
+    pub fn max_bitrate(&self) -> u32 {
+        self.max_bitrate
     }
 
     pub fn on_twcc(&mut self, bps: u64) {
@@ -85,7 +126,7 @@ impl Adapter {
             (None, None) => START_BITRATE as u64,
         };
         let bitrate = ((estimate * 85 / 100).min(u32::MAX as u64) as u32).clamp(MIN_BITRATE, self.max_bitrate);
-        Target { bitrate, fps: fps_for(bitrate) }
+        Target { bitrate, fps: capped_fps(bitrate, self.max_bitrate, self.max_fps) }
     }
 
     /// A PLI or FIR for our sharing stream.
@@ -117,12 +158,21 @@ pub fn fps_for(bitrate: u32) -> u32 {
     }
 }
 
+/// [`fps_for`] for a raised ceiling and frame-rate cap: the bitrate is read relative to the
+/// ceiling (a 1440p60 share at half its ceiling is like 1080p30 at 1.2 Mbit/s), and the
+/// ladder is stretched to the cap. At the defaults this is [`fps_for`].
+pub fn capped_fps(bitrate: u32, max_bitrate: u32, max_fps: u32) -> u32 {
+    let relative = bitrate as u64 * MAX_BITRATE as u64 / max_bitrate.max(MAX_BITRATE) as u64;
+    (fps_for(relative as u32) * max_fps / MAX_FPS).clamp(MIN_FPS, max_fps)
+}
+
 /// The frame-rate ceiling from the content itself: `changed_per_sec` is how many frames with
 /// new content SCK delivered per second recently, at a capture rate of `fps`. Content that
-/// keeps up with the capture rate is motion and may go to [`MAX_FPS`]; anything calmer is
+/// keeps up with the capture rate is motion and may go as high as the bandwidth and the user's
+/// cap allow ([`MAX_FPS_LIMIT`] here); anything calmer is
 /// held at [`TEXT_FPS`], which costs less energy and leaves bits for sharpness.
 pub fn motion_cap(changed_per_sec: f32, fps: u32) -> u32 {
-    if changed_per_sec >= 0.8 * fps.min(TEXT_FPS) as f32 { MAX_FPS } else { TEXT_FPS }
+    if changed_per_sec >= 0.8 * fps.min(TEXT_FPS) as f32 { MAX_FPS_LIMIT } else { TEXT_FPS }
 }
 
 /// Whether to encode the newest captured frame now. `dirty`: it changed since the last
@@ -133,10 +183,22 @@ pub fn frame_due(since_last: Option<Duration>, dirty: bool, fps: u32, keyframe: 
         return true;
     }
     if dirty {
-        since >= Duration::from_secs(1) / fps.clamp(MIN_FPS, MAX_FPS) - Duration::from_millis(2)
+        since >= Duration::from_secs(1) / fps.clamp(MIN_FPS, MAX_FPS_LIMIT) - Duration::from_millis(2)
     } else {
         since >= IDLE_REPEAT
     }
+}
+
+/// Whether to re-encode settled content as a keyframe at the current bitrate. Repeats of an
+/// unchanged picture are skip frames, so text keeps the quality of the frame that last changed
+/// it: poor when that was a scroll, or a keyframe sent while the bandwidth estimate was still
+/// ramping up (measured: 34.5 dB at 600 kbit/s against 43 dB at 2.4 Mbit/s, and no gain from
+/// repeats). Due when the content has been still for [`SETTLE`] and changed since the last
+/// keyframe or the bitrate grew by half since then, at most as often as keyframes of the last
+/// one's size fit in [`REFRESH_SHARE`] of the bitrate.
+pub fn refresh_due(still_for: Duration, since_keyframe: Duration, changed: bool, keyframe_bitrate: u32, bitrate: u32, keyframe_bytes: u64) -> bool {
+    let stale = changed || bitrate as u64 * 2 >= keyframe_bitrate as u64 * 3;
+    stale && still_for >= SETTLE && since_keyframe.as_secs_f64() * bitrate as f64 * REFRESH_SHARE >= keyframe_bytes as f64 * 8.0
 }
 
 /// Whether two images have the same bytes in the first `width` bytes of each of `rows` rows
@@ -165,7 +227,7 @@ mod tests {
 
     #[test]
     fn bitrate_follows_the_lower_estimate() {
-        let mut a = Adapter::new(MAX_BITRATE);
+        let mut a = Adapter::new(MAX_BITRATE, MAX_FPS);
         assert_eq!(a.target(), Target { bitrate: 510_000, fps: 10 });
         a.on_twcc(2_000_000);
         assert_eq!(a.target(), Target { bitrate: 1_700_000, fps: 24 });
@@ -177,7 +239,7 @@ mod tests {
         a.on_twcc(100_000_000);
         assert_eq!(a.target(), Target { bitrate: MAX_BITRATE, fps: MAX_FPS });
         // The MP's own cap.
-        let mut b = Adapter::new(1_000_000);
+        let mut b = Adapter::new(1_000_000, MAX_FPS);
         b.on_twcc(100_000_000);
         assert_eq!(b.target(), Target { bitrate: 1_000_000, fps: 15 });
     }
@@ -188,9 +250,38 @@ mod tests {
     }
 
     #[test]
+    fn ceiling_scales_above_1080p30() {
+        // Teams' own range keeps the MP's 2.4 Mbit/s.
+        assert_eq!(ceiling(SIZE_1080P, 30), MAX_BITRATE);
+        assert_eq!(ceiling((1662, 1080), 15), MAX_BITRATE);
+        assert_eq!(ceiling(SIZE_1080P, 60), 4_800_000);
+        assert_eq!(ceiling(SIZE_1440P, 30), 4_266_666);
+        assert_eq!(ceiling(SIZE_1440P, 60), 8_533_333);
+        assert_eq!(ceiling(SIZE_4K, 60), 21_845_333);
+    }
+
+    #[test]
+    fn frame_rate_follows_the_caps() {
+        // The defaults are the plain ladder.
+        for b in [100_000, 500_000, 1_000_000, 2_000_000, 2_400_000] {
+            assert_eq!(capped_fps(b, MAX_BITRATE, MAX_FPS), fps_for(b));
+        }
+        // 15 fps cap: the ladder halves, never below the floor.
+        assert_eq!([100_000, 1_000_000, 2_400_000].map(|b| capped_fps(b, MAX_BITRATE, 15)), [5, 7, 15]);
+        // 1440p60: the bitrate counts relative to its 8.5 Mbit/s ceiling.
+        let top = ceiling(SIZE_1440P, 60);
+        assert_eq!([600_000, 2_400_000, 6_000_000, top].map(|b| capped_fps(b, top, 60)), [10, 20, 48, 60]);
+        let mut a = Adapter::new(top, 60);
+        a.on_twcc(100_000_000);
+        assert_eq!(a.target(), Target { bitrate: top, fps: 60 });
+        // An MP cap below the default ceiling keeps the plain ladder.
+        assert_eq!(capped_fps(1_000_000, 1_000_000, MAX_FPS), 15);
+    }
+
+    #[test]
     fn keyframes_are_throttled() {
         let t = Instant::now();
-        let mut a = Adapter::new(MAX_BITRATE);
+        let mut a = Adapter::new(MAX_BITRATE, MAX_FPS);
         // The first frame is a keyframe.
         assert!(a.take_keyframe(t));
         assert!(!a.take_keyframe(t));
@@ -209,10 +300,10 @@ mod tests {
         assert_eq!(motion_cap(0.0, 15), TEXT_FPS);
         assert_eq!(motion_cap(3.0, 15), TEXT_FPS);
         // A video: every captured frame changes.
-        assert_eq!(motion_cap(15.0, 15), MAX_FPS);
-        assert_eq!(motion_cap(24.0, 30), MAX_FPS);
+        assert_eq!(motion_cap(15.0, 15), MAX_FPS_LIMIT);
+        assert_eq!(motion_cap(24.0, 30), MAX_FPS_LIMIT);
         // At a low bandwidth rate the judgement is relative to that rate.
-        assert_eq!(motion_cap(9.0, 10), MAX_FPS);
+        assert_eq!(motion_cap(9.0, 10), MAX_FPS_LIMIT);
         assert_eq!(motion_cap(4.0, 10), TEXT_FPS);
     }
 
@@ -224,11 +315,29 @@ mod tests {
         assert!(!frame_due(Some(ms(30)), true, 15, false));
         assert!(frame_due(Some(ms(66)), true, 15, false));
         assert!(frame_due(Some(ms(33)), true, 30, false));
+        assert!(frame_due(Some(ms(16)), true, 60, false));
         // Unchanged content: only the 1 s repeat.
         assert!(!frame_due(Some(ms(500)), false, 30, false));
         assert!(frame_due(Some(IDLE_REPEAT), false, 30, false));
         // A keyframe request goes out at once.
         assert!(frame_due(Some(ms(1)), false, 5, true));
+    }
+
+    #[test]
+    fn settled_content_is_refreshed() {
+        let s = Duration::from_secs;
+        // A keyframe sent at 600 kbit/s (120 KB), then the estimate reached 2.4 Mbit/s.
+        assert!(refresh_due(SETTLE, s(5), false, 600_000, 2_400_000, 120_000));
+        // Not while the content still moves.
+        assert!(!refresh_due(SETTLE / 2, s(5), true, 600_000, 2_400_000, 120_000));
+        // Nothing new: same content, same bitrate (or less than half again).
+        assert!(!refresh_due(s(10), s(30), false, 2_000_000, 2_400_000, 120_000));
+        assert!(refresh_due(s(10), s(30), false, 1_600_000, 2_400_000, 120_000));
+        // A scroll ended: refresh, but keyframes stay under a fifth of the bitrate
+        // (200 KB at 2.4 Mbit/s: one per 3.3 s; at 300 kbit/s: one per 27 s).
+        assert!(!refresh_due(SETTLE, s(3), true, 2_400_000, 2_400_000, 200_000));
+        assert!(refresh_due(SETTLE, s(4), true, 2_400_000, 2_400_000, 200_000));
+        assert!(!refresh_due(SETTLE, s(20), true, 300_000, 300_000, 200_000));
     }
 
     #[test]

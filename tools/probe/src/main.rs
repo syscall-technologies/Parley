@@ -22,11 +22,16 @@
 //!                                 Refuses when there is none, unless --create-new; --print-only shows the file
 //!     probe call dev-meeting-restore [--out <path>]  rebuild that file from the existing "msteams-rework dev
 //!                                 meeting" chat (read-only GETs; default path as above)
-//!     probe call meetnow [secs] --share <display|title>  also share the main display or the window whose
-//!                                 title contains <title> (M12), stop 12 s before leaving
+//!     probe call meetnow [secs] --share <display|title> [--res 1080p|1440p|native] [--fps 15|30|60]
+//!                                 also share the main display or the window whose title contains <title>
+//!                                 (M12), stop 12 s before leaving; --res/--fps raise the caps (default
+//!                                 1080p, 30 fps, like Teams); secs must come before them
 //!     probe call echo [secs] [--audio|--tone]      echo test call, hang up after secs (default 30, max 120)
-//!     probe share-bench <display|title> [secs] [--bitrate bps]  capture + encode + packetize locally, no
-//!                                 network (M12 CPU/energy baseline); bitrate fixed (default the ladder top)
+//!     probe share-bench <display|title> [secs] [--bitrate bps] [--ramp] [--dump file.h264] [--res ..] [--fps ..]
+//!                                 capture + encode + packetize locally, no network (M12 CPU/energy
+//!                                 baseline); bitrate fixed (default the ceiling for the caps); --ramp starts
+//!                                 at the call's start target for 3 s like a live share; --dump writes the
+//!                                 stream as Annex B (ffmpeg); --res/--fps as for `call meetnow`
 //!                                 audio: silence out by default; --tone sends a 440 Hz tone and decodes
 //!                                 the bot (nothing played); --audio sends the mic and plays to the speaker
 //!     probe audio-devices         list input and output devices, play 1 s of silence on the default speaker
@@ -194,7 +199,7 @@ fn main() {
                     file.display(), teams_core::calling::DEV_MEETING_TOPIC);
                 std::process::exit(1);
             }
-            rt.block_on(call(&args[1], secs, audio, share))
+            rt.block_on(call(&args[1], secs, audio, share.map(|s| (s, share_quality(&args)))))
         }
         Some("call") if args.get(1).is_some_and(|a| a == "dev-meeting-restore") => {
             let out = args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1));
@@ -204,7 +209,8 @@ fn main() {
         Some("share-bench") if args.len() >= 2 => {
             let secs = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20u64);
             let bitrate = args.iter().position(|a| a == "--bitrate").and_then(|i| args.get(i + 1)?.parse().ok());
-            share_bench(&args[1], secs, bitrate)
+            let dump = args.iter().position(|a| a == "--dump").and_then(|i| args.get(i + 1));
+            share_bench(&args[1], secs, bitrate, share_quality(&args), args.iter().any(|a| a == "--ramp"), dump.map(String::as_str))
         }
         Some("audio-devices") => {
             for (what, list) in [("input", teams_media::audio::input_devices()), ("output", teams_media::audio::output_devices())] {
@@ -585,7 +591,7 @@ async fn presence_cmd(set: Option<&str>) -> Result<()> {
 
 /// A live call (M9 signaling, M10 media: ICE + DTLS-SRTP, Opus silence out): logs the
 /// sequence with timings. Always leaves, also on errors, Ctrl-C and timeout.
-async fn call(kind: &str, secs: u64, audio: teams_media::audio::AudioConfig, share: Option<String>) -> Result<()> {
+async fn call(kind: &str, secs: u64, audio: teams_media::audio::AudioConfig, share: Option<(String, teams_media::share::Quality)>) -> Result<()> {
     use std::sync::Arc;
     use std::time::Duration;
     use teams_core::calling::{self, Call, Me, OfferParams};
@@ -642,8 +648,8 @@ async fn call(kind: &str, secs: u64, audio: teams_media::audio::AudioConfig, sha
 
     let mut media = Some(media);
     let mut running = None;
-    let share = match share.as_deref() {
-        Some(target) => Some(share_source(target)?),
+    let share = match share {
+        Some((target, quality)) => Some((share_source(&target)?, quality)),
         None => None,
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| Error::Other(e.to_string()))?;
@@ -690,7 +696,7 @@ async fn run_call(
     media: &mut Option<teams_media::Media>,
     running: &mut Option<teams_media::Running>,
     audio: teams_media::audio::AudioConfig,
-    share: Option<ShareSource>,
+    share: Option<(ShareSource, teams_media::share::Quality)>,
     log: &impl Fn(String),
 ) -> Result<()> {
     use std::time::Duration;
@@ -755,7 +761,7 @@ async fn in_call(
     running: &mut Option<teams_media::Running>,
     mut add: Option<tokio::task::JoinHandle<Result<std::time::Duration>>>,
     audio: teams_media::audio::AudioConfig,
-    share: Option<ShareSource>,
+    share: Option<(ShareSource, teams_media::share::Quality)>,
     log: &impl Fn(String),
 ) -> Result<()> {
     // With real or test audio, stay unmuted (an ear test should not go silent for 4 s).
@@ -818,10 +824,10 @@ async fn in_call(
                 let Some(at) = accepted_at else { continue };
                 let after = at.elapsed().as_secs();
                 // Share from 3 s after acceptance until 12 s before the end.
-                if let (Some(source), Some(m)) = (&share, running.as_ref()) {
+                if let (Some((source, quality)), Some(m)) = (&share, running.as_ref()) {
                     if !sharing && step >= 1 && after >= 3 && after + 15 < secs {
                         sharing = true;
-                        let size = start_share(m, source).map_err(teams_core::Error::Other)?;
+                        let size = start_share(m, source, *quality).map_err(teams_core::Error::Other)?;
                         log(format!("share: capturing {:?} at {}x{}", source_title(source), size.0, size.1));
                         match call.start_sharing(session).await {
                             Ok(()) => log("POST updateParticipantProperties (screenSharer) + updateMediaDescriptions (mid 11 sendonly) -> ok".into()),
@@ -890,8 +896,8 @@ fn share_stats(s: &teams_media::ShareStats) -> String {
         return String::new();
     }
     format!(
-        " | share: captured {} idle {} encoded {} (key {}) {} pkts {} KB, dropped {} err {} | PLI/FIR {} NACK {} RR {} lost {} rtt {} ms | twcc {} remb {} kbit/s -> target {} kbit/s {} fps",
-        s.captured, s.idle, s.frames, s.keyframes, s.packets, s.bytes / 1000, s.dropped, s.encode_errors, s.keyframe_requests, s.nacks,
+        " | share: captured {} idle {} encoded {} (key {}, refresh {}) {} pkts {} KB, dropped {} err {} | PLI/FIR {} NACK {} RR {} lost {} rtt {} ms | twcc {} remb {} kbit/s -> target {} kbit/s {} fps",
+        s.captured, s.idle, s.frames, s.keyframes, s.refreshes, s.packets, s.bytes / 1000, s.dropped, s.encode_errors, s.keyframe_requests, s.nacks,
         if s.remote_reports { "yes" } else { "no" }, s.remote_lost, s.rtt_ms, s.twcc_bps / 1000, s.remb_bps / 1000, s.target_bps / 1000, s.target_fps
     )
 }
@@ -899,24 +905,38 @@ fn share_stats(s: &teams_media::ShareStats) -> String {
 /// The sharing pipeline without a call: SCK → VideoToolbox → H.264 RTP payloads, at a fixed
 /// bitrate (as if the network allowed it). Prints the counters every 5 s.
 #[cfg(target_os = "macos")]
-fn share_bench(target: &str, secs: u64, bitrate: Option<u32>) -> Result<()> {
+fn share_bench(target: &str, secs: u64, bitrate: Option<u32>, quality: teams_media::share::Quality, ramp: bool, dump: Option<&str>) -> Result<()> {
+    use std::io::Write;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use teams_media::{h264, share};
     let source = share_source(target)?;
     let controls = Arc::new(share::Controls::default());
-    let bitrate = bitrate.unwrap_or(share::MAX_BITRATE);
-    controls.bitrate.store(bitrate, Ordering::Relaxed);
-    controls.fps.store(share::fps_for(bitrate), Ordering::Relaxed);
     let (tx, rx) = std::sync::mpsc::channel();
-    let capture = teams_media::screen::Capture::start(&source, controls.clone(), tx).map_err(Error::Other)?;
+    let capture = teams_media::screen::Capture::start(&source, quality.max_size, controls.clone(), tx).map_err(Error::Other)?;
+    let top = share::ceiling(capture.size, quality.max_fps);
+    let bitrate = bitrate.unwrap_or(top);
+    let fps = |b| share::capped_fps(b, top, quality.max_fps);
+    // A live share starts where the media thread's adapter does, before any estimate.
+    let first = if ramp { share::Adapter::new(bitrate, quality.max_fps).target().bitrate } else { bitrate };
+    controls.bitrate.store(first, Ordering::Relaxed);
+    controls.fps.store(fps(first), Ordering::Relaxed);
     println!("share-bench: {} at {}x{}, {} kbit/s, {secs} s (pid {})", source_title(&source), capture.size.0, capture.size.1, bitrate / 1000, std::process::id());
+    let mut dump = dump.map(std::fs::File::create).transpose().map_err(|e| Error::Other(e.to_string()))?;
     let start = Instant::now();
     let (mut frames, mut keys, mut bytes, mut packets) = (0u64, 0u64, 0u64, 0u64);
     let mut next = start + std::time::Duration::from_secs(5);
     while start.elapsed().as_secs() < secs {
+        if ramp && start.elapsed().as_secs() >= 3 {
+            controls.bitrate.store(bitrate, Ordering::Relaxed);
+            controls.fps.store(fps(bitrate), Ordering::Relaxed);
+        }
         if let Ok(f) = rx.recv_timeout(std::time::Duration::from_millis(100)) {
             packets += h264::packetize(&h264::avcc_nalus(&f.data), 1000).len() as u64;
+            if let Some(file) = &mut dump {
+                let annex_b: Vec<u8> = h264::avcc_nalus(&f.data).into_iter().flat_map(|n| [&[0, 0, 0, 1][..], n].concat()).collect();
+                file.write_all(&annex_b).map_err(|e| Error::Other(e.to_string()))?;
+            }
             frames += 1;
             keys += f.keyframe as u64;
             bytes += f.data.len() as u64;
@@ -926,9 +946,9 @@ fn share_bench(target: &str, secs: u64, bitrate: Option<u32>) -> Result<()> {
             let s = capture.stats();
             let t = start.elapsed().as_secs_f64();
             println!(
-                "{t:6.1}s captured {} idle {} encoded {frames} (key {keys}) {packets} pkts, {:.0} kbit/s, {:.1} fps, err {}",
-                s.complete.load(Ordering::Relaxed), s.idle.load(Ordering::Relaxed), bytes as f64 * 8.0 / t / 1000.0, frames as f64 / t,
-                s.encode_errors.load(Ordering::Relaxed)
+                "{t:6.1}s captured {} idle {} encoded {frames} (key {keys}, refresh {}) {packets} pkts, {:.0} kbit/s, {:.1} fps, err {}",
+                s.complete.load(Ordering::Relaxed), s.idle.load(Ordering::Relaxed), s.refreshes.load(Ordering::Relaxed), bytes as f64 * 8.0 / t / 1000.0,
+                frames as f64 / t, s.encode_errors.load(Ordering::Relaxed)
             );
         }
     }
@@ -963,13 +983,26 @@ fn share_source(_: &str) -> Result<ShareSource> {
     Err(Error::Other("sharing needs macOS".into()))
 }
 
+/// `--res 1080p|1440p|native` and `--fps 15|30|60` (the app's Screen sharing settings).
+fn share_quality(args: &[String]) -> teams_media::share::Quality {
+    use teams_media::share::{self, Quality};
+    let value = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).map(String::as_str);
+    let max_size = match value("--res") {
+        Some("1440p") => share::SIZE_1440P,
+        Some("native") => share::SIZE_4K,
+        _ => share::SIZE_1080P,
+    };
+    let max_fps = value("--fps").and_then(|f| f.parse().ok()).unwrap_or(share::MAX_FPS).clamp(share::MIN_FPS, share::MAX_FPS_LIMIT);
+    Quality { max_size, max_fps }
+}
+
 #[cfg(target_os = "macos")]
-fn start_share(m: &teams_media::Running, source: &ShareSource) -> std::result::Result<(u32, u32), String> {
-    m.start_share(source)
+fn start_share(m: &teams_media::Running, source: &ShareSource, quality: teams_media::share::Quality) -> std::result::Result<(u32, u32), String> {
+    m.start_share(source, quality)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn start_share(_: &teams_media::Running, _: &ShareSource) -> std::result::Result<(u32, u32), String> {
+fn start_share(_: &teams_media::Running, _: &ShareSource, _: teams_media::share::Quality) -> std::result::Result<(u32, u32), String> {
     Err("sharing needs macOS".into())
 }
 

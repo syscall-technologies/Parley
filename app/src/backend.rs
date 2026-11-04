@@ -14,6 +14,7 @@ use teams_core::presence::{self, Availability, PresenceBatch};
 use teams_core::trouter::{self, Event};
 use teams_core::{Session, ams, calling};
 use teams_media::audio::AudioConfig;
+use teams_media::share::Quality;
 use teams_store::{Store, sync};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -599,7 +600,8 @@ impl Backend {
     /// Starts a call (M11): its own calling Trouter socket, the join, then media on the
     /// MP's answer. Updates arrive on `updates`; the call always ends with
     /// [`CallUpdate::Ended`], after our leave when we were in.
-    pub fn start_call(&self, target: CallTarget, audio: AudioConfig, updates: mpsc::UnboundedSender<CallUpdate>) -> CallHandle {
+    /// `quality`: the screen sharing caps (Settings → Screen sharing).
+    pub fn start_call(&self, target: CallTarget, audio: AudioConfig, quality: Quality, updates: mpsc::UnboundedSender<CallUpdate>) -> CallHandle {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let me = calling::Me {
@@ -613,7 +615,7 @@ impl Backend {
         let active = self.active_call.clone();
         self.spawn(async move {
             let _done = done_tx;
-            let r = run_call(session, me, target, audio, cmd_rx, &updates).await;
+            let r = run_call(session, me, target, audio, quality, cmd_rx, &updates).await;
             *active.lock().unwrap() = None;
             let _ = updates.send(CallUpdate::Ended(r.err()));
         });
@@ -811,6 +813,7 @@ async fn run_call(
     me: calling::Me,
     target: CallTarget,
     audio: AudioConfig,
+    quality: Quality,
     mut cmds: mpsc::UnboundedReceiver<CallCmd>,
     updates: &mpsc::UnboundedSender<CallUpdate>,
 ) -> Result<()> {
@@ -819,7 +822,7 @@ async fn run_call(
     let trouter_task = tokio::spawn(trouter::run_as(session.clone(), epid.clone(), &calling::TROUTER, tr_tx));
     let mut call = None;
     let mut running = None;
-    let r = call_loop(&session, me, target, audio, &mut cmds, &mut tr_rx, &mut call, &mut running, updates).await;
+    let r = call_loop(&session, me, target, audio, quality, &mut cmds, &mut tr_rx, &mut call, &mut running, updates).await;
     if let Some(c) = call.as_ref().filter(|c: &&calling::Call| c.conversation.is_some()) {
         match c.leave(&session).await {
             Ok(()) => log::info!("call: left"),
@@ -842,6 +845,7 @@ async fn call_loop(
     me: calling::Me,
     target: CallTarget,
     audio: AudioConfig,
+    #[allow(unused_variables)] quality: Quality,
     cmds: &mut mpsc::UnboundedReceiver<CallCmd>,
     tr_rx: &mut mpsc::UnboundedReceiver<Event>,
     call: &mut Option<calling::Call>,
@@ -912,7 +916,7 @@ async fn call_loop(
                 #[cfg(target_os = "macos")]
                 Some(CallCmd::Share(Some(source))) => {
                     let started = match running.as_ref() {
-                        Some(m) => m.start_share(&source),
+                        Some(m) => m.start_share(&source, quality),
                         None => Err("not connected yet".into()),
                     };
                     match started {

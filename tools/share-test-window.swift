@@ -1,13 +1,16 @@
 // A synthetic window to share in automated runs (Boss's privacy rule: never share real
 // windows). Title "msteams share test". A static test pattern by default; `--moving` scrolls
 // text and moves a bar at 60 fps (worst case for the encoder); `--fullscreen` covers the
-// main display (for the 60 s measurement, so a display share shows only this pattern).
-//   swift tools/share-test-window.swift [--moving] [--fullscreen]
+// main display (for the 60 s measurement, so a display share shows only this pattern);
+// `--large` is a borderless 2560×1440 pt window (a 5K display's worth of pixels) parked
+// almost entirely off-screen, for offline quality checks without covering the screen.
+//   swift tools/share-test-window.swift [--moving] [--fullscreen | --large]
 import AppKit
 
 let args = CommandLine.arguments
 let moving = args.contains("--moving")
 let fullscreen = args.contains("--fullscreen")
+let large = args.contains("--large")
 
 final class Pattern: NSView {
     var t = 0.0
@@ -47,12 +50,14 @@ let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
 let screen = NSScreen.main!.frame
-let rect = fullscreen ? screen : NSRect(x: 200, y: 200, width: 960, height: 600)
-let style: NSWindow.StyleMask = fullscreen ? [.borderless] : [.titled, .closable, .resizable]
+let rect = fullscreen ? screen
+    : large ? NSRect(x: screen.minX - 2560 + 40, y: screen.minY - 1440 + 40, width: 2560, height: 1440)
+    : NSRect(x: 200, y: 200, width: 960, height: 600)
+let style: NSWindow.StyleMask = fullscreen || large ? [.borderless] : [.titled, .closable, .resizable]
 let window = NSWindow(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
 window.title = "msteams share test"
 if fullscreen { window.level = .screenSaver }
-let view = Pattern(frame: rect)
+let view = Pattern(frame: NSRect(origin: .zero, size: rect.size))
 window.contentView = view
 window.makeKeyAndOrderFront(nil)
 app.activate(ignoringOtherApps: true)

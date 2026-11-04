@@ -32,7 +32,7 @@ use crate::calls::CallsView;
 use crate::chat_list::{self, Filter, Item, RowKind, Section};
 use crate::conversation::{ConversationView, JumpMissed, OpenChatWith, format_time};
 use crate::platform;
-use crate::settings::{MessageLayout, Settings, ThemePref};
+use crate::settings::{MessageLayout, Settings, ShareFrameRate, ShareResolution, ThemePref};
 use crate::theme;
 use crate::stats::StatsView;
 use teams_media::audio::{AudioConfig, DeviceInfo, Sink, Source};
@@ -168,6 +168,9 @@ enum RowPicture {
     /// Channel or team: the team's group id.
     Team(String),
 }
+
+/// Shown under the Screen sharing settings when they go past what Teams sends (docs/calling.md §15).
+const SHARE_BEYOND_TEAMS_HINT: &str = "More than Teams itself sends (1080p, 30 fps). The meeting server accepts it, but viewers on slow connections or older devices may get a choppier picture, or none.";
 
 pub struct Shell {
     state: State,
@@ -369,7 +372,7 @@ impl Shell {
             audio = AudioConfig { source: Source::Tone, sink: Sink::Discard };
         }
         let (tx, rx) = mpsc::unbounded_channel();
-        let handle = backend.start_call(target, audio, tx);
+        let handle = backend.start_call(target, audio, self.settings.share_quality(), tx);
         let view = cx.new(|cx| CallView::new(backend, handle, rx, title, cx));
         cx.subscribe(&view, |shell, _, _: &CallClosed, cx| {
             shell.call = None;
@@ -1613,6 +1616,51 @@ impl Shell {
                     .into_any_element(),
                 theme,
             ))
+            .child(section("Screen sharing"))
+            .child({
+                let shell = cx.entity().downgrade();
+                // A dropdown of fixed choices; `set` stores the picked index.
+                let choice = |id: &'static str, labels: Vec<&'static str>, current: usize, set: fn(&mut Settings, usize)| {
+                    let shell = shell.clone();
+                    Button::new(id).outline().small().label(labels[current]).dropdown_caret(true).dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |mut menu, _, _| {
+                        for (i, label) in labels.iter().enumerate() {
+                            let shell = shell.clone();
+                            menu = menu.item(PopupMenuItem::new(*label).checked(i == current).on_click(move |_, _, cx| {
+                                if let Some(s) = shell.upgrade() {
+                                    s.update(cx, |s, cx| s.update_settings(cx, |st| set(st, i)));
+                                }
+                            }));
+                        }
+                        menu
+                    })
+                    .into_any_element()
+                };
+                let (res, fps) = (self.settings.share_resolution, self.settings.share_frame_rate);
+                div()
+                    .child(setting(
+                        "Resolution",
+                        "Auto shares like Teams, at most 1080p. Used from the next call on.",
+                        choice(
+                            "share-res",
+                            ShareResolution::ALL.map(ShareResolution::label).to_vec(),
+                            ShareResolution::ALL.iter().position(|r| *r == res).unwrap_or(0),
+                            |st, i| st.share_resolution = ShareResolution::ALL[i],
+                        ),
+                        theme,
+                    ))
+                    .child(setting(
+                        "Frame rate",
+                        "The most per second; still pages and documents go at 15 or less. Used from the next call on.",
+                        choice(
+                            "share-fps",
+                            ShareFrameRate::ALL.map(ShareFrameRate::label).to_vec(),
+                            ShareFrameRate::ALL.iter().position(|f| *f == fps).unwrap_or(0),
+                            |st, i| st.share_frame_rate = ShareFrameRate::ALL[i],
+                        ),
+                        theme,
+                    ))
+                    .children(self.settings.share_beyond_teams().then(|| div().py_2().text_xs().text_color(theme.danger).child(SHARE_BEYOND_TEAMS_HINT)))
+            })
             .child(section("Appearance"))
             .child(setting(
                 "Show resource usage bar",
