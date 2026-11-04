@@ -9,7 +9,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - M0–M4 and M6 are done.
   - **M5** (compose) is implemented, with its API verified live; the UI click-through is deferred.
   - **M7** (non-call features) is about two-thirds done.
-- **Phase 2** (meetings and screenshare): M8 static recon done 2026-11-03, and Boss's call captures analysed 2026-11-04 (`docs/calling.md`). The HTTP signaling, the Trouter callbacks and both SDPs are verified; only the calling registrar values, TRAP and MCP are open. Calls tab with call history done 2026-11-03. **Phase 3** (Linux and Windows) hasn't started.
+- **Phase 2** (meetings and screenshare): M8 recon done (static 2026-11-03, Boss's captures 2026-11-04, startup netlog for the calling registration and TRAP). **M9 signaling works live** (2026-11-04: Meet now and the echo test call, alone, no media; we are not in the roster until media connects, which moved to M10). Only MCP is still unknown. Calls tab with call history done 2026-11-03. **Phase 3** (Linux and Windows) hasn't started.
 - 100 tests pass (`cargo test --workspace`). The ponytail quality review's must/should findings are all fixed (`ponytail-review-2026-11-02.md` and `review-fixes-report-2026-11-02.md` sit next to the repo, in `/Users/seb/orca/workspaces/msteams-rework/`). The working tree is committed. The full history is in `git log` and the dated entries below.
 
 ### What works today, against Boss's real tenant
@@ -46,7 +46,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
 
 ### How to run
 - App: `cargo run -p msteams --release`, or `scripts/bundle-macos.sh release && open target/release/msteams.app` (the bundle is needed for notifications).
-- CLI probe: `cargo run -p probe -- <cmd>`. Commands: whoami, sync, chats, history, send, act, sendimg, search, listen, presence, manage, sections-selftest, nss-selftest, get <svc> <path>…
+- CLI probe: `cargo run -p probe -- <cmd>`. Commands: whoami, sync, chats, history, send, act, sendimg, search, listen, presence, manage, sections-selftest, nss-selftest, `call meetnow|echo [secs]` (live call, alone, max 120 s; `PROBE_CALL_DUMP=<dir>` keeps callback bodies), get <svc> <path>…
 - Dev aids:
   - `MSTEAMS_DEBUG_OPEN=<n | conv id | tab:activity|teams|calendar|calls|settings | search:<q> | jump:<q> | activity:<n> | filter:<name>>`
   - `MSTEAMS_DEBUG_NOTIFY=1`
@@ -103,6 +103,7 @@ These are listed in `plan.md` under "Deferred checks":
   - Auth: `auth`, `authz`, `session`, `secret`.
   - Chat data: `chat`, `csa`, `mt`, `ams`, `richtext`, `activity`, `calls`.
   - Other services: `calendar`, `presence`, `notifications` (NSS), `search` (Substrate), `trouter`.
+  - Calls: `calling` (M9 signaling: Meet now, join, test call, mute, leave, MS-SDP offer, calling Trouter callbacks).
 - `crates/teams-store`: SQLite cache (sidebar, messages, profiles, cursors, kv) and sync.
 - `crates/teams-login`: webview sign-in.
 - `app/`: the gpui desktop app.
@@ -112,6 +113,27 @@ These are listed in `plan.md` under "Deferred checks":
 - `tools/probe`: CLI for protocol work.
 - `docs/protocol.md`: every endpoint we use, as observed and verified.
 - `captures/`: HAR files (gitignored, never committed).
+
+---
+
+## 2026-11-04: M9 signaling: Meet now and the echo test call, live, no media
+
+**Recon (offline):** Boss's `captures/startup-netlog.json` was parsed with throwaway Python in the session scratchpad (nothing copied into the repo, tokens and ids redacted). It answers the two M8 leftovers: the calling Trouter registration (`ua:"SkypeSpaces"` socket, registrar `appId:"SkypeSpacesWeb"`, `templateKey:"SkypeSpacesWeb_2.6"`, `context:""`, TTL 3600) and TRAP (`GET https://teams.cloud.microsoft/trap/tokens`, `X-Skypetoken` + `api-version: 2`, `expires: 604800` = 7 days; URL from ECS `MDN_TRAP`). `docs/calling.md` §2, §4, §7, §10 updated.
+
+**Code:**
+- `trouter`: a `Client` profile (ua, appId, templateKey, reply builder); `run` keeps the chat profile, `run_as` runs another. Request bodies flagged `X-Microsoft-Skype-Content-Encoding: gzip` are inflated (base64 → gzip, zlib fallback), headers matched case-insensitively. `unregister` (`DELETE registrar/<epid>`).
+- `calling` (new): `TROUTER` profile whose reply acknowledges `call/acceptance` in the Trouter reply body; builders for MT Meet now, the meeting epconv body, the join/test-call body (`callInvitation` + offer), the echo-bot `/add`, `updateEndpointState` (mute), leave and keepalive; parsers for Meet now, conversation, `call/acceptance`, roster, root `evt` pushes and callback paths; a `Call` that routes callbacks and holds the links; the MS-SDP offer in the web client's 13-line shape (Opus/G.711/G.722 + H.264 only, one host candidate on a real UDP socket, DTLS fingerprint of an `rcgen` self-signed cert). New deps: `flate2`, `rcgen` (ring).
+- `probe call meetnow|echo [secs]` (default 30, max 120): logs the sequence with timings; mute, unmute and one keepalive after acceptance; keeps the broker long-poll; always leaves (error, Ctrl-C, timeout) and unregisters the calling socket.
+- 13 new unit tests (capture-shaped, redacted payloads): callback links/paths, the acceptance ack reply, Meet now parse, epconv/join/test-call/add/mute/leave bodies, conversation/acceptance/roster/root-event parsers, `Call` routing, offer shape, fingerprint, gzip bodies.
+
+**Live (5 runs, Boss's tenant, alone, each under 2 min 10 s, each ended by our leave → 204 and `call/end`):** 1 echo test call (20 s) and 4 Meet now (30, 120, 25, 20 s).
+- **Verified:** calling socket connect + registration; MT create → epconv 201 → join 200; `conversationUpdate` ×4 and `call/acceptance` with the MP's SDP answer (setup:passive, no ice-lite, relay candidates on 3478) arrive on our calling socket, ~0.8 s after the join; our acknowledgement in the Trouter reply is accepted; `updateEndpointState` (post-join, mute, unmute) 200; `callLeg` keepalive 200; leave 204; the echo bot `/add` 202 (after ~8.8 s); broker long-poll 202 with no message.
+- **What the MP does without ICE:** nothing; 0 packets to our host candidate, and the call stayed up for the whole 120 s run (no drop observed within 2 minutes).
+- **Not met: the roster.** No `rosterUpdate`, no evt 115, and `POST getAllParticipants` returns `{"participants":[]}`. In capture d the roster came ~1 s after acceptance, once ICE+DTLS connected, so roster presence needs media. The coordinator chose to move this check to M10 (plan.md). The cc `participantLegs` GET needs a SEAL token (401).
+- **Only unit-tested:** `rosterUpdate`, root `evt` and `conversationEnd` parsing (never received live); incoming calls on the calling registration.
+- Side effect: four "msteams-rework probe" Meet now meeting chats now exist in Boss's chat list (nothing was posted in them; nobody was invited).
+- **Not changed:** the app (Calendar Join still opens the browser).
+- **Tests:** `cargo test --workspace` passes (113, of which 75 in teams-core), `cargo build -p msteams` has no new warnings.
 
 ---
 

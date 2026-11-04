@@ -193,14 +193,16 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
   - Still missing: the calling registrar values and the TRAP URL (one startup netlog, `docs/calling.md` §10), and the MCP data-channel schemas (needs our own media, M10).
 - M8 is complete enough for M9; only the startup netlog is optional.
 
-- [ ] **M9 Signaling**
+- [x] **M9 Signaling** (2026-11-04; the roster check moved to M10)
 - Conversation and call-controller messages: join, roster, admit, mute and hang-up.
 - Verify: our client shows up in a meeting's roster, with no media yet.
-- Ready from the captures: the epconv/join/leave bodies, updateEndpointState (mute), publishState/removeState (hand) and sendMessage (reactions); the headers; the Meet now creation. M9 can start with Meet now: send an offer with the same 13-line shape (media will not connect yet), then log every `callAgent/…` Trouter push our chat socket receives. That also answers whether the chat registration is enough.
+- Done: `teams-core::calling` + `probe call meetnow|echo`, on a separate calling Trouter socket registered as `SkypeSpacesWeb` (values from the startup netlog). Verified live, alone: Meet now create, epconv, join with our MS-SDP offer, `call/acceptance` (MP answer, acked in the Trouter reply), mute/unmute, keepalive, leave; the echo test call. The MP keeps a media-less call for at least 120 s.
+- **Not met: the roster.** Without media the server never lists us (`getAllParticipants` empty, no `rosterUpdate`, no evt 115); in the web capture the roster arrives once ICE+DTLS connect. Coordinator decision: verify it in M10. Admit and hand/reactions are not wired yet (bodies known, `docs/calling.md` §5f/§6e). See `docs/calling.md` §12.
 
 - [ ] **M10 Media transport**
 - ICE, SDES and DTLS SRTP, RTP and RTCP, including Microsoft's extensions.
 - Evaluate `str0m` (sans-IO WebRTC in Rust) and extend it, or build on the `webrtc-rs` components.
+- Verify (carried over from M9): after ICE+DTLS connect, our endpoint appears in the Meet now roster (`rosterUpdate`, evt 115, `getAllParticipants`). TURN credentials come from `GET /trap/tokens` (`docs/calling.md` §7).
 
 - [ ] **M11 Audio and video in**
 - Audio: Opus through `cpal`, with echo cancellation.

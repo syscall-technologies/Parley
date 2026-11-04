@@ -1,0 +1,993 @@
+//! Call signaling (NGC, M9): Meet now, joining its conversation, the echo test call,
+//! mute and leave. Requests go to epconv and then to links the server returns; the server
+//! answers by POSTing to our Trouter callback URLs (a second, calling-registered socket,
+//! see [`TROUTER`]). No media yet: the SDP offer is well formed, but nothing answers ICE.
+//! Shapes and sequences: docs/calling.md §4–§7.
+
+use std::net::{IpAddr, UdpSocket};
+
+use serde_json::{Map, Value, json};
+
+use crate::trouter::{self, uuid_v4};
+use crate::{Error, Result, Session, auth};
+
+/// `X-Microsoft-Skype-Client` (and `pstnContent.platformName`) of the captured web client.
+pub const CLIENT: &str = "SkypeSpaces/1415/26101515216/os=macos; osVer=10.15.7; deviceType=computer; browser=chrome; browserVer=156.0.0.0/TsCallingVersion=2026.40.01.8/Ovb=1d7b6785828ef72ea1ae3da94082435119a87860";
+/// Copied verbatim from the web client (the same in every capture).
+const ENDPOINT_CAPABILITIES: u64 = 73463;
+const CLIENT_ENDPOINT_CAPABILITIES: u64 = 114259690;
+const LANGUAGE: &str = "en-us";
+/// The echo bot behind Settings → Devices → Make a test call.
+pub const ECHO_BOT: &str = "28:cf28171e-fcfd-47e4-a1d6-79460b0b3ca0";
+
+/// The calling Trouter registration (startup netlog, 2026-11-04). The callbacks are
+/// path-routed to whichever socket owns the `surl`; the registration is what lets
+/// incoming-call pushes reach us.
+pub const TROUTER: trouter::Client = trouter::Client {
+    ua: "SkypeSpaces",
+    app_id: "SkypeSpacesWeb",
+    template_key: "SkypeSpacesWeb_2.6",
+    reply: callback_reply,
+};
+
+/// Us as a call participant. `endpoint_id` is per app instance, `participant_id` per call.
+#[derive(Debug, Clone)]
+pub struct Me {
+    pub mri: String,
+    pub display_name: String,
+    pub endpoint_id: String,
+    pub participant_id: String,
+}
+
+impl Me {
+    pub fn json(&self) -> Value {
+        json!({"id": self.mri, "displayName": self.display_name, "endpointId": self.endpoint_id,
+            "participantId": self.participant_id, "languageId": LANGUAGE})
+    }
+}
+
+/// Our callback URLs for one call: `<surl>callAgent/<session>/<8 hex>/<kind>/`.
+#[derive(Debug, Clone)]
+pub struct Callbacks {
+    surl: String,
+    session_id: String,
+}
+
+impl Callbacks {
+    pub fn new(surl: &str, session_id: &str) -> Self {
+        let surl = if surl.ends_with('/') { surl.to_string() } else { format!("{surl}/") };
+        Self { surl, session_id: session_id.to_string() }
+    }
+
+    /// A fresh link for `kind` (like `call/acceptance`); every link has its own 8-hex id.
+    pub fn link(&self, kind: &str) -> String {
+        let cause = &uuid_v4()[..8];
+        format!("{}callAgent/{}/{cause}/{kind}/", self.surl, self.session_id)
+    }
+
+    /// `{name: link(<group>/<name>)}` for each name.
+    fn links(&self, group: &str, names: &[&str]) -> Value {
+        names.iter().map(|n| (n.to_string(), json!(self.link(&format!("{group}/{n}"))))).collect::<Map<_, _>>().into()
+    }
+}
+
+/// `(session id, kind)` of a callback request path, e.g. `call/acceptance`.
+pub fn parse_callback_path(path: &str) -> Option<(String, String)> {
+    let rest = path.split("/callAgent/").nth(1)?;
+    let mut parts = rest.trim_end_matches('/').splitn(3, '/');
+    let session = parts.next()?;
+    let _cause = parts.next()?;
+    let kind = parts.next()?;
+    Some((session.to_string(), kind.to_string()))
+}
+
+/// Trouter reply for the calling socket. `call/acceptance` is acknowledged in the reply
+/// itself (no separate POST, capture d), echoing the chain and message ids.
+pub fn callback_reply(surl: &str, req: &Value) -> Value {
+    let mut reply = trouter::ack(req);
+    let path = req.get("url").and_then(Value::as_str).unwrap_or("");
+    if let Some((session, kind)) = parse_callback_path(path).filter(|(_, k)| k == "call/acceptance") {
+        log::debug!("calling: acknowledging {kind}");
+        for name in ["X-Microsoft-Skype-Chain-ID", "X-Microsoft-Skype-Message-ID"] {
+            if let Some(v) = trouter::header(req, name) {
+                reply["headers"][name] = json!(v);
+            }
+        }
+        reply["body"] = json!(acceptance_ack(&Callbacks::new(surl, &session)).to_string());
+    }
+    reply
+}
+
+pub fn acceptance_ack(cb: &Callbacks) -> Value {
+    let links = cb.links(
+        "call",
+        &["mediaRenegotiation", "transfer", "replacement", "balanceUpdate", "retargetCompletion", "controlVideoStreaming", "updateMediaDescriptions"],
+    );
+    json!({"callAcceptanceAcknowledgement": {"links": links}})
+}
+
+// ---- Meet now (middle tier) ----
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeetNow {
+    /// `19:meeting_…@thread.v2`, the meeting chat.
+    pub thread_id: String,
+    pub join_url: String,
+    pub meeting_code: String,
+    pub passcode: String,
+}
+
+pub fn meet_now_body(subject: &str) -> Value {
+    json!({"meetingType": "MeetNow", "isStreamEnabled": false, "subject": subject, "unhideChatThread": true})
+}
+
+/// Reads `schedulingService/create`'s `value`; meeting code and passcode come from
+/// `shortJoinUrl` (`…/meet/<code>?p=<passcode>`).
+pub fn parse_meet_now(v: &Value) -> Result<MeetNow> {
+    let v = v.get("value").unwrap_or(v);
+    let s = |p: &str| v.pointer(p).and_then(Value::as_str).map(str::to_string);
+    let missing = |what: &str| Error::Other(format!("meet now: no {what}"));
+    let short = s("/links/shortJoinUrl").ok_or_else(|| missing("shortJoinUrl"))?;
+    let url = url::Url::parse(&short).map_err(|e| Error::Other(e.to_string()))?;
+    let code = url.path_segments().and_then(|mut p| p.next_back()).filter(|c| !c.is_empty()).ok_or_else(|| missing("meeting code"))?;
+    let passcode = url.query_pairs().find(|(k, _)| k == "p").map(|(_, v)| v.into_owned()).unwrap_or_default();
+    Ok(MeetNow {
+        thread_id: s("/groupContext/threadId").ok_or_else(|| missing("thread id"))?,
+        join_url: s("/links/join").unwrap_or_default(),
+        meeting_code: code.to_string(),
+        passcode,
+    })
+}
+
+/// A meeting to join. `organizer_id` and `tenant_id` are bare GUIDs.
+#[derive(Debug, Clone)]
+pub struct MeetingRef {
+    pub thread_id: String,
+    pub tenant_id: String,
+    pub organizer_id: String,
+    pub meeting_code: Option<String>,
+    pub passcode: Option<String>,
+}
+
+// ---- Request bodies ----
+
+const CONVERSATION_LINKS: [&str; 6] =
+    ["conversationEnd", "conversationUpdate", "localParticipantUpdate", "addParticipantSuccess", "addParticipantFailure", "receiveMessage"];
+const CONVERSATION_LINKS_FULL: [&str; 9] = [
+    "conversationEnd", "conversationUpdate", "localParticipantUpdate", "addParticipantSuccess", "addParticipantFailure",
+    "addModalitySuccess", "addModalityFailure", "confirmUnmute", "receiveMessage",
+];
+
+fn conversation_request(cb: &Callbacks, full: bool) -> Value {
+    let names: &[&str] = if full { &CONVERSATION_LINKS_FULL } else { &CONVERSATION_LINKS };
+    let mut r = json!({
+        "subject": null,
+        "roster": {"type": "Delta", "rosterUpdate": cb.link("conversation/rosterUpdate")},
+        "properties": {"allowConversationWithoutHost": true, "enableGroupCallEventMessages": true,
+            "enableGroupCallUpgradeMessage": false, "enableGroupCallMeetupGeneration": false},
+        "links": cb.links("conversation", names),
+    });
+    if full {
+        r["conversationType"] = Value::Null;
+        r["suppressDialout"] = json!(true);
+    }
+    r
+}
+
+fn endpoint_state(seq: u32, preheat: Option<u32>) -> Value {
+    let mut props = json!({"additionalEndpointProperties": {"infoShownInReportMode": "FullInformation"}});
+    if let Some(p) = preheat {
+        props["preheatProperties"] = json!(p);
+    }
+    json!({"endpointStateSequenceNumber": seq, "endpointProperties": props})
+}
+
+/// The meeting's epconv POST: creates or finds the conversation of a meeting thread. No
+/// offer yet; it goes in the [`call_body`] POSTed to the returned `conversationController`.
+pub fn epconv_meeting_body(me: &Me, cb: &Callbacks, m: &MeetingRef) -> Value {
+    json!({
+        "conversationRequest": conversation_request(cb, false),
+        "groupContext": null,
+        "groupChat": {"threadId": m.thread_id, "messageId": "0"},
+        "participants": {"from": me.json()},
+        "capabilities": null,
+        "endpointCapabilities": ENDPOINT_CAPABILITIES,
+        "clientEndpointCapabilities": CLIENT_ENDPOINT_CAPABILITIES,
+        "endpointMetadata": {"holographicCapabilities": 3},
+        "meetingInfo": {"tenantId": m.tenant_id, "organizerId": m.organizer_id},
+        "endpointState": endpoint_state(0, None),
+    })
+}
+
+pub enum Target<'a> {
+    /// Join a meeting's conversation (POSTed to its `conversationController`).
+    Meeting(&'a MeetingRef),
+    /// The echo test call (POSTed to epconv; the bot is added afterwards).
+    TestCall,
+}
+
+/// Join a meeting, or start the test call: the full body with `callInvitation` and our SDP offer.
+pub fn call_body(me: &Me, cb: &Callbacks, target: &Target, offer_sdp: &str, media_leg_id: &str) -> Value {
+    let mut body = json!({
+        "conversationRequest": conversation_request(cb, true),
+        "contentSharing": null,
+        "participants": {"from": me.json(), "to": []},
+        "capabilities": null,
+        "endpointCapabilities": ENDPOINT_CAPABILITIES,
+        "clientEndpointCapabilities": CLIENT_ENDPOINT_CAPABILITIES,
+        "endpointMetadata": {"holographicCapabilities": 3},
+        "groupContext": null,
+        "callInvitation": {
+            "callModalities": ["Audio", "ScreenViewer"],
+            "replaces": null, "transferor": null, "clientTransferContext": null, "customContext": null,
+            "links": cb.links("call", &["progress", "mediaAnswer", "acceptance", "redirection", "end"]),
+            "clientContentForMediaController": cb.links("call", &["controlVideoStreaming", "csrcInfo"]),
+            "pstnContent": {"emergencyCallCountry": "", "platformName": CLIENT, "publicApiCall": false},
+            "emergencyContent": null,
+            "mediaContent": {
+                "blob": offer_sdp,
+                "contentType": "application/sdp-ngc-1.0",
+                // The SDP says sendrecv; this is the real intent per mid (camera and sharing off).
+                "mediaDescriptions": {
+                    "descriptions": (["1", "2", "3", "4", "5", "6", "11"].map(|mid| json!({"mid": mid, "direction": "recvonly"}))),
+                    "requestId": 1,
+                },
+                "applyChannelParameters": {"multiChannelParameter": {"mids": ["*"],
+                    "mediaParameter": r#"{"sendSideBWSeed":{"seedValueBitsPerSec":600000}}"#}},
+                "mediaLegId": media_leg_id,
+            },
+            "voicemailSettings": {},
+            "locationContent": null, "networkContent": null, "areaContent": null,
+        },
+        "participantPropertyBag": {"aiVoiceConsent": {"value": {"aiVoiceConsentValue": "1"}, "sequenceNumber": 0}},
+    });
+    match target {
+        Target::Meeting(m) => {
+            body["groupChat"] = json!({"threadId": m.thread_id, "messageId": "0"});
+            body["meetingInfo"] = json!({"organizerId": m.organizer_id, "tenantId": m.tenant_id});
+            if let (Some(code), Some(pass)) = (&m.meeting_code, &m.passcode) {
+                body["meetingData"] = json!({"meetingCode": code, "passcode": pass});
+            }
+            body["endpointState"] = endpoint_state(0, Some(1));
+        }
+        Target::TestCall => {
+            body["conversationRequest"]["scenario"] = json!("UserInitiatedTestCall");
+            body["groupChat"] = Value::Null;
+            body["meetingInfo"] = Value::Null;
+            body["meetingData"] = Value::Null;
+            body["endpointState"] = endpoint_state(1, None);
+        }
+    }
+    body
+}
+
+/// Adds the echo bot to the test call (`links.addParticipantAndModality`). Its chat is the
+/// 1:1 `19:<my oid>_<bot app id>@unq.gbl.spaces` thread.
+pub fn add_bot_body(me: &Me, cb: &Callbacks, bot_mri: &str) -> Value {
+    let oid = me.mri.rsplit(':').next().unwrap_or("");
+    let bot = bot_mri.rsplit(':').next().unwrap_or("");
+    json!({
+        "disableUnmute": false,
+        "participants": {"from": me.json(), "to": [{"id": bot_mri, "participantId": uuid_v4()}]},
+        "participantInvitationData": {},
+        "replacementDetails": null,
+        "groupContext": null,
+        "groupChat": {"threadId": format!("19:{oid}_{bot}@unq.gbl.spaces"), "messageId": null},
+        "links": cb.links("conversation", &["addParticipantSuccess", "addParticipantFailure"]),
+    })
+}
+
+/// `links.updateEndpointState`: `muted` `None` is the post-join state (preheat off).
+pub fn endpoint_state_body(me: &Me, seq: u32, muted: Option<bool>) -> Value {
+    let mut state = json!({"endpointStateSequenceNumber": seq, "endpointProperties": {"preheatProperties": 0}});
+    if let Some(m) = muted {
+        state["state"] = json!({"isMuted": m});
+    }
+    json!({"from": me.json(), "endpointState": state})
+}
+
+pub fn leave_body(me: &Me) -> Value {
+    json!({
+        "participants": {"from": me.json()},
+        "conversationTransactionEnd": {"reason": "noError", "code": 0, "phrase": "ConversationEndNoModalityConnected"},
+        "callTransactionEnd": {"code": 0, "subCode": 0, "phrase": "CallEndReasonLocalUserInitiated", "resultCategories": ["Success"]},
+    })
+}
+
+/// `links.callLeg` keepalive, every 0.9 × `callKeepAliveInterval`.
+pub fn keepalive_body() -> Value {
+    json!({"callParticipantUpdate": {}})
+}
+
+// ---- Responses and callbacks ----
+
+/// A conversation response (epconv 201, join 200) or `conversationUpdate` push.
+#[derive(Debug, Clone, Default)]
+pub struct Conversation {
+    pub controller: String,
+    /// `leave`, `updateEndpointState`, `addParticipantAndModality`, `subscribe`, ...
+    pub links: Map<String, Value>,
+    /// `scheduledMeeting`, `adHocMeeting`, ...
+    pub conversation_type: String,
+}
+
+impl Conversation {
+    pub fn link(&self, name: &str) -> Option<&str> {
+        self.links.get(name)?.as_str()
+    }
+}
+
+pub fn parse_conversation(v: &Value) -> Option<Conversation> {
+    Some(Conversation {
+        controller: v.get("conversationController")?.as_str()?.to_string(),
+        links: v.get("links").and_then(Value::as_object).cloned().unwrap_or_default(),
+        conversation_type: v.pointer("/state/conversationType").and_then(Value::as_str).unwrap_or("").to_string(),
+    })
+}
+
+/// `call/acceptance`: the MP's SDP answer and the call-leg links.
+#[derive(Debug, Clone, Default)]
+pub struct Acceptance {
+    pub links: Map<String, Value>,
+    pub answer_sdp: String,
+    pub keepalive_secs: u64,
+    /// `debugContent.MPInstanceServiceUri`, the media processor serving us.
+    pub media_processor: String,
+}
+
+pub fn parse_acceptance(v: &Value) -> Option<Acceptance> {
+    let a = v.get("callAcceptance")?;
+    Some(Acceptance {
+        links: a.get("links").and_then(Value::as_object).cloned().unwrap_or_default(),
+        answer_sdp: a.pointer("/mediaContent/blob").and_then(Value::as_str).unwrap_or("").to_string(),
+        keepalive_secs: a.get("callKeepAliveInterval").and_then(Value::as_u64).unwrap_or(0),
+        media_processor: v.pointer("/debugContent/MPInstanceServiceUri").and_then(Value::as_str).unwrap_or("").to_string(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Participant {
+    pub mri: String,
+    pub name: String,
+    pub state: String,
+    pub endpoints: Vec<Endpoint>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Endpoint {
+    pub id: String,
+    pub participant_id: String,
+    /// Has a `call` (in the meeting); otherwise in the lobby or gone.
+    pub in_call: bool,
+    pub in_lobby: bool,
+    /// `endpointState.state.isMuted`, present after the first mute toggle.
+    pub muted: Option<bool>,
+}
+
+impl Participant {
+    /// A participant whose endpoints have neither `call` nor `lobby` has left.
+    pub fn present(&self) -> bool {
+        self.endpoints.iter().any(|e| e.in_call || e.in_lobby)
+    }
+}
+
+/// The participants of a `rosterUpdate` (a delta) or of a join response's `roster`.
+pub fn parse_roster(v: &Value) -> Vec<Participant> {
+    let Some(map) = v.get("participants").and_then(Value::as_object) else { return vec![] };
+    map.iter()
+        .map(|(mri, p)| Participant {
+            mri: mri.clone(),
+            name: p.pointer("/details/displayName").and_then(Value::as_str).unwrap_or("").to_string(),
+            state: p.get("state").and_then(Value::as_str).unwrap_or("").to_string(),
+            endpoints: p
+                .get("endpoints")
+                .and_then(Value::as_object)
+                .map(|eps| {
+                    eps.iter()
+                        .map(|(id, e)| Endpoint {
+                            id: id.clone(),
+                            participant_id: e.get("participantId").and_then(Value::as_str).unwrap_or("").to_string(),
+                            in_call: e.get("call").is_some(),
+                            in_lobby: e.get("lobby").is_some(),
+                            muted: e.pointer("/endpointState/state/isMuted").and_then(Value::as_bool),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// A root-path push `{"evt": 115, "cp": <base64 gzip JSON>}` (115 active call started,
+/// 116 no active calls, 107 incoming 1:1 call...). `gp` is plain base64.
+pub fn parse_root_event(v: &Value) -> Option<(u64, Value)> {
+    use base64::Engine;
+    let evt = v.get("evt")?.as_u64()?;
+    let payload = if let Some(cp) = v.get("cp").and_then(Value::as_str) {
+        trouter::inflate_base64(cp).and_then(|s| serde_json::from_str(&s).ok())
+    } else if let Some(gp) = v.get("gp").and_then(Value::as_str) {
+        base64::engine::general_purpose::STANDARD.decode(gp).ok().and_then(|b| serde_json::from_slice(&b).ok())
+    } else {
+        None
+    };
+    Some((evt, payload.unwrap_or(Value::Null)))
+}
+
+#[derive(Debug, Clone)]
+pub enum CallEvent {
+    Accepted(Acceptance),
+    Roster(Vec<Participant>),
+    ConversationUpdate(Conversation),
+    /// `call/end` or `conversation/conversationEnd`.
+    Ended { code: i64, phrase: String },
+    /// Any other callback, by kind (`conversation/updateParticipantPropertiesStatus`, ...).
+    Other(String),
+}
+
+/// One call: our identity, callbacks, and the links the server has handed us so far.
+pub struct Call {
+    pub me: Me,
+    pub cb: Callbacks,
+    /// `X-Microsoft-Skype-Chain-ID`: one per call, on every request and callback.
+    pub chain_id: String,
+    pub session_id: String,
+    pub conversation: Option<Conversation>,
+    pub acceptance: Option<Acceptance>,
+    state_seq: u32,
+}
+
+impl Call {
+    pub fn new(me: Me, surl: &str) -> Self {
+        let session_id = uuid_v4();
+        Self { cb: Callbacks::new(surl, &session_id), me, chain_id: uuid_v4(), session_id, conversation: None, acceptance: None, state_seq: 0 }
+    }
+
+    /// Applies a Trouter request to this call; `None` if it belongs to another call.
+    pub fn on_callback(&mut self, path: &str, body: &Value) -> Option<CallEvent> {
+        let (session, kind) = parse_callback_path(path)?;
+        if session != self.session_id {
+            return None;
+        }
+        Some(match kind.as_str() {
+            "call/acceptance" => match parse_acceptance(body) {
+                Some(a) => {
+                    self.acceptance = Some(a.clone());
+                    CallEvent::Accepted(a)
+                }
+                None => CallEvent::Other(kind),
+            },
+            "conversation/rosterUpdate" => CallEvent::Roster(parse_roster(body)),
+            "conversation/conversationUpdate" => match parse_conversation(body) {
+                Some(c) => {
+                    // Updates carry the full, current link set.
+                    if !c.links.is_empty() {
+                        self.conversation = Some(c.clone());
+                    }
+                    CallEvent::ConversationUpdate(c)
+                }
+                None => CallEvent::Other(kind),
+            },
+            "call/end" | "conversation/conversationEnd" => {
+                let end = body.get("callEnd").or_else(|| body.get("conversationEnd")).unwrap_or(body);
+                CallEvent::Ended {
+                    code: end.get("code").and_then(Value::as_i64).unwrap_or(0),
+                    phrase: end.get("phrase").and_then(Value::as_str).unwrap_or("").to_string(),
+                }
+            }
+            _ => CallEvent::Other(kind),
+        })
+    }
+
+    fn link(&self, name: &str) -> Result<String> {
+        self.conversation
+            .as_ref()
+            .and_then(|c| c.link(name))
+            .map(str::to_string)
+            .ok_or_else(|| Error::Other(format!("call: no {name} link")))
+    }
+
+    /// Meeting, step 1: epconv finds (or creates) the meeting's conversation.
+    pub async fn open_meeting(&mut self, session: &Session, m: &MeetingRef) -> Result<()> {
+        self.conversation = Some(epconv(session, &self.chain_id, &epconv_meeting_body(&self.me, &self.cb, m)).await?);
+        Ok(())
+    }
+
+    /// Meeting, step 2: join its `conversationController` with our offer. Returns the
+    /// participants already in the roster.
+    pub async fn join_meeting(&mut self, session: &Session, m: &MeetingRef, offer_sdp: &str) -> Result<Vec<Participant>> {
+        let controller = self.conversation.as_ref().map(|c| c.controller.clone()).ok_or(Error::Other("call: not opened".into()))?;
+        let body = call_body(&self.me, &self.cb, &Target::Meeting(m), offer_sdp, &media_leg_id());
+        let joined = post(session, &self.chain_id, &controller, &body).await?;
+        if let Some(c) = parse_conversation(&joined) {
+            self.conversation = Some(c);
+        }
+        Ok(joined.get("roster").map(parse_roster).unwrap_or_default())
+    }
+
+    /// Test call, step 1: epconv with our offer (an ad-hoc conversation with only us).
+    pub async fn start_test_call(&mut self, session: &Session, offer_sdp: &str) -> Result<()> {
+        let body = call_body(&self.me, &self.cb, &Target::TestCall, offer_sdp, &media_leg_id());
+        self.conversation = Some(epconv(session, &self.chain_id, &body).await?);
+        Ok(())
+    }
+
+    /// Test call, step 2: add the echo bot (202; it joins via callbacks).
+    pub async fn add_echo_bot(&self, session: &Session) -> Result<()> {
+        let add = self.link("addParticipantAndModality")?;
+        post(session, &self.chain_id, &add, &add_bot_body(&self.me, &self.cb, ECHO_BOT)).await?;
+        Ok(())
+    }
+
+    /// Self mute (`Some`) or the post-join endpoint state (`None`).
+    pub async fn update_endpoint_state(&mut self, session: &Session, muted: Option<bool>) -> Result<()> {
+        self.state_seq += 1;
+        let url = self.link("updateEndpointState")?;
+        post(session, &self.chain_id, &url, &endpoint_state_body(&self.me, self.state_seq, muted)).await?;
+        Ok(())
+    }
+
+    pub async fn keepalive(&self, session: &Session) -> Result<()> {
+        let url = self.acceptance.as_ref().and_then(|a| a.links.get("callLeg")?.as_str()).ok_or(Error::Other("call: no callLeg link".into()))?;
+        post(session, &self.chain_id, url, &keepalive_body()).await?;
+        Ok(())
+    }
+
+    /// Hang up / leave (204).
+    pub async fn leave(&self, session: &Session) -> Result<()> {
+        let url = self.link("leave")?;
+        post(session, &self.chain_id, &url, &leave_body(&self.me)).await?;
+        Ok(())
+    }
+}
+
+// ---- HTTP ----
+
+/// MT `schedulingService/create`: a new Meet now meeting with its chat thread.
+pub async fn create_meet_now(session: &Session, subject: &str) -> Result<MeetNow> {
+    let skype = session.skype_token().await?;
+    let base = skype.gtms("middleTier").ok_or(Error::Other("no middleTier in regionGtms".into()))?;
+    let resp = session
+        .http()
+        .post(format!("{base}/beta/me/calendarEvents/privateMeeting/schedulingService/create"))
+        .bearer_auth(session.access_token(auth::scope::SKYPE).await?)
+        .header("x-skypetoken", &skype.token)
+        .json(&meet_now_body(subject))
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(Error::Status("mt schedulingService/create", status.as_u16(), resp.text().await?));
+    }
+    parse_meet_now(&resp.json().await?)
+}
+
+/// POST to `calling_conversationServiceUrl` (epconv): creates or finds a conversation.
+pub async fn epconv(session: &Session, chain_id: &str, body: &Value) -> Result<Conversation> {
+    let skype = session.skype_token().await?;
+    let url = skype.gtms("calling_conversationServiceUrl").ok_or(Error::Other("no calling_conversationServiceUrl".into()))?.to_string();
+    let v = post(session, chain_id, &url, body).await?;
+    parse_conversation(&v).ok_or(Error::Other("epconv: no conversationController".into()))
+}
+
+/// POST with the calling headers to epconv or a server link. Returns the JSON body
+/// (`Null` for 202/204 and empty bodies).
+pub async fn post(session: &Session, chain_id: &str, url: &str, body: &Value) -> Result<Value> {
+    let skype = session.skype_token().await?;
+    let resp = session
+        .http()
+        .post(url)
+        .header("X-Skypetoken", &skype.token)
+        .header("X-Microsoft-Skype-Client", CLIENT)
+        .header("X-Microsoft-Skype-Chain-ID", chain_id)
+        .header("X-Microsoft-Skype-Message-ID", uuid_v4())
+        .header("X-MS-Migration", "True")
+        .json(body)
+        .send()
+        .await?;
+    let status = resp.status();
+    let text = resp.text().await?;
+    if !status.is_success() {
+        return Err(Error::Status("calling", status.as_u16(), text));
+    }
+    Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+/// One broker long-poll (`links.subscribe`, held about 20 s, answered 202). Returns the
+/// next URL to poll. The web client keeps this going for the whole call.
+pub async fn subscribe(session: &Session, chain_id: &str, url: &str) -> Result<String> {
+    let skype = session.skype_token().await?;
+    let resp = session
+        .http()
+        .get(url)
+        .timeout(std::time::Duration::from_secs(60))
+        .header("X-Skypetoken", &skype.token)
+        .header("X-Microsoft-Skype-Client", CLIENT)
+        .header("X-Microsoft-Skype-Chain-ID", chain_id)
+        .header("X-Microsoft-Skype-Message-ID", uuid_v4())
+        .send()
+        .await?;
+    let status = resp.status();
+    let v: Value = serde_json::from_str(&resp.text().await?).unwrap_or(Value::Null);
+    if !status.is_success() {
+        return Err(Error::Status("broker subscribe", status.as_u16(), v.to_string()));
+    }
+    if v.get("message").and_then(Value::as_str).is_some_and(|m| !m.is_empty()) {
+        log::debug!("broker message: {v}");
+    }
+    Ok(v.get("nextSubscribeUrl").and_then(Value::as_str).unwrap_or(url).to_string())
+}
+
+// ---- SDP offer ----
+
+/// 32 uppercase hex, fresh per call.
+pub fn media_leg_id() -> String {
+    uuid_v4().replace('-', "").to_uppercase()
+}
+
+/// SHA-256 fingerprint (`AA:BB:…`) of a freshly generated self-signed DTLS certificate.
+/// M10's media stack will own the real certificate; nothing completes DTLS yet.
+pub fn dtls_fingerprint() -> Result<String> {
+    let cert = rcgen::generate_simple_self_signed(vec!["msteams-rework".to_string()]).map_err(|e| Error::Other(e.to_string()))?;
+    Ok(fingerprint(cert.cert.der()))
+}
+
+fn fingerprint(der: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(der).iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
+}
+
+/// A UDP socket on the LAN address the default route uses, for our one host candidate.
+pub fn host_candidate_socket() -> std::io::Result<UdpSocket> {
+    let probe = UdpSocket::bind("0.0.0.0:0")?;
+    // No packet is sent: connect() only picks the route and so the source address.
+    probe.connect("1.1.1.1:53")?;
+    UdpSocket::bind((probe.local_addr()?.ip(), 0))
+}
+
+pub struct OfferParams {
+    pub ip: IpAddr,
+    pub port: u16,
+    pub ufrag: String,
+    pub pwd: String,
+    pub fingerprint: String,
+}
+
+impl OfferParams {
+    /// Fresh ICE credentials (4 and 24 characters, like the browser's).
+    pub fn new(ip: IpAddr, port: u16, fingerprint: String) -> Self {
+        Self { ip, port, ufrag: ice_chars(4), pwd: ice_chars(24), fingerprint }
+    }
+}
+
+fn ice_chars(n: usize) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    (0..n).map(|_| ALPHABET[rand::random::<u8>() as usize % ALPHABET.len()] as char).collect()
+}
+
+/// Our MS-SDP offer, in the web client's 13-line shape (§7): audio, 6 video slots (our camera
+/// + 5 receive), 4 receive-only video, screen sharing, data. One host candidate on mid 0, no
+/// trickle. Codecs are trimmed to what M10+ will really do: Opus/G.711/G.722 and H.264.
+pub fn offer_sdp(p: &OfferParams) -> String {
+    let (ip, port) = (p.ip, p.port);
+    let cname = ice_chars(16);
+    let mut s = format!(
+        "v=0\r\no=- {} 2 IN IP4 127.0.0.1\r\ns=-\r\nb=CT:4000\r\nt=0 0\r\na=msid-semantic: WMS *\r\na=group:BUNDLE 0 1 2 3 4 5 6 7 8 9 10 11 12\r\n",
+        rand::random::<u32>() as u64 * 1000
+    );
+    let common = |mid: usize, dir: &str, label: &str| {
+        format!(
+            "a=setup:actpass\r\na=mid:{mid}\r\na={dir}\r\na=ice-ufrag:{}\r\na=ice-pwd:{}\r\na=fingerprint:sha-256 {}\r\na=rtcp-mux\r\na=label:{label}\r\n",
+            p.ufrag, p.pwd, p.fingerprint
+        )
+    };
+    // mid 0: audio, the only line with a candidate.
+    let ssrc: u32 = rand::random();
+    s += &format!("m=audio {port} RTP/SAVP 111 9 0 8 13 126\r\nc=IN IP4 {ip}\r\na=x-signaling-fb:* x-message app recv:dsh\r\na=x-ssrc-range:{ssrc}-{ssrc}\r\n");
+    s += "a=rtpmap:111 opus/48000/2\r\na=rtpmap:9 G722/8000\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:8 PCMA/8000\r\na=rtpmap:13 CN/8000\r\na=rtpmap:126 telephone-event/8000\r\n";
+    s += &format!("a=fmtp:111 minptime=10;useinbandfec=1\r\na=rtcp:{port}\r\na=rtcp-fb:111 transport-cc\r\n");
+    s += "a=extmap:2 http:\\\\www.webrtc.org\\experiments\\rtp-hdrext\\abs-send-time\r\na=extmap:3 http:\\\\www.ietf.org\\id\\draft-holmer-rmcat-transport-wide-cc-extensions-01\r\na=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\n";
+    s += &common(0, "sendrecv", "main-audio");
+    s += &format!("a=candidate:{} 1 udp 2122194687 {ip} {port} typ host\r\n", rand::random::<u32>());
+    s += &format!("a=ssrc:{ssrc} cname:{cname}\r\n");
+    // mids 1–12: video slots, receive-only video, sharing, data.
+    for mid in 1..=11 {
+        let (dir, label) = match mid {
+            7..=10 => ("recvonly", "main-video"),
+            11 => ("sendrecv", "applicationsharing-video"),
+            _ => ("sendrecv", "main-video"),
+        };
+        let (first, last) = match mid {
+            7..=10 => (1, 1),
+            1 => {
+                let base = rand::random::<u32>() / 2;
+                (base, base + 99) // simulcast range for our camera
+            }
+            _ => {
+                let x = rand::random::<u32>();
+                (x, x)
+            }
+        };
+        s += &format!("m=video {port} RTP/SAVP 102 108 116 103 106 117\r\nc=IN IP4 {ip}\r\na=x-signaling-fb:* x-message app send:src recv:src,vc\r\na=x-ssrc-range:{first}-{last}\r\n");
+        s += "a=rtpmap:102 H264/90000\r\na=rtpmap:108 H264/90000\r\na=rtpmap:116 H264/90000\r\na=rtpmap:103 rtx/90000\r\na=rtpmap:106 rtx/90000\r\na=rtpmap:117 rtx/90000\r\n";
+        s += "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f\r\na=fmtp:108 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\na=fmtp:116 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f\r\n";
+        s += "a=fmtp:103 apt=102\r\na=fmtp:106 apt=108\r\na=fmtp:117 apt=116\r\n";
+        s += &format!("a=rtcp:{port}\r\na=rtcp-fb:* goog-remb\r\na=rtcp-fb:* transport-cc\r\na=rtcp-fb:* ccm fir\r\na=rtcp-fb:* nack\r\na=rtcp-fb:* nack pli\r\n");
+        s += "a=extmap:2 http:\\\\www.webrtc.org\\experiments\\rtp-hdrext\\abs-send-time\r\na=extmap:3 http:\\\\www.ietf.org\\id\\draft-holmer-rmcat-transport-wide-cc-extensions-01\r\na=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\n";
+        s += &common(mid, dir, label);
+        s += &format!("a=rtcp-rsize\r\na=ssrc:{first} cname:{cname}\r\n");
+    }
+    let ssrc: u32 = rand::random();
+    s += &format!("m=x-data {port} RTP/SAVP 127 126\r\nc=IN IP4 {ip}\r\na=x-data-protocol:sctp\r\na=x-ssrc-range:{ssrc}-{ssrc}\r\n");
+    s += "a=rtpmap:127 x-data/90000\r\na=rtpmap:126 rtx/90000\r\na=fmtp:126 apt=127\r\n";
+    s += &common(12, "sendrecv", "data");
+    s += "a=sctp-port:5000\r\na=max-message-size:262144\r\n";
+    s
+}
+
+/// `a=candidate` lines of an SDP (for logging the MP's answer).
+pub fn sdp_candidates(sdp: &str) -> Vec<&str> {
+    sdp.lines().filter_map(|l| l.strip_prefix("a=candidate:")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SURL: &str = "https://pub-ent-xx-01-f.trouter.teams.microsoft.com:3443/v4/f/AbCd/";
+
+    fn me() -> Me {
+        Me {
+            mri: "8:orgid:00000000-0000-0000-0000-00000000000a".into(),
+            display_name: "Test User".into(),
+            endpoint_id: "00000000-0000-0000-0000-0000000000e1".into(),
+            participant_id: "00000000-0000-0000-0000-0000000000p1".into(),
+        }
+    }
+
+    fn meeting() -> MeetingRef {
+        MeetingRef {
+            thread_id: "19:meeting_X@thread.v2".into(),
+            tenant_id: "t".into(),
+            organizer_id: "o".into(),
+            meeting_code: Some("3149000000000000".into()),
+            passcode: Some("Ab12".into()),
+        }
+    }
+
+    fn is_link(v: &Value, kind: &str) -> bool {
+        let s = v.as_str().unwrap_or("");
+        let re = regex::Regex::new(&format!(r"^{}callAgent/sess/[0-9a-f]{{8}}/{kind}/$", regex::escape(SURL))).unwrap();
+        re.is_match(s)
+    }
+
+    #[test]
+    fn callback_links_and_paths() {
+        let cb = Callbacks::new(SURL.trim_end_matches('/'), "sess");
+        let l = cb.link("call/acceptance");
+        assert!(is_link(&json!(l), "call/acceptance"), "{l}");
+        assert_ne!(cb.link("call/end"), cb.link("call/end"), "each link has its own cause id");
+        assert_eq!(
+            parse_callback_path("/v4/f/AbCd/callAgent/1be7b31a-672c/0ad04e1c/call/acceptance/"),
+            Some(("1be7b31a-672c".into(), "call/acceptance".into()))
+        );
+        // The web client's own updateMediaDescriptions link has no trailing slash.
+        assert_eq!(parse_callback_path("/v4/f/A/callAgent/s/12345678/call/updateMediaDescriptions").unwrap().1, "call/updateMediaDescriptions");
+        assert_eq!(parse_callback_path("/v4/f/AbCd/"), None);
+        assert_eq!(parse_callback_path("/v4/f/AbCd/messaging"), None);
+    }
+
+    #[test]
+    fn acceptance_is_acknowledged_in_the_reply() {
+        // Capture d, redacted.
+        let req = json!({"id": 999444451, "method": "POST",
+            "url": "/v4/f/AbCd/callAgent/sess/0ad04e1c/call/acceptance/",
+            "headers": {"X-Microsoft-Skype-Chain-ID": "chain", "X-Microsoft-Skype-Message-ID": "msg", "MS-CV": "cv.1",
+                "trouter-request": "{\"id\":\"r\"}", "X-Microsoft-Skype-Content-Encoding": "gzip"},
+            "body": ""});
+        let r = callback_reply(SURL, &req);
+        assert_eq!(r["id"], 999444451);
+        assert_eq!(r["status"], 200);
+        assert_eq!(r["headers"]["X-Microsoft-Skype-Chain-ID"], "chain");
+        assert_eq!(r["headers"]["X-Microsoft-Skype-Message-ID"], "msg");
+        assert_eq!(r["headers"]["MS-CV"], "cv.1");
+        let body: Value = serde_json::from_str(r["body"].as_str().unwrap()).unwrap();
+        let links = body["callAcceptanceAcknowledgement"]["links"].as_object().unwrap();
+        assert_eq!(links.len(), 7);
+        assert!(is_link(&links["mediaRenegotiation"], "call/mediaRenegotiation"));
+        assert!(is_link(&links["updateMediaDescriptions"], "call/updateMediaDescriptions"));
+
+        // Anything else: a plain 200 with an empty body.
+        let other = json!({"id": 5, "url": "/v4/f/AbCd/callAgent/sess/12caf47f/conversation/rosterUpdate/", "headers": {"X-Microsoft-Skype-Chain-ID": "chain"}});
+        let r = callback_reply(SURL, &other);
+        assert_eq!(r["body"], "");
+        assert!(r["headers"].get("X-Microsoft-Skype-Chain-ID").is_none());
+    }
+
+    #[test]
+    fn meet_now_create_and_parse() {
+        assert_eq!(meet_now_body("probe")["meetingType"], "MeetNow");
+        // MT schedulingService/create 201, redacted.
+        let resp = json!({"value": {"subject": "probe", "groupContext": {"threadId": "19:meeting_Yj@thread.v2"},
+            "meetingUrl": "https://api.scheduler.teams.microsoft.com/teams/t/o/19_meeting_Yj@thread.v2/0",
+            "links": {"join": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_Yj%40thread.v2/0?context=%7b%7d",
+                "shortJoinUrl": "https://teams.microsoft.com/meet/3149892900000000?p=Pq9xYz12"}}});
+        let m = parse_meet_now(&resp).unwrap();
+        assert_eq!(m.thread_id, "19:meeting_Yj@thread.v2");
+        assert_eq!(m.meeting_code, "3149892900000000");
+        assert_eq!(m.passcode, "Pq9xYz12");
+        assert!(m.join_url.contains("meetup-join"));
+        assert!(parse_meet_now(&json!({"value": {}})).is_err());
+    }
+
+    #[test]
+    fn epconv_meeting_body_shape() {
+        let cb = Callbacks::new(SURL, "sess");
+        let b = epconv_meeting_body(&me(), &cb, &meeting());
+        assert!(b.get("callInvitation").is_none());
+        assert!(b["participants"].get("to").is_none());
+        assert_eq!(b["groupChat"], json!({"threadId": "19:meeting_X@thread.v2", "messageId": "0"}));
+        assert_eq!(b["meetingInfo"], json!({"tenantId": "t", "organizerId": "o"}));
+        assert_eq!(b["endpointCapabilities"], 73463);
+        assert_eq!(b["clientEndpointCapabilities"], 114259690);
+        let links = b["conversationRequest"]["links"].as_object().unwrap();
+        assert_eq!(links.len(), 6);
+        assert!(is_link(&links["conversationUpdate"], "conversation/conversationUpdate"));
+        assert!(is_link(&b["conversationRequest"]["roster"]["rosterUpdate"], "conversation/rosterUpdate"));
+        assert_eq!(b["participants"]["from"]["participantId"], me().participant_id);
+    }
+
+    #[test]
+    fn join_and_test_call_bodies() {
+        let cb = Callbacks::new(SURL, "sess");
+        let m = meeting();
+        let j = call_body(&me(), &cb, &Target::Meeting(&m), "v=0\r\n", "8A04");
+        assert_eq!(j["conversationRequest"]["links"].as_object().unwrap().len(), 9);
+        assert_eq!(j["participants"]["to"], json!([]));
+        assert_eq!(j["meetingData"], json!({"meetingCode": "3149000000000000", "passcode": "Ab12"}));
+        assert_eq!(j["endpointState"]["endpointProperties"]["preheatProperties"], 1);
+        let inv = &j["callInvitation"];
+        assert_eq!(inv["callModalities"], json!(["Audio", "ScreenViewer"]));
+        assert_eq!(inv["mediaContent"]["contentType"], "application/sdp-ngc-1.0");
+        assert_eq!(inv["mediaContent"]["blob"], "v=0\r\n");
+        assert_eq!(inv["mediaContent"]["mediaLegId"], "8A04");
+        assert_eq!(inv["mediaContent"]["mediaDescriptions"]["descriptions"].as_array().unwrap().len(), 7);
+        assert!(is_link(&inv["links"]["acceptance"], "call/acceptance"));
+        assert!(is_link(&inv["clientContentForMediaController"]["csrcInfo"], "call/csrcInfo"));
+        assert!(j["conversationRequest"].get("scenario").is_none());
+
+        let t = call_body(&me(), &cb, &Target::TestCall, "v=0\r\n", "8A04");
+        assert_eq!(t["conversationRequest"]["scenario"], "UserInitiatedTestCall");
+        assert_eq!(t["groupChat"], Value::Null);
+        assert_eq!(t["meetingInfo"], Value::Null);
+        assert_eq!(t["endpointState"]["endpointStateSequenceNumber"], 1);
+
+        let add = add_bot_body(&me(), &cb, ECHO_BOT);
+        assert_eq!(add["participants"]["to"][0]["id"], ECHO_BOT);
+        assert_eq!(add["groupChat"]["threadId"], "19:00000000-0000-0000-0000-00000000000a_cf28171e-fcfd-47e4-a1d6-79460b0b3ca0@unq.gbl.spaces");
+        assert_eq!(add["links"].as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn in_call_bodies() {
+        let s = endpoint_state_body(&me(), 1, None);
+        assert_eq!(s["endpointState"], json!({"endpointStateSequenceNumber": 1, "endpointProperties": {"preheatProperties": 0}}));
+        let s = endpoint_state_body(&me(), 2, Some(true));
+        assert_eq!(s["endpointState"]["state"], json!({"isMuted": true}));
+        assert_eq!(s["from"]["id"], me().mri);
+        let l = leave_body(&me());
+        assert_eq!(l["callTransactionEnd"]["phrase"], "CallEndReasonLocalUserInitiated");
+        assert_eq!(l["conversationTransactionEnd"]["code"], 0);
+        assert_eq!(keepalive_body(), json!({"callParticipantUpdate": {}}));
+    }
+
+    #[test]
+    fn parses_conversation_and_acceptance() {
+        // Join 200, redacted.
+        let conv = json!({"conversationController": "https://fp/conv/X?i=1&e=2", "state": {"conversationType": "scheduledMeeting"},
+            "links": {"leave": "https://fp/conv/X/leave?i=1&e=2", "updateEndpointState": "https://fp/conv/X/updateEndpointState?i=1&e=2"},
+            "roster": {"participants": {}, "type": "Delta", "sequenceNumber": 0}});
+        let c = parse_conversation(&conv).unwrap();
+        assert_eq!(c.conversation_type, "scheduledMeeting");
+        assert_eq!(c.link("leave"), Some("https://fp/conv/X/leave?i=1&e=2"));
+        assert!(parse_conversation(&json!({})).is_none());
+
+        // call/acceptance (capture d), redacted.
+        let acc = json!({"callAcceptance": {"acceptedCallModalities": [],
+            "links": {"callLeg": "https://fp/cc/v1/active/C/13/a3/764?i=1", "acknowledgement": "https://fp/ack"},
+            "mediaContent": {"contentType": "application/sdp-ngc-1.0",
+                "blob": "v=0\r\na=setup:passive\r\na=candidate:1 1 UDP 54001663 192.0.2.1 3480 typ relay raddr 10.0.0.1 rport 3480 MTURNID 1\r\n",
+                "fromMixer": true, "skipIceReinvite": true},
+            "callKeepAliveInterval": 2700},
+            "debugContent": {"MPInstanceServiceUri": "https://mp.example:10023/mediaprocessor/v1"}});
+        let a = parse_acceptance(&acc).unwrap();
+        assert_eq!(a.keepalive_secs, 2700);
+        assert_eq!(a.links["callLeg"], "https://fp/cc/v1/active/C/13/a3/764?i=1");
+        assert_eq!(sdp_candidates(&a.answer_sdp).len(), 1);
+        assert!(a.media_processor.contains("mediaprocessor"));
+    }
+
+    #[test]
+    fn parses_roster() {
+        // rosterUpdate (capture d), redacted.
+        let r = json!({"type": "Delta", "sequenceNumber": 2, "participants": {
+            "8:orgid:a": {"version": 2, "state": "active", "details": {"id": "8:orgid:a", "displayName": "Test User"},
+                "endpoints": {"e1": {"call": {"mediaStreams": [{"type": "audio", "sourceId": 201, "direction": "sendrecv"}]},
+                    "participantId": "p1", "endpointState": {"endpointStateSequenceNumber": 2, "state": {"isMuted": true}}}}},
+            "8:orgid:b": {"details": {"displayName": "Gone"}, "endpoints": {"e2": {"participantId": "p2"}}}}});
+        let mut p = parse_roster(&r);
+        p.sort_by(|a, b| a.mri.cmp(&b.mri));
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].name, "Test User");
+        assert_eq!(p[0].endpoints[0], Endpoint { id: "e1".into(), participant_id: "p1".into(), in_call: true, in_lobby: false, muted: Some(true) });
+        assert!(p[0].present());
+        assert!(!p[1].present());
+        assert!(parse_roster(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn parses_root_events() {
+        use base64::Engine;
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(br#"{"correlationId":"chain","conversationController":"https://fp/conv/X"}"#).unwrap();
+        let cp = base64::engine::general_purpose::STANDARD.encode(gz.finish().unwrap());
+        let (evt, payload) = parse_root_event(&json!({"evt": 115, "cp": cp})).unwrap();
+        assert_eq!(evt, 115);
+        assert_eq!(payload["correlationId"], "chain");
+        assert!(parse_root_event(&json!({"resourceType": "NewMessage"})).is_none());
+    }
+
+    #[test]
+    fn call_routes_callbacks() {
+        let mut call = Call::new(me(), SURL);
+        let session = call.session_id.clone();
+        let path = |kind: &str| format!("/v4/f/AbCd/callAgent/{session}/12345678/{kind}/");
+        assert!(call.on_callback("/v4/f/AbCd/callAgent/other/12345678/call/end/", &json!({})).is_none());
+        let acc = json!({"callAcceptance": {"links": {"callLeg": "https://fp/leg"}, "mediaContent": {"blob": "v=0"}, "callKeepAliveInterval": 2700}});
+        assert!(matches!(call.on_callback(&path("call/acceptance"), &acc), Some(CallEvent::Accepted(_))));
+        assert!(call.acceptance.is_some());
+        let upd = json!({"conversationController": "https://fp/conv/X", "links": {"leave": "https://fp/leave"}});
+        assert!(matches!(call.on_callback(&path("conversation/conversationUpdate"), &upd), Some(CallEvent::ConversationUpdate(_))));
+        assert_eq!(call.link("leave").unwrap(), "https://fp/leave");
+        let end = json!({"callEnd": {"reason": "noError", "code": 0, "subCode": 0, "phrase": "CallEndReasonLocalUserInitiated"}});
+        let Some(CallEvent::Ended { code, phrase }) = call.on_callback(&path("call/end"), &end) else { panic!() };
+        assert_eq!((code, phrase.as_str()), (0, "CallEndReasonLocalUserInitiated"));
+        assert!(matches!(call.on_callback(&path("conversation/rosterUpdate"), &json!({"participants": {}})), Some(CallEvent::Roster(v)) if v.is_empty()));
+        assert!(matches!(call.on_callback(&path("conversation/receiveMessage"), &json!({})), Some(CallEvent::Other(k)) if k == "conversation/receiveMessage"));
+    }
+
+    #[test]
+    fn offer_has_the_web_shape() {
+        let fp = dtls_fingerprint().unwrap();
+        assert_eq!(fp.len(), 32 * 3 - 1);
+        assert!(fp.chars().all(|c| c == ':' || (c.is_ascii_hexdigit() && !c.is_ascii_lowercase())));
+        let p = OfferParams::new("192.168.1.14".parse().unwrap(), 60469, fp.clone());
+        let sdp = offer_sdp(&p);
+        assert!(sdp.starts_with("v=0\r\n") && sdp.ends_with("\r\n"));
+        assert!(!sdp.replace("\r\n", "").contains('\n'), "CRLF line endings only");
+        assert_eq!(sdp.matches("\r\nm=").count(), 13);
+        assert_eq!(sdp.matches("a=mid:").count(), 13);
+        assert_eq!(sdp.matches(&format!("a=fingerprint:sha-256 {fp}")).count(), 13);
+        assert_eq!(sdp.matches("a=setup:actpass").count(), 13);
+        assert_eq!(sdp.matches(&format!("a=ice-ufrag:{}\r\n", p.ufrag)).count(), 13);
+        assert_eq!(sdp_candidates(&sdp).len(), 1);
+        assert!(sdp.contains(" udp 2122194687 192.168.1.14 60469 typ host"));
+        assert!(sdp.contains("m=audio 60469 RTP/SAVP "));
+        assert!(sdp.contains("m=x-data 60469 RTP/SAVP 127 126\r\n"));
+        assert_eq!(sdp.matches("a=label:applicationsharing-video").count(), 1);
+        assert_eq!(sdp.matches("a=recvonly").count(), 4);
+        assert!(!sdp.contains("SAVPF") && !sdp.contains("a=crypto"));
+        // The mids in mediaDescriptions (1–6, 11) must exist as video lines.
+        for mid in ["1", "6", "11"] {
+            assert!(sdp.contains(&format!("a=mid:{mid}\r\n")));
+        }
+        assert_eq!(media_leg_id().len(), 32);
+        assert_eq!(p.ufrag.len(), 4);
+        assert_eq!(p.pwd.len(), 24);
+    }
+
+    #[test]
+    fn fingerprint_format() {
+        assert_eq!(fingerprint(b""), "E3:B0:C4:42:98:FC:1C:14:9A:FB:F4:C8:99:6F:B9:24:27:AE:41:E4:64:9B:93:4C:A4:95:99:1B:78:52:B8:55");
+    }
+}

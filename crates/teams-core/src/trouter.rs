@@ -80,14 +80,37 @@ impl EventMessage {
     }
 }
 
+/// Who a connection registers as. The web client runs one socket per component, each with
+/// its own `epid` and registration: chat (`TeamsCDLWebWorker`) and calling (`SkypeSpacesWeb`).
+pub struct Client {
+    /// `ua` in the connect URL's `tc` parameter.
+    pub ua: &'static str,
+    pub app_id: &'static str,
+    pub template_key: &'static str,
+    /// Builds the reply frame for a pushed request, given our `surl`.
+    pub reply: fn(&str, &Value) -> Value,
+}
+
+pub const CHAT: Client = Client {
+    ua: "TeamsCDL",
+    app_id: "TeamsCDLWebWorker",
+    template_key: "TeamsCDLWebWorker_2.7",
+    reply: |_, req| ack(req),
+};
+
 /// Runs until the sign-in is revoked: connects, forwards events, reconnects with backoff.
 /// `epid` identifies this client endpoint (also used by presence).
 pub async fn run(session: Arc<Session>, epid: String, events: mpsc::UnboundedSender<Event>) {
+    run_as(session, epid, &CHAT, events).await
+}
+
+/// [`run`] for another client component (see [`Client`]).
+pub async fn run_as(session: Arc<Session>, epid: String, client: &Client, events: mpsc::UnboundedSender<Event>) {
     let mut backoff = Duration::from_secs(1);
     let mut con_num = 0u32;
     loop {
         let started = Instant::now();
-        let reason = match connection(&session, &epid, con_num, &events).await {
+        let reason = match connection(&session, &epid, con_num, client, &events).await {
             Ok(()) => "connection rotated".to_string(),
             Err(e) if e.needs_sign_in() => {
                 log::warn!("trouter: sign-in no longer valid ({e}); stopping");
@@ -110,7 +133,7 @@ pub async fn run(session: Arc<Session>, epid: String, events: mpsc::UnboundedSen
     }
 }
 
-async fn connection(session: &Session, epid: &str, con_num: u32, events: &mpsc::UnboundedSender<Event>) -> Result<()> {
+async fn connection(session: &Session, epid: &str, con_num: u32, client: &Client, events: &mpsc::UnboundedSender<Event>) -> Result<()> {
     let skype = session.skype_token().await?;
     let host = skype
         .gtms("calling_trouterUrl")
@@ -119,7 +142,7 @@ async fn connection(session: &Session, epid: &str, con_num: u32, events: &mpsc::
         .unwrap_or_else(|| DEFAULT_TROUTER.trim_start_matches("https://").to_string());
     let registrar = skype.gtms("calling_registrarUrl").unwrap_or(DEFAULT_REGISTRAR).to_string();
 
-    let tc = json!({"cv": "2026.37.01.1", "ua": "TeamsCDL", "hr": "", "v": CLIENT_VERSION}).to_string();
+    let tc = json!({"cv": "2026.37.01.1", "ua": client.ua, "hr": "", "v": CLIENT_VERSION}).to_string();
     let mut url = url::Url::parse(&format!("wss://{host}/v4/c")).unwrap();
     url.query_pairs_mut()
         .append_pair("tc", &tc)
@@ -140,6 +163,7 @@ async fn connection(session: &Session, epid: &str, con_num: u32, events: &mpsc::
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.tick().await;
     let mut seq = 0u32;
+    let mut surl = String::new();
     let mut next_id = || {
         seq += 1;
         seq
@@ -165,10 +189,10 @@ async fn connection(session: &Session, epid: &str, con_num: u32, events: &mpsc::
                     Frame::Heartbeat => send(&mut tx, "2::".into()).await?,
                     Frame::Event { name, args } => match name.as_str() {
                         "trouter.connected" => {
-                            let surl = args.get(0).and_then(|a| a.get("surl")).and_then(Value::as_str)
-                                .ok_or(Error::Other("trouter.connected without surl".into()))?;
-                            register(session, &registrar, epid, surl).await?;
-                            let _ = events.send(Event::Connected { surl: surl.to_string() });
+                            surl = args.get(0).and_then(|a| a.get("surl")).and_then(Value::as_str)
+                                .ok_or(Error::Other("trouter.connected without surl".into()))?.to_string();
+                            register(session, &registrar, epid, &surl, client).await?;
+                            let _ = events.send(Event::Connected { surl: surl.clone() });
                         }
                         "trouter.message_loss" => {
                             let ack = json!({"name": "trouter.processed_message_loss", "args": args});
@@ -178,10 +202,10 @@ async fn connection(session: &Session, epid: &str, con_num: u32, events: &mpsc::
                         other => log::debug!("trouter: event {other}"),
                     },
                     Frame::Request(req) => {
-                        send(&mut tx, format!("3:::{}", ack(&req))).await?;
+                        send(&mut tx, format!("3:::{}", (client.reply)(&surl, &req))).await?;
                         let path = req.get("url").and_then(Value::as_str).unwrap_or("").to_string();
-                        let body = req.get("body").and_then(Value::as_str).unwrap_or("");
-                        match serde_json::from_str::<Value>(body) {
+                        let body = request_body(&req);
+                        match serde_json::from_str::<Value>(&body) {
                             Ok(body) => { let _ = events.send(Event::Push(Push { path, body })); }
                             Err(e) => log::debug!("trouter: non-JSON push on {path} ({e})"),
                         }
@@ -212,8 +236,40 @@ where
     tx.send(WsMessage::text(text)).await.map_err(|e| Error::Other(format!("socket send: {e}")))
 }
 
+/// A request header, matched case-insensitively (services differ in casing).
+pub fn header<'a>(req: &'a Value, name: &str) -> Option<&'a str> {
+    let headers = req.get("headers")?.as_object()?;
+    headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))?.1.as_str()
+}
+
+/// The request body as text. Calling services send large bodies as base64 of gzip
+/// (zlib in older builds), flagged by `X-Microsoft-Skype-Content-Encoding: gzip`.
+pub fn request_body(req: &Value) -> String {
+    let body = req.get("body").and_then(Value::as_str).unwrap_or("");
+    if header(req, "X-Microsoft-Skype-Content-Encoding") != Some("gzip") {
+        return body.to_string();
+    }
+    inflate_base64(body).unwrap_or_else(|| {
+        log::debug!("trouter: could not inflate a gzip body");
+        String::new()
+    })
+}
+
+/// base64 → gzip or zlib → UTF-8.
+pub fn inflate_base64(b64: &str) -> Option<String> {
+    use base64::Engine;
+    use std::io::Read;
+    let raw = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let mut out = String::new();
+    if flate2::read::GzDecoder::new(&raw[..]).read_to_string(&mut out).is_ok() {
+        return Some(out);
+    }
+    out.clear();
+    flate2::read::ZlibDecoder::new(&raw[..]).read_to_string(&mut out).ok().map(|_| out)
+}
+
 /// Acknowledgement for a pushed request (echoes the correlation headers like the web client).
-fn ack(req: &Value) -> Value {
+pub fn ack(req: &Value) -> Value {
     let header = |name: &str| req.get("headers").and_then(|h| h.get(name)).cloned().unwrap_or(Value::Null);
     let mut headers = serde_json::Map::new();
     for name in ["MS-CV", "trouter-request"] {
@@ -225,16 +281,16 @@ fn ack(req: &Value) -> Value {
     json!({"id": req.get("id").cloned().unwrap_or(Value::Null), "status": 200, "headers": headers, "body": ""})
 }
 
-/// Tells the registrar to route our pushes (chat, presence...) to this socket.
-async fn register(session: &Session, registrar: &str, epid: &str, surl: &str) -> Result<()> {
+/// Tells the registrar to route our pushes (chat, presence... or incoming calls) to this socket.
+async fn register(session: &Session, registrar: &str, epid: &str, surl: &str, client: &Client) -> Result<()> {
     let skype = session.skype_token().await?;
     let body = json!({
         "clientDescription": {
-            "appId": "TeamsCDLWebWorker",
+            "appId": client.app_id,
             "aesKey": "",
             "languageId": "en-US",
             "platform": "chrome",
-            "templateKey": "TeamsCDLWebWorker_2.7",
+            "templateKey": client.template_key,
             "platformUIVersion": CLIENT_VERSION,
         },
         "registrationId": epid,
@@ -252,6 +308,25 @@ async fn register(session: &Session, registrar: &str, epid: &str, surl: &str) ->
     let status = resp.status();
     if !status.is_success() {
         return Err(Error::Status("registrar", status.as_u16(), resp.text().await?));
+    }
+    Ok(())
+}
+
+/// Removes a registration (`DELETE <registrar>/<epid>`), e.g. a short-lived calling socket's,
+/// so the registrar stops routing pushes to it before its TTL runs out.
+pub async fn unregister(session: &Session, epid: &str) -> Result<()> {
+    let skype = session.skype_token().await?;
+    let registrar = skype.gtms("calling_registrarUrl").unwrap_or(DEFAULT_REGISTRAR);
+    let resp = session
+        .http()
+        .delete(format!("{registrar}/{epid}"))
+        .header("X-Skypetoken", &skype.token)
+        .header("x-ms-migration", "True")
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(Error::Status("registrar delete", status.as_u16(), resp.text().await?));
     }
     Ok(())
 }
@@ -330,6 +405,20 @@ mod tests {
         assert_eq!(a["status"], 200);
         assert_eq!(a["headers"]["MS-CV"], "abc");
         assert!(a["headers"].get("Host").is_none());
+    }
+
+    #[test]
+    fn inflates_gzip_bodies() {
+        use base64::Engine;
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(br#"{"callEnd":{"code":0}}"#).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(gz.finish().unwrap());
+        // Header casing differs between CallController and ConversationService.
+        let req = json!({"headers": {"x-microsoft-skype-content-encoding": "gzip"}, "body": b64});
+        assert_eq!(request_body(&req), r#"{"callEnd":{"code":0}}"#);
+        assert_eq!(request_body(&json!({"body": "{}"})), "{}");
+        assert_eq!(header(&req, "X-Microsoft-Skype-Content-Encoding"), Some("gzip"));
     }
 
     #[test]
