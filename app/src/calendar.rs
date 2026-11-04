@@ -1,7 +1,5 @@
 //! Calendar tab: day / work week / week grid, like the Teams calendar.
 
-use std::cell::Cell;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration as Days, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Timelike};
@@ -60,6 +58,8 @@ pub struct CalendarView {
     loading: bool,
     error: Option<SharedString>,
     scroll: ScrollHandle,
+    /// The pointer is over the in-app Join (see `ConversationView::join_hovered`).
+    join_hovered: bool,
 }
 
 impl EventEmitter<OpenConversation> for CalendarView {}
@@ -78,6 +78,7 @@ impl CalendarView {
             loading: false,
             error: None,
             scroll,
+            join_hovered: false,
         };
         view.load(cx);
         view
@@ -366,10 +367,9 @@ impl CalendarView {
                         .gap_2()
                         .when(join_here, |d| {
                             let title = SharedString::from(e.subject.clone());
-                            let hovered = Rc::new(Cell::new(false));
-                            let over = hovered.clone();
-                            d.child(button("cal-join-here", "Join", true).on_hover(move |h, _, _| over.set(*h)).on_click(cx.listener(
-                                move |_, event, _, cx| match crate::call::join_activation(event, hovered.get()) {
+                            let hover = cx.listener(|view, h: &bool, _, _| view.join_hovered = *h);
+                            d.child(button("cal-join-here", "Join", true).on_hover(hover).on_click(cx.listener(
+                                move |view, event, _, cx| match crate::call::join_activation(event, view.join_hovered) {
                                     Some(how) => cx.emit(JoinMeeting { title: title.clone(), source: format!("calendar Join, {how}") }),
                                     None => log::warn!("call: calendar Join ignored: a click without the pointer over the button"),
                                 },
