@@ -3,6 +3,7 @@ mod backend;
 mod calendar;
 mod call;
 mod calls;
+mod cards;
 mod chat_list;
 mod composer;
 mod emoji_picker;

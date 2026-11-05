@@ -1469,10 +1469,25 @@ impl ImageCache {
     /// Image source for a URL in message HTML. Remote images download in the
     /// background; the view is re-rendered once they arrive.
     pub fn resolve(self: &Arc<Self>, url: &str) -> ImageSource {
+        self.load(url, None)
+    }
+
+    /// Like [`Self::resolve`] for images shown small (cards): one larger than `max_px` on a
+    /// side is downscaled after download. Card images can be huge: Opsgenie's 32 px alert
+    /// icon is 10000×10000, 400 MB once decoded.
+    pub fn resolve_max(self: &Arc<Self>, url: &str, max_px: u32) -> ImageSource {
+        self.load(url, Some(max_px))
+    }
+
+    fn load(self: &Arc<Self>, url: &str, max_px: Option<u32>) -> ImageSource {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return ImageSource::from(url.to_string());
         }
-        let (img, download) = self.images.lock().unwrap().get(url, std::time::Instant::now());
+        let key = match max_px {
+            Some(max) => format!("{url}#max{max}"),
+            None => url.to_string(),
+        };
+        let (img, download) = self.images.lock().unwrap().get(&key, std::time::Instant::now());
         if let Some(img) = img {
             return ImageSource::Image(img);
         }
@@ -1484,23 +1499,42 @@ impl ImageCache {
                 } else {
                     ams::fetch_public(this.session.http(), &url, MAX_IMAGE_BYTES).await
                 };
+                let bytes = match (bytes, max_px) {
+                    (Ok(b), Some(max)) => Ok(tokio::task::spawn_blocking(move || downscale(b, max)).await.unwrap_or_default()),
+                    (bytes, _) => bytes,
+                };
                 let mut images = this.images.lock().unwrap();
                 match bytes.map(|b| (sniff_format(&b), b)) {
                     Ok((Some(format), bytes)) => {
                         let size = bytes.len();
-                        images.ready(&url, Arc::new(Image::from_bytes(format, bytes)), size);
+                        images.ready(&key, Arc::new(Image::from_bytes(format, bytes)), size);
                         let _ = this.ready.send(());
                     }
                     // Not an image format we can show: don't download it again.
-                    Ok((None, _)) => images.missing(&url),
+                    Ok((None, _)) => images.missing(&key),
                     Err(e) => {
                         log::warn!("image download failed: {e}");
-                        images.failed(&url, std::time::Instant::now());
+                        images.failed(&key, std::time::Instant::now());
                     }
                 }
             });
         }
         ImageSource::Image(self.placeholder.clone())
+    }
+}
+
+/// An image larger than `max` px on a side, as a PNG that fits; others (and ones we can't
+/// decode) unchanged. A downscaled GIF keeps only its first frame.
+fn downscale(bytes: Vec<u8>, max: u32) -> Vec<u8> {
+    let fits = imagesize::blob_size(&bytes).is_ok_and(|s| s.width <= max as usize && s.height <= max as usize);
+    if fits {
+        return bytes;
+    }
+    let Ok(img) = image::load_from_memory(&bytes) else { return bytes };
+    let mut out = std::io::Cursor::new(Vec::new());
+    match img.thumbnail(max, max).write_to(&mut out, image::ImageFormat::Png) {
+        Ok(()) => out.into_inner(),
+        Err(_) => bytes,
     }
 }
 
@@ -1614,6 +1648,20 @@ impl AvatarCache {
 mod tests {
     use super::*;
     use teams_core::csa::ConversationFolders;
+
+    #[test]
+    fn huge_card_images_are_downscaled() {
+        let png = |w, h| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(w, h).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let small = png(40, 30);
+        assert_eq!(downscale(small.clone(), 100), small);
+        let size = imagesize::blob_size(&downscale(png(1000, 250), 100)).unwrap();
+        assert_eq!((size.width, size.height), (100, 25));
+        assert_eq!(downscale(b"not an image".to_vec(), 100), b"not an image");
+    }
 
     /// Quit with a call: Leave is sent, and we go on as soon as the call task is done.
     #[test]

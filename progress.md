@@ -121,6 +121,27 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-05: cards in messages (Adaptive Cards, link previews, hero/thumbnail, connector cards)
+
+**Why:** bot, Workflows and connector messages (Grafana alerts, Opsgenie, Leapsome) showed "Card message (cards are not displayed yet)", and Jira/Confluence/YouTube link previews were missing under messages.
+
+**Format** (`docs/protocol.md`, "Cards in messages"): `RichText/Media_Card` carries a base64 Bot Framework activity in `<Swift b64="…">` (its `attachments`); link previews are Adaptive Cards in `properties.cards` on HTML messages. Card images go through the AMS URL proxy (`…asyncgw…/urlp/v1/url/content?url=…`).
+
+**Code:**
+- `teams_core::cards` (new): `cards(&Message)` parses both places into one element tree (`Card`, `Item`, `Element`). Kept: TextBlock (size, weight, colour, subtle, wrap, maxLines, alignment), RichTextBlock (TextRuns: bold, italic, strikethrough, link), Image (size, px width/height, person, selectAction), ImageSet, Container (styles as a tint, selectAction), ColumnSet/Column (auto, stretch, weighted, px; vertical alignment; separators), FactSet, ActionSet and card actions, spacing and separators, `isVisible: false`. Hero and thumbnail cards and O365 connector `MessageCard`s (title, text, sections with activity header, facts, images; `potentialAction` OpenUri) map onto the same elements. Unknown elements (Media, inputs, …) are skipped; a card with nothing left is dropped. `markdown()` turns card markdown into CommonMark (single line breaks kept). Only http(s) URLs open.
+- `richtext::display`: a `Media_Card` with at least one card is an empty HTML body (the cards are drawn under it); otherwise the old notice stays.
+- `app/src/cards.rs` (new): draws cards natively under the message body (bordered, max 560 px): text through the markdown `TextView` (links open in the browser), Teams host-config sizes and spacing, colours from the theme (`Palette.good/warning/attention` added, light and dark). Action.OpenUrl buttons open the browser; Submit, Execute, ShowCard, ToggleVisibility (and connector ActionCard/HttpPOST) are disabled with the tooltip "Open in Teams to use this".
+- `conversation.rs`: the parsed cards are cached with the display (`Row.app_cards`) and drawn under the body; Copy text on a card message copies the card's text.
+- `ImageCache::resolve_max`: card images larger than 1120 px on a side are downscaled once downloaded (`image` crate, decoders gpui already builds). Opsgenie's 32 px alert icon is a 10000×10000 PNG: without this, opening that channel cost +200 MB (303 vs 102 MB footprint); with it, 111 MB once settled. The one-off decode still spikes memory for a few seconds.
+
+**Verified:**
+- Unit tests (12 new): scrubbed real cards from the cache (Workflows/Grafana alert, Opsgenie alert with facts and ShowCard actions, Leapsome birthday, Jira link preview), an announcement banner (skipped), broken Swift payloads, unknown/hidden elements, unsafe URLs, hero, thumbnail and connector cards (spec-shaped: none in the captures or the cache), markdown line breaks, RichText runs, card plain text, image downscaling. Every card message in Boss's cache parses (667 of 668; the miss is the announcement banner).
+- Screenshots of a private debug instance, light and dark: Workflows alert channel (markdown lists, links, View URL button, separator, footer), Atlassian ChatOps/Opsgenie alert (proxied icon, linked title, FactSet, disabled Acknowledge/Close/…), Confluence link preview in a meeting chat (icon, title link, "Open in Confluence" enabled, "Preview Page" and "Notify" disabled), YouTube preview in a channel thread. Nothing was sent or changed.
+
+**Not verified:** a full Jira preview header on screen (only its button row; Confluence has the same layout and is fully shown); clicking an OpenUrl button (no click step was run); hero/thumbnail/connector cards against real messages; ImageSet, weighted columns and container styles on screen (unit-tested only). Not done: the chat list preview for card messages still shows the Swift fallback text ("Card - access it on …").
+
+**Note:** the Metal Toolchain was missing for part of this session (`xcrun metal` failed, so a fresh `target/` couldn't build gpui's shaders); this worktree built from an APFS clone of `dev/target/debug`. It has been reinstalled since.
+
 ## 2026-11-05: pre-join screen (camera preview, mic level, devices, join muted / with camera)
 Join (calendar, meeting chat header) now opens a pre-join screen instead of joining at once (`app/src/prejoin.rs`; the shell keeps it with the meeting it joins and draws it full window, like the call screen):
 - The meeting title; a 16:9 camera preview (off by default, Camera switch); a Microphone switch (on by default) with a 12-bar level meter; Microphone / Speaker / Camera dropdowns and the Echo cancellation / Noise suppression switches. These are the same saved settings as Settings → Devices: a change here is saved at once (`PreJoinSettings` → `update_settings`). Then Cancel or Join now.

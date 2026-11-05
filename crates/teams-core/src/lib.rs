@@ -7,6 +7,7 @@ pub mod authz;
 pub mod calendar;
 pub mod calling;
 pub mod calls;
+pub mod cards;
 pub mod chat;
 pub mod csa;
 mod de;
