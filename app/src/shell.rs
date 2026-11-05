@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Context, Div, Entity, FontWeight, Hsla, ListAlignment, ListState,
-    SharedString, SystemNotification, Window, deferred, div, list, prelude::*, pulsating_between, px, rgb,
+    PromptLevel, SharedString, SystemNotification, Window, deferred, div, list, prelude::*, pulsating_between, px, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::menu::DropdownMenu;
@@ -333,6 +333,10 @@ impl Shell {
                 });
             }
         });
+        // Dev aid for screenshots: the welcome screen, without reading or touching the session.
+        if std::env::var_os("PARLEY_DEBUG_SIGNED_OUT").is_some() {
+            return shell;
+        }
         match Session::restore(http_client()) {
             Ok(session) => shell.start(session, cx),
             Err(teams_core::Error::NotLoggedIn) => {}
@@ -373,6 +377,7 @@ impl Shell {
             status: matches!(self.state, State::Ready(_)).then(|| self.my_presence.as_ref().map(|(a, _)| *a)).flatten(),
             unread: self.unread_count(),
             in_call: self.call.as_ref().is_some_and(|call| !call.read(cx).ended()),
+            signed_in: matches!(self.state, State::Ready(_)),
         }
     }
 
@@ -531,19 +536,23 @@ impl Shell {
             }
         })
         .detach();
-        // Auto-away: report idle/active to the presence service when it changes.
+        // Auto-away: report idle/active to the presence service when it changes, until signed out.
         let idle_backend = backend.clone();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(IDLE_CHECK_EVERY).await;
                 let idle = platform::idle_seconds() >= IDLE_AFTER_SECS;
                 let alive = this.update(cx, |shell, _| {
+                    if !shell.backend().is_some_and(|b| Arc::ptr_eq(&b, &idle_backend)) {
+                        return false;
+                    }
                     if shell.idle != idle {
                         shell.idle = idle;
                         idle_backend.report_idle(idle);
                     }
+                    true
                 });
-                if alive.is_err() {
+                if !alive.unwrap_or(false) {
                     break;
                 }
             }
@@ -2312,6 +2321,41 @@ impl Shell {
         cx.notify();
     }
 
+    /// Asks first: signing in again means the whole sign-in, MFA included.
+    pub fn confirm_sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.state, State::Ready(_)) {
+            return;
+        }
+        let detail = "You'll need to sign in again, MFA included.";
+        let answer = window.prompt(PromptLevel::Warning, &format!("Sign out of {}?", crate::APP_NAME), Some(detail), &["Sign out", "Cancel"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |shell, cx| shell.sign_out(cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Leaves the call, stops the backend, deletes the session and the local data, and starts
+    /// over on the welcome screen (same process; the settings are kept).
+    fn sign_out(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        self.leave_call_blocking(cx);
+        let result = backend.sign_out(&self.settings);
+        let window_active = self.window_active;
+        *self = Self::new(cx);
+        self.window_active = window_active;
+        if let Err(e) = result {
+            let text: SharedString = format!("Sign out failed: {e}").into();
+            match &mut self.state {
+                // The Keychain item went, the files didn't: still signed out.
+                State::SignedOut { error, .. } => *error = Some(text),
+                State::Ready(_) => self.notify_error(text, cx),
+            }
+        }
+        cx.notify();
+    }
+
     fn open(&mut self, conv: String, title: SharedString, cx: &mut Context<Self>) {
         let Some(backend) = self.backend() else { return };
         if self.conversation.as_ref().is_some_and(|c| c.read(cx).conv() == conv) {
@@ -2999,6 +3043,21 @@ impl Shell {
                 .hover(|d| d.bg(theme.list_hover))
                 .child("Reset status")
                 .on_click(cx.listener(|shell, _, _, cx| shell.set_status(None, cx))),
+        )
+        .child(div().h(px(1.)).my_1().bg(theme.border))
+        .child(
+            div()
+                .id("sign-out")
+                .px_3()
+                .py_1()
+                .text_sm()
+                .cursor_pointer()
+                .hover(|d| d.bg(theme.list_hover))
+                .child("Sign out")
+                .on_click(cx.listener(|shell, _, window, cx| {
+                    shell.status_menu_open = false;
+                    shell.confirm_sign_out(window, cx);
+                })),
         )
     }
 

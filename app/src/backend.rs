@@ -12,6 +12,7 @@ use teams_core::chat::{self, Message};
 use teams_core::csa::Sidebar;
 use teams_core::presence::{self, Availability, PresenceBatch};
 use teams_core::trouter::{self, Event};
+use teams_core::session::SignOut;
 use teams_core::{Session, ams, calling};
 use teams_media::audio::AudioConfig;
 use teams_media::share::Quality;
@@ -26,7 +27,9 @@ pub type Result<T> = std::result::Result<T, String>;
 pub const VISIBLE_MESSAGES: u32 = 200;
 
 pub struct Backend {
-    rt: Runtime,
+    /// Taken at sign-out, which stops every task (sync, Trouter, presence, downloads).
+    rt: Mutex<Option<Runtime>>,
+    handle: tokio::runtime::Handle,
     session: Arc<Session>,
     store: Arc<Mutex<Store>>,
     /// Our user's object id (without the `8:orgid:` prefix).
@@ -150,7 +153,8 @@ impl Backend {
         let avatars = Arc::new(AvatarCache::new(session.clone(), rt.handle().clone(), image_ready.clone(), me.clone()));
         let images = Arc::new(ImageCache::new(session.clone(), rt.handle().clone(), image_ready));
         Ok(Arc::new(Self {
-            rt,
+            handle: rt.handle().clone(),
+            rt: Mutex::new(Some(rt)),
             session,
             store: Arc::new(Mutex::new(store)),
             me,
@@ -169,7 +173,7 @@ impl Backend {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        self.rt.spawn(f)
+        self.handle.spawn(f)
     }
 
     /// Sends a draft, then syncs the conversation so the new message is cached
@@ -735,6 +739,20 @@ impl Backend {
 }
 
 impl Backend {
+    /// Signs out: stops every task, closes the cache, deletes the Keychain item and the local
+    /// data (`SignOut`), then puts `settings` back into a fresh cache. The caller has left the
+    /// call. Later calls on this backend do nothing (their tasks are cancelled).
+    pub fn sign_out(&self, settings: &crate::settings::Settings) -> Result<()> {
+        if let Some(rt) = self.rt.lock().unwrap().take() {
+            rt.shutdown_background();
+        }
+        // SQLite deletes its -wal by path on close: close it before the files go.
+        *self.store.lock().unwrap() = Store::open_in_memory().map_err(|e| e.to_string())?;
+        SignOut::real().run().map_err(|e| e.to_string())?;
+        let store = Store::open(&teams_store::default_path()).map_err(|e| e.to_string())?;
+        store.set_kv("settings", &serde_json::to_string(settings).unwrap_or_default()).map_err(|e| e.to_string())
+    }
+
     /// SIGTERM and SIGINT (a `kill`, Ctrl-C in a terminal) leave the call before exiting;
     /// window close and quit go through `CallHandle::leave_blocking`.
     pub fn exit_on_signal(&self) {

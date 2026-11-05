@@ -1,4 +1,4 @@
-//! The menu bar (tray) icon on macOS: Open, status, unread count, the call, Quit.
+//! The menu bar (tray) icon on macOS: Open, status, unread count, the call, Sign out, Quit.
 //!
 //! The icon is `app/assets/tray-icon.svg` (docs/assets.md). The menu is rebuilt from a
 //! [`State`] the main window's `Shell` reports whenever it changes; with no window open there
@@ -20,6 +20,7 @@ pub struct State {
     pub status: Option<Availability>,
     pub unread: usize,
     pub in_call: bool,
+    pub signed_in: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -27,6 +28,7 @@ pub enum Command {
     Open,
     SetStatus(Availability),
     LeaveCall,
+    SignOut,
     Quit,
 }
 
@@ -68,6 +70,9 @@ pub fn entries(app_name: &str, state: &State) -> Vec<Entry> {
         menu.push(item("Leave call", Some(Command::LeaveCall)));
     }
     menu.push(Entry::Separator);
+    if state.signed_in {
+        menu.push(item("Sign out", Some(Command::SignOut)));
+    }
     menu.push(item(format!("Quit {app_name}"), Some(Command::Quit)));
     menu
 }
@@ -132,6 +137,14 @@ fn run(command: Command, shell: Option<Entity<Shell>>, cx: &mut App) {
             if let Some(shell) = shell {
                 shell.update(cx, |shell, cx| shell.leave_call(cx));
             }
+        }
+        // The confirmation is a sheet on the main window (deferred: the window is shown first).
+        Command::SignOut => {
+            crate::show_main_window(cx);
+            cx.defer(move |cx| {
+                let (Some(shell), Some(window)) = (shell, cx.windows().into_iter().next()) else { return };
+                let _ = window.update(cx, |_, window, cx| shell.update(cx, |shell, cx| shell.confirm_sign_out(window, cx)));
+            });
         }
         // The quit hook leaves a running call first (`Shell::watch_window`).
         Command::Quit => cx.quit(),
@@ -379,10 +392,10 @@ mod tests {
 
     #[test]
     fn unread_and_call() {
-        let menu = entries("Parley", &State { status: None, unread: 3, in_call: true });
+        let menu = entries("Parley", &State { status: None, unread: 3, in_call: true, signed_in: true });
         assert!(menu.contains(&item("3 unread", None)));
         assert!(menu.contains(&item("In a call", None)));
-        assert_eq!(commands(&menu), [Command::Open, Command::LeaveCall, Command::Quit]);
+        assert_eq!(commands(&menu), [Command::Open, Command::LeaveCall, Command::SignOut, Command::Quit]);
         assert!(!entries("Parley", &State::default()).iter().any(|e| matches!(e, Entry::Item { title, .. } if title.contains("unread"))));
     }
 
