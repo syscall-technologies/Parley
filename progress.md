@@ -121,6 +121,13 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-05: Parley app icon, logo and menu bar icon
+
+**What:** Boss's reference (two overlapping speech bubbles, white "P") redrawn as clean vector art (`app/assets/parley-logo.svg`), an app icon on Apple's grid (`parley-icon.svg`: white squircle tile, shadow) and `Parley.icns` (16–1024, @1x/@2x via `scripts/make-icons.sh`, committed). `scripts/bundle-macos.sh` copies the .icns and sets `CFBundleIconFile`; a bare `target/*/parley` run sets the Dock / About icon itself (`platform::set_app_icon`). The welcome / sign-in screen shows the logo above "Welcome to Parley". The tray icon is now the logo simplified as a template image (front bubble with the P cut out, back bubble partly visible behind a gap). `docs/assets.md` documents the files, regeneration and tray rules.
+
+**Verified:** bundle built; macOS renders the bundle's icon (NSWorkspace, light and dark) with its own squircle mask, not the legacy grey tile; tray button captured via `PARLEY_DEBUG_TRAY` shot (dark menu bar, with the unread dot) plus light/dark composites; welcome screen in light and dark (run with a scratch `HOME` so no session is found). `cargo test --workspace` passes.
+**Not verified:** a real Dock screenshot (Boss's Dock auto-hides, and I didn't switch the system to light mode); the About alert (unchanged code, it shows the app icon).
+
 ## 2026-11-05: cards in messages (Adaptive Cards, link previews, hero/thumbnail, connector cards)
 
 **Why:** bot, Workflows and connector messages (Grafana alerts, Opsgenie, Leapsome) showed "Card message (cards are not displayed yet)", and Jira/Confluence/YouTube link previews were missing under messages.

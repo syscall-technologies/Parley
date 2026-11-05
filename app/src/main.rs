@@ -55,6 +55,7 @@ fn main() {
     app.on_reopen(show_main_window);
     app.run(|cx: &mut App| {
         cx.set_app_identity("rs.parley.app", APP_NAME);
+        platform::set_app_icon();
         gpui_component::init(cx);
         app_menu(cx);
         theme::apply(settings::ThemePref::System, None, cx);

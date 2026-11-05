@@ -15,6 +15,28 @@ pub fn set_badge(count: usize) {
 #[cfg(not(target_os = "macos"))]
 pub fn set_badge(_count: usize) {}
 
+/// Gives a bare `target/*/parley` run the Parley Dock icon (and About alert icon); a
+/// Parley.app bundle already has it from Info.plist. Must run on the main thread.
+#[cfg(target_os = "macos")]
+pub fn set_app_icon() {
+    use objc2::{AllocAnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    if std::env::current_exe().is_ok_and(|exe| exe.to_string_lossy().contains(".app/Contents/MacOS/")) {
+        return;
+    }
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let data = NSData::with_bytes(include_bytes!("../assets/Parley.icns"));
+    if let Some(icon) = NSImage::initWithData(NSImage::alloc(), &data) {
+        // SAFETY: main thread (checked above); the image is retained by the app.
+        unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&icon)) };
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_app_icon() {}
+
 /// Seconds since the last keyboard/mouse input anywhere on the system.
 #[cfg(target_os = "macos")]
 pub fn idle_seconds() -> f64 {

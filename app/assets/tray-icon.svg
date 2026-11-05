@@ -1,3 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18">
-  <path d="M5 3h8a3 3 0 0 1 3 3v4a3 3 0 0 1-3 3H8.5L5 15.5V13a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3z" fill="none" stroke="#000" stroke-width="1.5" stroke-linejoin="round"/>
+  <!-- Template image (alpha only): the Parley logo simplified. Back bubble partly visible behind the front one, with a gap. -->
+  <defs>
+    <mask id="tray-front-gap">
+      <rect width="18" height="18" fill="#fff"/>
+      <path d="M3.75 1.75H10.25A3 3 0 0 1 13.25 4.75V8.75A3 3 0 0 1 10.25 11.75H6.2L1.8 15.6L2.6 11.52A3 3 0 0 1 0.75 8.75V4.75A3 3 0 0 1 3.75 1.75Z" stroke="#000" stroke-width="2.2" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <path mask="url(#tray-front-gap)" d="M11.5 6H14.5A2.5 2.5 0 0 1 17 8.5V11.5A2.5 2.5 0 0 1 15.6 13.75L15.9 16.6L12.8 14H11.5A2.5 2.5 0 0 1 9 11.5V8.5A2.5 2.5 0 0 1 11.5 6Z"/>
+  <!-- front bubble with the "P" cut out -->
+  <path fill-rule="evenodd" d="M3.75 1.75H10.25A3 3 0 0 1 13.25 4.75V8.75A3 3 0 0 1 10.25 11.75H6.2L1.8 15.6L2.6 11.52A3 3 0 0 1 0.75 8.75V4.75A3 3 0 0 1 3.75 1.75ZM4.5 4H8.2A2 2 0 0 1 8.2 8H6.1V9.8H4.5ZM6.1 5.3V6.7H8.2A0.7 0.7 0 0 0 8.2 5.3Z"/>
 </svg>

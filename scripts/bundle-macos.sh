@@ -8,8 +8,9 @@ flag=""; [ "$profile" = release ] && flag="--release"
 cargo build -q -p parley $flag
 root="target/$profile/Parley.app"
 rm -rf "$root"
-mkdir -p "$root/Contents/MacOS"
+mkdir -p "$root/Contents/MacOS" "$root/Contents/Resources"
 cp "target/$profile/parley" "$root/Contents/MacOS/parley"
+cp app/assets/Parley.icns "$root/Contents/Resources/Parley.icns"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 cat > "$root/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -20,6 +21,7 @@ cat > "$root/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>Parley</string>
   <key>CFBundleDisplayName</key><string>Parley</string>
   <key>CFBundleExecutable</key><string>parley</string>
+  <key>CFBundleIconFile</key><string>Parley</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
