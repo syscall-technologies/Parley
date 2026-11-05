@@ -46,17 +46,17 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
 - **Resources:** about 90–130 MB RAM (footprint, which the status bar shows since 2026-11-05) and about 2–3 % idle CPU (release), against about 1.6 GB and 50 %+ for official Teams on the same Mac. A proper benchmark is still to do (M7).
 
 ### How to run
-- App: `cargo run -p msteams --release`, or `scripts/bundle-macos.sh release && open target/release/msteams.app` (the bundle is needed for notifications).
+- App: `cargo run -p parley --release`, or `scripts/bundle-macos.sh release && open target/release/Parley.app` (the bundle is needed for notifications).
 - CLI probe: `cargo run -p probe -- <cmd>`. Commands: whoami, sync, chats, history, send, act, sendimg, search, listen, presence, manage, sections-selftest, nss-selftest, `call meetnow|echo [secs]` (live call, alone, max 120 s; `PROBE_CALL_DUMP=<dir>` keeps callback bodies), get <svc> <path>…
 - Dev aids:
-  - `MSTEAMS_DEBUG_OPEN=<n | conv id | tab:activity|teams|calendar|calls|settings | search:<q> | jump:<q> | activity:<n> | filter:<name>>`
-  - `MSTEAMS_DEBUG_NOTIFY=1`
-  - `MSTEAMS_DEBUG_THEME=light|dark` (overrides the saved theme, for screenshots)
+  - `PARLEY_DEBUG_OPEN=<n | conv id | tab:activity|teams|calendar|calls|settings | search:<q> | jump:<q> | activity:<n> | filter:<name>>`
+  - `PARLEY_DEBUG_NOTIFY=1`
+  - `PARLEY_DEBUG_THEME=light|dark` (overrides the saved theme, for screenshots)
   - `RUST_LOG=…`
   - Screenshots: `target/tmp/shot.sh` runs a private instance and closes only its own PID.
-  - `MSTEAMS_DEBUG_CLICKS="wait:20;move:x,y;left:x,y;right:x,y;key:escape"`: real mouse and key input through gpui (`Window::dispatch_event`), for click tests without Accessibility access. Points are from the content's top-left, 28 pt under the window's title bar; steps are 1.5 s apart, counted from sign-in.
-  - `MSTEAMS_DEBUG_TRAY="<secs>:<menu item title>|close|shot:<png>;…"`: presses menu bar icon items through the real menu (for when a menu bar manager such as Thaw hides the icon), closes the window, or saves the icon as PNG; each step logs the menu.
-  - `MSTEAMS_DEBUG_SHARE_ONLY=<title>`: the share picker lists only that source (e.g. `msteams share test` from `tools/share-test-window.swift`), for scripted share clicks.
+  - `PARLEY_DEBUG_CLICKS="wait:20;move:x,y;left:x,y;right:x,y;key:escape"`: real mouse and key input through gpui (`Window::dispatch_event`), for click tests without Accessibility access. Points are from the content's top-left, 28 pt under the window's title bar; steps are 1.5 s apart, counted from sign-in.
+  - `PARLEY_DEBUG_TRAY="<secs>:<menu item title>|close|shot:<png>;…"`: presses menu bar icon items through the real menu (for when a menu bar manager such as Thaw hides the icon), closes the window, or saves the icon as PNG; each step logs the menu.
+  - `PARLEY_DEBUG_SHARE_ONLY=<title>`: the share picker lists only that source (e.g. `Parley share test` from `tools/share-test-window.swift`), for scripted share clicks.
 - Requirements:
   - Rust 1.99.1 (pinned in `rust-toolchain.toml`) and Xcode's Metal toolchain.
   - Santa: `AllowedPathRegex` for this repo's `target/` (edited profile `~/Downloads/santa_standalone.msteams-rework.mobileconfig`).
@@ -103,14 +103,14 @@ These are listed in `plan.md` under "Deferred checks":
 
 ### Code map
 - `crates/teams-core`: protocol client, no UI.
-  - Auth: `auth`, `authz`, `session`, `secret`.
+  - Auth: `auth`, `authz`, `session`, `secret`; `migrate` (one-time move from the msteams-rework Keychain item and folders, 2026-11-05).
   - Chat data: `chat`, `csa`, `mt`, `ams`, `richtext`, `activity`, `calls`.
   - Other services: `calendar`, `presence`, `notifications` (NSS), `search` (Substrate), `trouter`.
   - Calls: `calling` (M9 signaling: Meet now, join, test call, mute, leave, MS-SDP offer, calling Trouter callbacks).
 - `crates/teams-media`: call media (M10): str0m ICE + DTLS-SRTP on its own thread (`Media`), the MP's MS-SDP answer parser (`msdp`); M11 audio: `opus`, `jitter`, `audio` (cpal devices, pipeline, RNNoise), `vpio` (macOS Voice Processing IO for echo cancellation).
 - `crates/teams-store`: SQLite cache (sidebar, messages, profiles, cursors, kv) and sync.
 - `crates/teams-login`: webview sign-in.
-- `app/`: the gpui desktop app.
+- `app/`: the gpui desktop app (package and binary `parley`, bundle `Parley.app`, id `rs.parley.app`).
   - Window: `shell` (main window), `chat_list` (list builder), `conversation`, `composer`, `calendar`, `calls`, `call` (in-call screen).
   - Search, settings and look: `search`, `settings`, `theme`, `avatar`, `links`.
   - Infrastructure: `backend` (tokio bridge, caches), `platform` (dock badge, idle time), `tray` (menu bar icon), `stats`.
@@ -119,6 +119,25 @@ These are listed in `plan.md` under "Deferred checks":
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-05: renamed to Parley (app, bundle, Keychain, folders, env vars)
+
+**What:** the in-repo part of `docs/rename-parley.md`. Package and binary `parley`; bundle `target/<profile>/Parley.app` (name Parley, executable `parley`, id `rs.parley.app`, usage strings name Parley); `APP_NAME = "Parley"` (app menu, tray, Quit/Open Parley, notifications, welcome and splash with "Invoke the right of parley."); a new **About Parley** item in the app menu (version, tagline, Microsoft disclaimer, native alert); README.md with the name, tagline and long description. Sent to Microsoft: User-Agent `parley/<ver>`, DTLS cert CN `parley`. Unchanged on purpose: the dev meeting topic "msteams-rework dev meeting" (the app and probe find the existing meeting by it) and the probe's Meet now title; the `teams-*` crates; the repo folder and Orca workspace. Env vars `MSTEAMS_DEBUG_*` → `PARLEY_DEBUG_*`, `MSTEAMS_DEV_MEETING` → `PARLEY_DEV_MEETING` (code, docs, the snapshot above and every worker spec; history entries below keep the old names).
+
+**Migration** (`teams_core::migrate`, run first thing by the app and the probe; one `/usr/bin/security` existence check per start once done):
+- Keychain: `msteams-rework` → `parley` (release), `msteams-rework-dev` → `parley-dev` (debug). Existence is checked without reading the secret; only when the new item is missing and the old exists, it reads the old one, writes the new one, reads it back, and deletes the old one only then.
+- `~/Library/Application Support/msteams-rework` → `…/Parley` with one `rename` (cache.sqlite with its WAL, so the settings, and dev-meeting.json). Every reader now goes through `teams_core::data_dir()` (store, dev meeting path, probe).
+- `~/Library/Caches/msteams-rework` (avatars) is deleted; avatars now go to `~/Library/Caches/Parley/avatars`.
+- If the new item or folder exists, nothing happens (an old one left next to it stays).
+- `probe migrate --dry-run` shows what it would do; `PARLEY_DEBUG_MIGRATE_DRY=1` makes the app only log it (private instances).
+
+**Verified:** decision unit tests (new present → nothing; old only → migrate; neither → fresh) and a folder move test; the ignored end-to-end test with throwaway Keychain items and temp folders, in debug (`security`) and release (`keyring`): dry run changes nothing, the run moves all three, the old items are gone, a second start does nothing. Dry run against Boss's real items (debug and release probe): would move both Keychain items, the folder and delete the avatar cache; nothing changed afterwards. Private debug instance under a throwaway HOME: "Welcome to Parley" and the About alert (screenshots). `cargo test --workspace` passes; release `Parley.app` built.
+**Not verified:** the real migration (runs when Boss first starts Parley), and the release Keychain prompt itself.
+
+**What Boss should expect at the first start of Parley.app** (quit msteams.app first):
+- A Keychain prompt: "parley wants to use your confidential information stored in "msteams-rework"". Enter the login password and click Always Allow. Possibly a second one for deleting the old item. No new sign-in or MFA. As before, each release rebuild prompts again, now for the "parley" item.
+- macOS treats it as a new app (`rs.parley.app`): notifications are asked again, and microphone, camera and Screen Recording are asked again on first use. Re-pin it to the Dock (and re-add to Login Items if it was there).
+- Chats, settings and theme come back from the moved cache; avatars download again.
 
 ## 2026-11-05: honest RAM in the status bar (footprint, not RSS); memory after a call, round 2
 

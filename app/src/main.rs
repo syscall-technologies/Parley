@@ -21,18 +21,24 @@ mod tray;
 mod video_stage;
 mod video_tile;
 
-use gpui::{App, AppContext, Bounds, KeyBinding, Menu, MenuItem, WindowBounds, WindowOptions, actions, px, size};
+use gpui::{App, AppContext, Bounds, KeyBinding, Menu, MenuItem, PromptLevel, WindowBounds, WindowOptions, actions, px, size};
 use gpui_component::Root;
 use teams_core::auth::{self, Pkce, Redirect};
 use teams_core::session::{Session, http_client};
 
-/// The app's name as macOS shows it (app identity, menu bar). One place for the Parley rename.
-const APP_NAME: &str = "msteams";
+/// The app's name as macOS shows it (app identity, menu bar, tray).
+const APP_NAME: &str = "Parley";
 
-actions!(msteams, [Quit, Hide, HideOthers, ShowAll]);
+actions!(parley, [About, Quit, Hide, HideOthers, ShowAll]);
 
 fn main() {
     env_logger::init();
+    // The rename from msteams-rework: Keychain item and App Support folder, before anything opens them.
+    // `PARLEY_DEBUG_MIGRATE_DRY=1` only logs it (private instances that must not move Boss's items).
+    let dry_run = std::env::var_os("PARLEY_DEBUG_MIGRATE_DRY").is_some();
+    for line in teams_core::migrate::run(&teams_core::migrate::Plan::real(), dry_run) {
+        log::info!("rename migration: {line}");
+    }
     if std::env::args().nth(1).as_deref() == Some("--login") {
         std::process::exit(match login() {
             Ok(()) => 0,
@@ -46,13 +52,13 @@ fn main() {
     // Clicking the Dock icon with no window open brings the main window back.
     app.on_reopen(show_main_window);
     app.run(|cx: &mut App| {
-        cx.set_app_identity("dev.msteams-rework.app", APP_NAME);
+        cx.set_app_identity("rs.parley.app", APP_NAME);
         gpui_component::init(cx);
         app_menu(cx);
         theme::apply(settings::ThemePref::System, None, cx);
         // Dev aid for screenshots: the share picker alone, no call.
         #[cfg(target_os = "macos")]
-        if std::env::var_os("MSTEAMS_DEBUG_SHARE_PICKER").is_some() {
+        if std::env::var_os("PARLEY_DEBUG_SHARE_PICKER").is_some() {
             let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
             cx.open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() }, |window, cx| {
                 let picker = cx.new(|cx| share_picker::SharePicker::new(window, cx));
@@ -93,12 +99,15 @@ fn show_main_window(cx: &mut App) {
 /// The application menu. Quit goes through `cx.quit()`, whose quit hook leaves a running
 /// call first (`Shell::watch_window`); closing the window keeps the app running.
 fn app_menu(cx: &mut App) {
+    cx.on_action(|_: &About, cx| about(cx));
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("cmd-h", Hide, None), KeyBinding::new("alt-cmd-h", HideOthers, None)]);
     cx.set_menus([Menu::new(APP_NAME).items([
+        MenuItem::action(format!("About {APP_NAME}"), About),
+        MenuItem::separator(),
         MenuItem::action(format!("Hide {APP_NAME}"), Hide),
         MenuItem::action("Hide Others", HideOthers),
         MenuItem::action("Show All", ShowAll),
@@ -107,7 +116,21 @@ fn app_menu(cx: &mut App) {
     ])]);
 }
 
-/// `msteams --login`: sign-in window in its own process (the webview needs the
+/// About Parley: name, version, tagline and the Microsoft disclaimer, as a native alert on the main window.
+fn about(cx: &mut App) {
+    show_main_window(cx);
+    let Some(window) = cx.windows().into_iter().next() else { return };
+    let detail = concat!(
+        "Version ",
+        env!("CARGO_PKG_VERSION"),
+        "\n\nA fast, native client for Microsoft Teams.\nInvoke the right of parley.\n\n",
+        "Parley is an independent project, not affiliated with or endorsed by Microsoft. ",
+        "Microsoft Teams is a trademark of Microsoft Corporation."
+    );
+    let _ = window.update(cx, |_, window, cx| drop(window.prompt(PromptLevel::Info, APP_NAME, Some(detail), &["OK"], cx)));
+}
+
+/// `parley --login`: sign-in window in its own process (the webview needs the
 /// main thread's event loop, which gpui owns in the app process).
 fn login() -> teams_core::Result<()> {
     let pkce = Pkce::new();

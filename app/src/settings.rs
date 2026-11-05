@@ -133,10 +133,10 @@ pub enum MessageLayout {
 impl gpui::Global for MessageLayout {}
 
 impl MessageLayout {
-    /// Makes `layout` the one conversations use. `MSTEAMS_DEBUG_LAYOUT=teams|bubbles`
+    /// Makes `layout` the one conversations use. `PARLEY_DEBUG_LAYOUT=teams|bubbles`
     /// overrides it (screenshots, without touching saved settings).
     pub fn apply(self, cx: &mut gpui::App) {
-        let layout = match std::env::var("MSTEAMS_DEBUG_LAYOUT").as_deref() {
+        let layout = match std::env::var("PARLEY_DEBUG_LAYOUT").as_deref() {
             Ok("teams") => Self::Teams,
             Ok("bubbles") => Self::Bubbles,
             _ => self,

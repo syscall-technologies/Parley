@@ -35,9 +35,9 @@ impl EventEmitter<ShareCancelled> for SharePicker {}
 impl SharePicker {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
-            // Dev aid for automated share runs: `MSTEAMS_DEBUG_SHARE_ONLY=<title>` lists that
+            // Dev aid for automated share runs: `PARLEY_DEBUG_SHARE_ONLY=<title>` lists that
             // source alone (the synthetic test window), so a click can never pick anything else.
-            let only = std::env::var("MSTEAMS_DEBUG_SHARE_ONLY").ok();
+            let only = std::env::var("PARLEY_DEBUG_SHARE_ONLY").ok();
             let sources = cx
                 .background_executor()
                 .spawn(async move {

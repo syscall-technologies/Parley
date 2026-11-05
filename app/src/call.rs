@@ -25,7 +25,7 @@ use crate::share_picker::{ShareCancelled, SharePicked, SharePicker};
 use teams_media::screen::{self, Source};
 
 /// The one dev test meeting (Boss's rule for M11: the only meeting we join in the app):
-/// `calling::dev_meeting_file()` (`MSTEAMS_DEV_MEETING`, else the shared file written by
+/// `calling::dev_meeting_file()` (`PARLEY_DEV_MEETING`, else the shared file written by
 /// `probe call dev-meeting-restore`).
 pub fn dev_meeting(backend: &Backend) -> Option<teams_core::calling::MeetingRef> {
     let path = teams_core::calling::dev_meeting_file();
@@ -255,7 +255,7 @@ impl CallView {
                 if matches!(self.phase, Phase::Connecting) {
                     self.phase = Phase::InCall(Instant::now());
                     // Dev aid for automated runs (CPU measurements): the camera on at once.
-                    if std::env::var_os("MSTEAMS_DEBUG_CAMERA_ON").is_some() {
+                    if std::env::var_os("PARLEY_DEBUG_CAMERA_ON").is_some() {
                         self.toggle_camera(cx);
                     }
                 }
@@ -461,7 +461,7 @@ impl CallView {
             return Some(
                 strip()
                     .child(div().flex_1().child(
-                        "Screen Recording permission is needed to share. Allow msteams in System Settings → Privacy & Security → Screen & System Audio Recording, then restart the app.",
+                        "Screen Recording permission is needed to share. Allow Parley in System Settings → Privacy & Security → Screen & System Audio Recording, then restart the app.",
                     ))
                     .child(
                         div()

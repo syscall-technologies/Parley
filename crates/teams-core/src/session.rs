@@ -37,7 +37,7 @@ pub const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .user_agent(concat!("msteams-rework/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("parley/", env!("CARGO_PKG_VERSION")))
         .timeout(HTTP_TIMEOUT)
         .connect_timeout(Duration::from_secs(10))
         .build()

@@ -12,6 +12,7 @@ pub mod csa;
 mod de;
 pub mod emoji;
 pub mod error;
+pub mod migrate;
 pub mod mt;
 pub mod notifications;
 pub mod presence;
@@ -24,3 +25,11 @@ pub mod video;
 
 pub use error::{Error, Result};
 pub use session::Session;
+
+/// The app's folder name under ~/Library/Application Support and ~/Library/Caches.
+pub const APP_DIR: &str = "Parley";
+
+/// ~/Library/Application Support/Parley: the cache (with the settings) and the dev meeting file.
+pub fn data_dir() -> std::path::PathBuf {
+    dirs::data_dir().unwrap_or_else(std::env::temp_dir).join(APP_DIR)
+}

@@ -155,7 +155,7 @@ mod mac {
         /// Target of the menu items: sends the clicked item's tag (an index into `Tray::commands`).
         #[unsafe(super(NSObject))]
         #[thread_kind = MainThreadOnly]
-        #[name = "MsteamsTrayTarget"]
+        #[name = "ParleyTrayTarget"]
         #[ivars = UnboundedSender<isize>]
         struct Target;
 
@@ -266,12 +266,12 @@ mod mac {
     }
 
     /// Dev aid for automated checks while a menu bar manager hides the icon:
-    /// `MSTEAMS_DEBUG_TRAY="20:Busy;25:close;30:Open msteams;40:shot:/tmp/tray.png;45:Quit msteams"`
+    /// `PARLEY_DEBUG_TRAY="20:Busy;25:close;30:Open Parley;40:shot:/tmp/tray.png;45:Quit Parley"`
     /// presses the menu item with that title (submenus too) that many seconds after start, through
     /// the real menu; `close` closes the window, `shot:<path>` saves the menu bar button as PNG.
     /// Each step logs the menu.
     fn debug_script(cx: &mut App) {
-        let Ok(script) = std::env::var("MSTEAMS_DEBUG_TRAY") else { return };
+        let Ok(script) = std::env::var("PARLEY_DEBUG_TRAY") else { return };
         for step in script.split(';') {
             let Some((secs, what)) = step.split_once(':') else { continue };
             let (Ok(secs), what) = (secs.trim().parse::<f64>(), what.to_string()) else { continue };
@@ -363,13 +363,13 @@ mod tests {
 
     #[test]
     fn no_session_has_open_and_quit_only() {
-        let menu = entries("msteams", &State::default());
-        assert_eq!(menu, vec![item("Open msteams", Some(Command::Open)), Entry::Separator, item("Quit msteams", Some(Command::Quit))]);
+        let menu = entries("Parley", &State::default());
+        assert_eq!(menu, vec![item("Open Parley", Some(Command::Open)), Entry::Separator, item("Quit Parley", Some(Command::Quit))]);
     }
 
     #[test]
     fn status_submenu_checks_the_current_status() {
-        let menu = entries("msteams", &State { status: Some(Availability::BusyIdle), ..Default::default() });
+        let menu = entries("Parley", &State { status: Some(Availability::BusyIdle), ..Default::default() });
         let Some(Entry::Submenu { title, items }) = menu.iter().find(|e| matches!(e, Entry::Submenu { .. })) else { panic!("no status submenu") };
         assert_eq!(title, "Busy");
         let checked: Vec<&str> = items.iter().filter_map(|e| match e { Entry::Item { title, checked: true, .. } => Some(title.as_str()), _ => None }).collect();
@@ -379,11 +379,11 @@ mod tests {
 
     #[test]
     fn unread_and_call() {
-        let menu = entries("msteams", &State { status: None, unread: 3, in_call: true });
+        let menu = entries("Parley", &State { status: None, unread: 3, in_call: true });
         assert!(menu.contains(&item("3 unread", None)));
         assert!(menu.contains(&item("In a call", None)));
         assert_eq!(commands(&menu), [Command::Open, Command::LeaveCall, Command::Quit]);
-        assert!(!entries("msteams", &State::default()).iter().any(|e| matches!(e, Entry::Item { title, .. } if title.contains("unread"))));
+        assert!(!entries("Parley", &State::default()).iter().any(|e| matches!(e, Entry::Item { title, .. } if title.contains("unread"))));
     }
 
     #[test]

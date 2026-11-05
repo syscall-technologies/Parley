@@ -8,4 +8,4 @@
 - **Unread dot:** while there are unread chats, the app draws a dot at the top-right corner (centre 15,3, radius 3) and cuts a ring around it out of the artwork. A new icon should leave that corner light, or look fine with it cut.
 - The current icon is a placeholder (a speech bubble outline). Don't use Microsoft's Teams logo or anything resembling it.
 
-To check a new icon without finding it in a crowded menu bar: `MSTEAMS_DEBUG_TRAY="15:shot:/tmp/tray.png" ./target/debug/msteams` saves the menu bar button as a PNG after 15 s.
+To check a new icon without finding it in a crowded menu bar: `PARLEY_DEBUG_TRAY="15:shot:/tmp/tray.png" ./target/debug/parley` saves the menu bar button as a PNG after 15 s.

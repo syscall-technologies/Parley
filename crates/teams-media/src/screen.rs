@@ -323,7 +323,7 @@ struct Shared {
 define_class!(
     // SCK's output and delegate for one share; frames arrive on SCK's queue.
     #[unsafe(super(NSObject))]
-    #[name = "MsteamsShareOutput"]
+    #[name = "ParleyShareOutput"]
     #[ivars = Arc<Shared>]
     struct Output;
 
@@ -774,7 +774,7 @@ impl Capture {
         let stream = unsafe {
             SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &config, Some(ProtocolObject::from_ref(&*output)))
         };
-        let queue = dispatch2::DispatchQueue::new("msteams.share", None);
+        let queue = dispatch2::DispatchQueue::new("parley.share", None);
         unsafe { stream.addStreamOutput_type_sampleHandlerQueue_error(ProtocolObject::from_ref(&*output), SCStreamOutputType::Screen, Some(&queue)) }
             .map_err(|e| e.localizedDescription().to_string())?;
         let started = wait_for(|tx| {

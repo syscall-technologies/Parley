@@ -11,7 +11,7 @@
 
 use crate::Result;
 
-const SERVICE: &str = if cfg!(debug_assertions) { "msteams-rework-dev" } else { "msteams-rework" };
+pub(crate) const SERVICE: &str = if cfg!(debug_assertions) { "parley-dev" } else { "parley" };
 // Single account for now; multi-account will key entries by user oid.
 const ACCOUNT: &str = "default";
 
@@ -20,7 +20,7 @@ mod imp {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    use super::{ACCOUNT, SERVICE};
+    use super::ACCOUNT;
     use crate::{Error, Result};
 
     const SECURITY: &str = "/usr/bin/security";
@@ -31,9 +31,9 @@ mod imp {
         Error::Other(format!("security {what}: {}", String::from_utf8_lossy(&out.stderr).trim()))
     }
 
-    pub fn load() -> Result<Option<String>> {
+    pub fn load(service: &str) -> Result<Option<String>> {
         let out = Command::new(SECURITY)
-            .args(["find-generic-password", "-s", SERVICE, "-a", ACCOUNT, "-w"])
+            .args(["find-generic-password", "-s", service, "-a", ACCOUNT, "-w"])
             .output()
             .map_err(|e| Error::Other(e.to_string()))?;
         match out.status.code() {
@@ -43,7 +43,7 @@ mod imp {
         }
     }
 
-    pub fn save(secret: &str) -> Result<()> {
+    pub fn save(service: &str, secret: &str) -> Result<()> {
         let hex: String = secret.bytes().map(|b| format!("{b:02x}")).collect();
         let mut child = Command::new(SECURITY)
             .arg("-i")
@@ -52,7 +52,7 @@ mod imp {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| Error::Other(e.to_string()))?;
-        let cmd = format!("add-generic-password -U -s {SERVICE} -a {ACCOUNT} -X {hex}\n");
+        let cmd = format!("add-generic-password -U -s {service} -a {ACCOUNT} -X {hex}\n");
         child.stdin.take().unwrap().write_all(cmd.as_bytes()).map_err(|e| Error::Other(e.to_string()))?;
         let out = child.wait_with_output().map_err(|e| Error::Other(e.to_string()))?;
         // `security -i` exits 0 even when a command fails; errors show on stderr.
@@ -62,9 +62,9 @@ mod imp {
         Ok(())
     }
 
-    pub fn delete() -> Result<()> {
+    pub fn delete(service: &str) -> Result<()> {
         let out = Command::new(SECURITY)
-            .args(["delete-generic-password", "-s", SERVICE, "-a", ACCOUNT])
+            .args(["delete-generic-password", "-s", service, "-a", ACCOUNT])
             .output()
             .map_err(|e| Error::Other(e.to_string()))?;
         match out.status.code() {
@@ -76,27 +76,27 @@ mod imp {
 
 #[cfg(not(all(target_os = "macos", debug_assertions)))]
 mod imp {
-    use super::{ACCOUNT, SERVICE};
+    use super::ACCOUNT;
     use crate::Result;
 
-    fn entry() -> Result<keyring::Entry> {
-        Ok(keyring::Entry::new(SERVICE, ACCOUNT)?)
+    fn entry(service: &str) -> Result<keyring::Entry> {
+        Ok(keyring::Entry::new(service, ACCOUNT)?)
     }
 
-    pub fn load() -> Result<Option<String>> {
-        match entry()?.get_password() {
+    pub fn load(service: &str) -> Result<Option<String>> {
+        match entry(service)?.get_password() {
             Ok(s) => Ok(Some(s)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
 
-    pub fn save(secret: &str) -> Result<()> {
-        Ok(entry()?.set_password(secret)?)
+    pub fn save(service: &str, secret: &str) -> Result<()> {
+        Ok(entry(service)?.set_password(secret)?)
     }
 
-    pub fn delete() -> Result<()> {
-        match entry()?.delete_credential() {
+    pub fn delete(service: &str) -> Result<()> {
+        match entry(service)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(e.into()),
         }
@@ -104,13 +104,36 @@ mod imp {
 }
 
 pub fn load() -> Result<Option<String>> {
-    imp::load()
+    imp::load(SERVICE)
 }
 
 pub fn save(secret: &str) -> Result<()> {
-    imp::save(secret)
+    imp::save(SERVICE, secret)
 }
 
 pub fn delete() -> Result<()> {
-    imp::delete()
+    imp::delete(SERVICE)
+}
+
+// The same, for any service (the rename migration and its test).
+pub(crate) use imp::{delete as delete_in, load as load_from, save as save_to};
+
+/// Whether `service` has an item, without reading the secret: no Keychain prompt even
+/// for an item another app created (the migration's dry run).
+#[cfg(target_os = "macos")]
+pub(crate) fn exists(service: &str) -> Result<bool> {
+    let out = std::process::Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", service, "-a", ACCOUNT])
+        .output()
+        .map_err(|e| crate::Error::Other(e.to_string()))?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(44) => Ok(false),
+        _ => Err(crate::Error::Other(format!("security find-generic-password: {}", String::from_utf8_lossy(&out.stderr).trim()))),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn exists(service: &str) -> Result<bool> {
+    Ok(imp::load(service)?.is_some())
 }

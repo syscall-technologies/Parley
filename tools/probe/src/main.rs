@@ -3,6 +3,8 @@
 //!     probe login [--device]   sign in (webview, or device code)
 //!     probe whoami             show account, skypetoken and service hosts
 //!     probe logout             forget the stored session
+//!     probe migrate [--dry-run]   the msteams-rework → Parley migration (run at every start anyway);
+//!                                 --dry-run only says what it would do, and skips the one at start
 //!     probe gtms [filter]      print regionGtms service hosts
 //!     probe get <svc> <path>   raw authenticated GET (svc: chat | csa | mt | graph | url | ams)
 //!     probe profile <mri>...   fetch short profiles
@@ -17,8 +19,8 @@
 //!     probe nss-selftest <team> <channel>   set a channel to Feed, read back, restore
 //!     probe listen [secs]      print real-time Trouter events
 //!     probe call meetnow [secs] [--audio|--tone]   join the dev Meet now (nobody invited), toggle mute, leave;
-//!                                 its join info: $MSTEAMS_DEV_MEETING, else ~/Library/Application Support/
-//!                                 msteams-rework/dev-meeting.json (else the old target/tmp/m11-meeting.json).
+//!                                 its join info: $PARLEY_DEV_MEETING, else ~/Library/Application Support/
+//!                                 Parley/dev-meeting.json (else the old target/tmp/m11-meeting.json).
 //!                                 Refuses when there is none, unless --create-new; --print-only shows the file
 //!     probe call dev-meeting-restore [--out <path>]  rebuild that file from the existing "msteams-rework dev
 //!                                 meeting" chat (read-only GETs; default path as above)
@@ -60,6 +62,15 @@ use teams_store::{Store, sync};
 fn main() {
     env_logger::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let dry_run = args.first().is_some_and(|a| a == "migrate") && args.get(1).is_some_and(|a| a == "--dry-run");
+    let migration = teams_core::migrate::run(&teams_core::migrate::Plan::real(), dry_run);
+    if args.first().is_some_and(|a| a == "migrate") {
+        migration.iter().for_each(|l| println!("{l}"));
+        return;
+    }
+    for l in migration.iter().filter(|l| ["moved", "deleted", "failed"].iter().any(|w| l.contains(w))) {
+        eprintln!("rename migration: {l}");
+    }
     let rt = tokio::runtime::Runtime::new().unwrap();
     let res = match args.first().map(String::as_str) {
         Some("login") if args.get(1).is_some_and(|a| a == "--device") => rt.block_on(device_login()),
@@ -143,11 +154,11 @@ fn main() {
             };
             let mut f = csa::sidebar(&session).await?.conversation_folders.ok_or(Error::Other("no folders".into()))?;
             println!("before:    {}", names(&f));
-            let u = csa::add_folder(&session, &f, "msteams-test").await?;
+            let u = csa::add_folder(&session, &f, "parley-test").await?;
             f.merge(u);
-            let id = f.live().find(|x| x.name == "msteams-test").map(|x| x.id.clone()).ok_or(Error::Other("not created".into()))?;
+            let id = f.live().find(|x| x.name == "parley-test").map(|x| x.id.clone()).ok_or(Error::Other("not created".into()))?;
             let result: Result<()> = async {
-                let u = csa::rename_folder(&session, &f, &id, "msteams-test2").await?;
+                let u = csa::rename_folder(&session, &f, &id, "parley-test2").await?;
                 f.merge(u);
                 for conv in &args[1..3] {
                     let u = csa::move_item(&session, &f, conv, None, Some(&id)).await?;

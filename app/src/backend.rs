@@ -1501,7 +1501,7 @@ const AVATAR_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 
 
 impl AvatarCache {
     fn new(session: Arc<Session>, rt: tokio::runtime::Handle, ready: mpsc::UnboundedSender<()>, me: String) -> Self {
-        let dir = dirs::cache_dir().map(|d| d.join("msteams-rework").join("avatars"));
+        let dir = dirs::cache_dir().map(|d| d.join(teams_core::APP_DIR).join("avatars"));
         if let Some(d) = &dir {
             let _ = std::fs::create_dir_all(d);
         }

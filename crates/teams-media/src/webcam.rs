@@ -43,8 +43,8 @@ use crate::screen::{CaptureStats, SendBox, configure_h264, create_session, dicti
 use crate::camera::Controls;
 use crate::share::{self, Encoded};
 
-/// `MSTEAMS_DEBUG_CAMERA=synthetic` swaps every camera for the moving test pattern.
-pub const SYNTHETIC_ENV: &str = "MSTEAMS_DEBUG_CAMERA";
+/// `PARLEY_DEBUG_CAMERA=synthetic` swaps every camera for the moving test pattern.
+pub const SYNTHETIC_ENV: &str = "PARLEY_DEBUG_CAMERA";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
@@ -123,7 +123,7 @@ struct Shared {
 define_class!(
     // AVFoundation's sample buffer delegate for one camera-on; frames arrive on its queue.
     #[unsafe(super(NSObject))]
-    #[name = "MsteamsCameraOutput"]
+    #[name = "ParleyCameraOutput"]
     #[ivars = Arc<Shared>]
     struct Output;
 
@@ -435,7 +435,7 @@ impl Capture {
             let pixels = NSNumber::new_u32(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
             output.setVideoSettings(Some(&NSDictionary::from_slices(&[key], &[&*pixels as &objc2::runtime::AnyObject])));
             output.setAlwaysDiscardsLateVideoFrames(true);
-            let queue = dispatch2::DispatchQueue::new("msteams.camera", None);
+            let queue = dispatch2::DispatchQueue::new("parley.camera", None);
             output.setSampleBufferDelegate_queue(Some(ProtocolObject::from_ref(&*delegate)), Some(&queue));
             if !session.canAddOutput(&output) {
                 return Err(format!("{name}: no video output"));
