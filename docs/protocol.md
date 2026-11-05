@@ -187,7 +187,7 @@ Call history, `48:calllogs` (checked live 2026-11-03, read-only; the HARs have n
   - `x-ms-client-user-agent: Teams-V2-Web`, `x-ms-client-type: cdlworker`
   - `x-ms-endpoint-id: <epid>`, `x-ms-client-version: 1415/…`, `x-ms-client-caller`, `x-ms-correlation-id`
 - `PUT /v1/me/endpoints/` with `{"id":<epid>,"availability":"Available","activity":"Available","activityReporting":"Transport","deviceType":"Desktop"}`: reports this endpoint as active, or away.
-- `PUT /v1/me/forceavailability/` with `{"availability":"Busy"|"DoNotDisturb"|"BeRightBack"|"Away"|"Offline"|"Available"}`: sets your status. `DELETE` the same path resets it.
+- `PUT /v1/me/forceavailability/` with `{"availability":"Busy"|"DoNotDisturb"|"BeRightBack"|"Away"|"Offline"|"Available"}`: sets your status. **Reset** ("Reset status") is the same `PUT` with no body: the web bundle's `setMyStatus` builder always uses `PUT` and only drops the body (`presence-service` chunk, 2026-11-05). `DELETE` the same path returns 401 `{"substatuscode":{"value":40102}}`. The bundle also checks the body before sending: `Offline` ("Appear offline") goes with `"activity":"OffWork"`, and the other statuses go without an activity.
 - `POST /v1/presence/getpresence/` with `[{"mri":…,"source":"ups"}]`.
 - `POST /v1/pubsub/subscriptions/{epid}` with `{"trouterUri":"{surl}unifiedPresenceService","shouldPurgePreviousSubscriptions":bool,"subscriptionsToAdd":[{"mri":…,"source":"ups"}],"subscriptionsToRemove":[]}`.
   - A snapshot arrives right away as a Trouter push to `/v4/f/…/unifiedPresenceService`.
