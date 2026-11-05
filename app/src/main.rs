@@ -117,7 +117,13 @@ fn app_menu(cx: &mut App) {
 }
 
 /// About Parley: name, version, tagline and the Microsoft disclaimer, as a native alert on the main window.
+/// Deferred: a menu action runs inside the active window's update, where updating that
+/// window again fails (silently, which is why the alert never showed).
 fn about(cx: &mut App) {
+    cx.defer(show_about);
+}
+
+fn show_about(cx: &mut App) {
     show_main_window(cx);
     let Some(window) = cx.windows().into_iter().next() else { return };
     let detail = concat!(

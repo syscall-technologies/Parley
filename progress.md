@@ -52,6 +52,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - `PARLEY_DEBUG_OPEN=<n | conv id | tab:activity|teams|calendar|calls|settings | search:<q> | jump:<q> | activity:<n> | filter:<name>>`
   - `PARLEY_DEBUG_NOTIFY=1`
   - `PARLEY_DEBUG_THEME=light|dark` (overrides the saved theme, for screenshots)
+  - `PARLEY_DEBUG_SIGNED_OUT=1` (the welcome screen; the session isn't read)
   - `RUST_LOG=…`
   - Screenshots: `target/tmp/shot.sh` runs a private instance and closes only its own PID.
   - `PARLEY_DEBUG_CLICKS="wait:20;move:x,y;left:x,y;right:x,y;key:escape"`: real mouse and key input through gpui (`Window::dispatch_event`), for click tests without Accessibility access. Points are from the content's top-left, 28 pt under the window's title bar; steps are 1.5 s apart, counted from sign-in.
@@ -119,6 +120,22 @@ These are listed in `plan.md` under "Deferred checks":
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-05: About Parley shows again; Sign out (status menu and tray)
+
+**About Parley did nothing:** gpui runs a menu action inside the active window's update, and `about()` updated that same window again (`show_main_window`, then `window.prompt`); a nested update of a window fails with "window not found", silently (`let _ =`). The receiver being dropped was not it (the NSAlert completion just ignores the closed channel), and there is only one window. Fix: `about()` defers to the next cycle (`cx.defer`).
+
+**Sign out:** at the bottom of the avatar status menu, and in the menu bar icon's menu while signed in (`tray::State::signed_in`). It asks first (native sheet: "Sign out of Parley? You'll need to sign in again, MFA included.", Sign out / Cancel). Then, in order:
+- leaves a running call (`leave_call_blocking`, as on quit);
+- `Backend::sign_out`: shuts its tokio runtime down (sync, Trouter, presence, downloads all stop; later calls on it are no-ops), closes the cache (swaps in an in-memory store: SQLite deletes its -wal by path on close), then `teams_core::session::SignOut::real().run()`: deletes the Keychain item (the same `secret` delete as `probe logout`), everything in `~/Library/Application Support/Parley` except `dev-meeting.json`, and `~/Library/Caches/Parley` (avatars);
+- the settings live in cache.sqlite (kv `settings`, there is no settings.json), so they are written back into a fresh cache: theme and preferences survive;
+- the shell is rebuilt (`*self = Shell::new`), which finds no session and shows the welcome screen; Sign in there is the normal path (`parley --login`, then `start`). The auto-away loop now stops when its backend is no longer the current one.
+A failure is shown (on the welcome screen if the Keychain item went, else in the status bar).
+New dev aid: `PARLEY_DEBUG_SIGNED_OUT=1` shows the welcome screen without reading or touching the session.
+
+**Verified:** unit tests: the wipe keeps only dev-meeting.json and removes the cache folder, and is fine with nothing there; tray entries (Sign out only when signed in). The ignored end-to-end test (`cargo test -p teams-core sign_out -- --ignored`, run): a fake session in a throwaway Keychain item, signed out, gone, a second run is a no-op; Boss's `parley-dev` item untouched.
+Private debug instances (`PARLEY_DEBUG_MIGRATE_DRY=1`, killed by PID): About Parley clicked through the real app menu (AX, System Events) shows the alert (`target/tmp/about.png`); `PARLEY_DEBUG_SIGNED_OUT=1` shows the welcome screen (`welcome.png`); with Boss's session, the status menu has Sign out (`menu.png`) and clicking it shows the confirmation sheet (`confirm.png`); the instance was killed at the sheet, and `parley-dev` and the cache were checked untouched afterwards. `cargo build -p parley` with no warnings; `cargo test --workspace` passes.
+**Not verified:** a real sign-out and sign-in again in the app (it would sign Boss out and need his MFA); the tray item click.
 
 ## 2026-11-05: renamed to Parley (app, bundle, Keychain, folders, env vars)
 
