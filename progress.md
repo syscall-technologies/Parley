@@ -120,6 +120,11 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-05: Reset status fixed (PUT with no body, not DELETE)
+- `DELETE /v1/me/forceavailability/` got 401 / 40102. The HARs only have the `PUT`, so I fetched the current web bundle. In `presence-service`, `forceAvailability` exists only as `PUT` (`body: i ? JSON.stringify(i) : void 0`), and its validator accepts an empty body. So the reset is the same `PUT` with no body. `presence::force_availability(None)` now sends exactly that, and a unit test covers the request body (`force_body`). Callers are unchanged (avatar menu, tray, `probe presence reset`).
+- **Not verified live:** Boss had set Appear offline himself, so no presence change was sent. Next time Boss's status is forced, check with `probe presence reset` and then `probe presence`.
+- Seen but not changed: the bundle sends Appear offline as `{"availability":"Offline","activity":"OffWork"}`. We send it without the activity. This is noted in `docs/protocol.md`.
+
 ## 2026-11-05: renamed to Parley (app, bundle, Keychain, folders, env vars)
 
 **What:** the in-repo part of `docs/rename-parley.md`. Package and binary `parley`; bundle `target/<profile>/Parley.app` (name Parley, executable `parley`, id `rs.parley.app`, usage strings name Parley); `APP_NAME = "Parley"` (app menu, tray, Quit/Open Parley, notifications, welcome and splash with "Invoke the right of parley."); a new **About Parley** item in the app menu (version, tagline, Microsoft disclaimer, native alert); README.md with the name, tagline and long description. Sent to Microsoft: User-Agent `parley/<ver>`, DTLS cert CN `parley`. Unchanged on purpose: the dev meeting topic "msteams-rework dev meeting" (the app and probe find the existing meeting by it) and the probe's Meet now title; the `teams-*` crates; the repo folder and Orca workspace. Env vars `MSTEAMS_DEBUG_*` → `PARLEY_DEBUG_*`, `MSTEAMS_DEV_MEETING` → `PARLEY_DEV_MEETING` (code, docs, the snapshot above and every worker spec; history entries below keep the old names).

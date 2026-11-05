@@ -127,13 +127,14 @@ pub async fn report_endpoint(session: &Session, epid: &str, availability: Availa
 
 /// Sets a status the user picked; `None` resets to automatic.
 pub async fn force_availability(session: &Session, epid: &str, availability: Option<Availability>) -> Result<()> {
-    let caller = "TeamsClient:setPresenceAvailability";
-    match availability {
-        Some(a) => request(session, reqwest::Method::PUT, "/v1/me/forceavailability/", epid, caller, Some(json!({"availability": a})))
-            .await
-            .map(drop),
-        None => request(session, reqwest::Method::DELETE, "/v1/me/forceavailability/", epid, caller, None).await.map(drop),
-    }
+    request(session, reqwest::Method::PUT, "/v1/me/forceavailability/", epid, "TeamsClient:setPresenceAvailability", force_body(availability))
+        .await
+        .map(drop)
+}
+
+/// Like the web client, a reset is the same `PUT` with no body (`DELETE` gets 401 / 40102).
+fn force_body(availability: Option<Availability>) -> Option<serde_json::Value> {
+    availability.map(|a| json!({"availability": a}))
 }
 
 pub async fn get(session: &Session, epid: &str, mris: &[String]) -> Result<Vec<UserPresence>> {
@@ -219,5 +220,11 @@ mod tests {
     #[test]
     fn serializes_like_the_web_client() {
         assert_eq!(serde_json::to_value(Availability::DoNotDisturb).unwrap(), "DoNotDisturb");
+    }
+
+    #[test]
+    fn force_body_is_empty_on_reset() {
+        assert_eq!(force_body(Some(Availability::DoNotDisturb)), Some(json!({"availability": "DoNotDisturb"})));
+        assert_eq!(force_body(None), None);
     }
 }
