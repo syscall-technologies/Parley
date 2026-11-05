@@ -785,6 +785,10 @@ pub enum CallUpdate {
     VideoLines(HashMap<u32, String>),
     /// The roster audio `sourceId`s talking now.
     Talking(Vec<u32>),
+    /// We wait in the meeting's lobby (`true`) or were let in (`false`).
+    Lobby(bool),
+    /// Admitting someone from the lobby failed.
+    AdmitError(String),
     /// The call is over; `Some` = why, when it was not our own leave.
     Ended(Option<String>),
 }
@@ -797,6 +801,8 @@ enum CallCmd {
     Camera(bool),
     /// The cameras and the share the call screen shows.
     Video(Vec<teams_core::video::Want>, Option<teams_core::video::Want>),
+    /// Let these lobby participants (`(mri, name)`) in; `None` = everyone.
+    Admit(Option<Vec<(String, String)>>),
     Leave,
 }
 
@@ -852,6 +858,11 @@ impl CallHandle {
     /// Shows these cameras and this share: the call subscribes, keeps and frees receive lines.
     pub fn show_video(&self, cameras: Vec<teams_core::video::Want>, share: Option<teams_core::video::Want>) {
         let _ = self.cmd.send(CallCmd::Video(cameras, share));
+    }
+
+    /// Organiser: let these lobby participants (`(mri, name)`) in, or everyone (`None`).
+    pub fn admit(&self, who: Option<Vec<(String, String)>>) {
+        let _ = self.cmd.send(CallCmd::Admit(who));
     }
 
     /// Leaves and waits, at most [`LEAVE_TIMEOUT`], until the server has our leave: for
@@ -964,13 +975,15 @@ async fn call_loop(
     let c = call.insert(calling::Call::new(me, &surl));
 
     let mut add = None;
+    let mut roster = Vec::new();
     match &target {
         CallTarget::Meeting(m) => {
             c.open_meeting(session, m).await.map_err(err)?;
-            let roster = c.join_meeting(session, m, &offer).await.map_err(err)?;
-            if !roster.is_empty() {
-                let _ = updates.send(CallUpdate::Roster(roster.into_iter().filter(|p| p.present()).collect()));
+            let joined = c.join_meeting(session, m, &offer).await.map_err(err)?;
+            if !joined.is_empty() {
+                let _ = updates.send(CallUpdate::Roster(joined.iter().filter(|p| p.present()).cloned().collect()));
             }
+            roster = joined.into_iter().filter(|p| p.present()).collect();
         }
         CallTarget::EchoTest => {
             c.start_test_call(session, &offer).await.map_err(err)?;
@@ -984,7 +997,8 @@ async fn call_loop(
 
     let mut media = Some(media.with_video(video.clone()));
     let mut audio = Some(audio);
-    let mut roster = Vec::new();
+    // We wait in the lobby (§20): from `call/acceptance`, then our endpoint in the roster.
+    let mut in_lobby = false;
     let mut subs = teams_core::video::Subscriptions::default();
     // Each receive line's `x-source-streamid` (from the answer), and the screen's last wish.
     let mut stream_ids: HashMap<String, u32> = HashMap::new();
@@ -1086,6 +1100,16 @@ async fn call_loop(
                     send_requests(session, c, running.as_ref().filter(|_| !http), &stream_ids, requests).await;
                     let _ = updates.send(CallUpdate::VideoLines(subs.lines().map(|(m, s)| (s, m.to_string())).collect()));
                 }
+                Some(CallCmd::Admit(who)) => {
+                    let r = match &who {
+                        Some(who) => c.admit(session, who).await,
+                        None => c.admit_all(session).await,
+                    };
+                    if let Err(e) = r {
+                        log::warn!("call: admit: {e}");
+                        let _ = updates.send(CallUpdate::AdmitError(e.to_string()));
+                    }
+                }
                 Some(CallCmd::Leave) | None => return Ok(()),
             },
             r = async { add.as_mut().unwrap().await }, if add.is_some() => {
@@ -1095,6 +1119,10 @@ async fn call_loop(
             ev = tr_rx.recv() => match ev {
                 Some(Event::Push(push)) => match c.on_callback(&push.path, &push.body) {
                     Some(CallEvent::Accepted(a)) => {
+                        if a.lobby && !in_lobby {
+                            in_lobby = true;
+                            let _ = updates.send(CallUpdate::Lobby(true));
+                        }
                         if let Some(m) = media.take() {
                             let answer = teams_media::msdp::parse_answer(&a.answer_sdp)?;
                             let tx = media_tx.clone();
@@ -1114,8 +1142,17 @@ async fn call_loop(
                     Some(CallEvent::Roster(delta)) => {
                         calling::merge_roster(&mut roster, delta);
                         let _ = updates.send(CallUpdate::Roster(roster.clone()));
+                        if let Some(lobby) = calling::self_in_lobby(&roster, &c.me.mri, &c.me.endpoint_id).filter(|l| *l != in_lobby) {
+                            log::info!("call: {}", if lobby { "waiting in the lobby" } else { "admitted from the lobby" });
+                            in_lobby = lobby;
+                            let _ = updates.send(CallUpdate::Lobby(lobby));
+                        }
                     }
-                    Some(CallEvent::Ended { code, phrase }) => return Err(format!("the call ended ({code} {phrase})")),
+                    Some(CallEvent::Admitted(Err(e))) => {
+                        log::warn!("call: admit failed: {e}");
+                        let _ = updates.send(CallUpdate::AdmitError(e));
+                    }
+                    Some(CallEvent::Ended { code, sub_code, phrase }) => return Err(calling::end_reason(code, sub_code, &phrase)),
                     Some(CallEvent::Other(kind)) if kind == "call/controlVideoStreaming" => {
                         // The MP asks our camera or share for layers (each sends one: its caps apply).
                         for (source, params) in calling::control_video_streaming(&push.body) {

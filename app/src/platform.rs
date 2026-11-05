@@ -33,6 +33,15 @@ pub fn idle_seconds() -> f64 {
     0.0
 }
 
+/// The system alert sound: our cue when someone enters a meeting's lobby.
+#[cfg(target_os = "macos")]
+pub fn alert_sound() {
+    objc2_app_kit::NSBeep();
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn alert_sound() {}
+
 /// The red outline Teams draws around what we share: a borderless, transparent, click-through
 /// window over the display or window. Our own windows are excluded from the capture, so it
 /// never shows in the shared picture. Main thread only; closes on drop.
