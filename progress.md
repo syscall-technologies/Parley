@@ -120,6 +120,35 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-05: in-call raise hand, reactions and meeting chat
+
+**What:**
+- **Raise hand:** Raise / Lower in the call bar (lit yellow while up), `publishState` / `removeState` as the web client (capture a). Hands come from the roster's participant-level `publishedStates` (per user). A ✋ badge shows on tiles and in the participants list. A "✋ N raised hands: …" pill over the stage lists hands in raising order (`typeRank`) and opens People. The People panel also gets a numbered "Raised hands" list. Our button follows what we asked for until the roster agrees (`hands::MyHand`).
+- **Reactions:** React opens Teams' five (Like 👍, Love ❤️, Applause 👏, Laugh 😆, Surprised 😮; wire names `like/heart/applause/laugh/surprised`) as `sendMessage` `Reaction`. Incoming `receiveMessage` reactions float up the sender's tile (a gpui animation, 2.6 s; emoji, no artwork). Ours float at once (our endpoint's echo is dropped).
+- **Meeting chat:** Chat in the call bar opens the meeting thread (`MeetingRef.thread_id`) in a 360 pt side panel with the normal `ConversationView`. People and Chat toggle (one side panel at a time; People is still open by default). A red unread badge counts others' new text messages while the panel is closed (`chat::counts_as_unread`). The chat view only exists while open, so read receipts go out only then. A test call has no Chat button.
+- Code: `crates/teams-core/src/calling.rs` (bodies, `Participant::hand`, `parse_reactions`, `CallEvent::Reactions`, `Call::{raise_hand, lower_hand, react}`); `app/src/call/hands.rs` and `app/src/call/chat.rs` (submodules, so `call.rs` changes stay small); `backend` (`CallCmd::Hand/React`, `CallUpdate::Reaction/HandFailed`); `shell` forwards messages and window focus to the call; `video_stage` draws `tile_overlay`.
+- Dev aids: `probe call meetnow [secs] --hand-react` (raise 4 s, like 7 s, heart 9 s, lower 14 s); `PARLEY_DEBUG_SEND_DRY=1` makes `Backend::send` log instead of posting or uploading.
+- Docs: `docs/protocol.md` (publishState, removeState, sendMessage, receiveMessage, publishedStates), `docs/calling.md` §20.
+
+**Verified:**
+- Unit tests for the payloads and their parsing (raise/lower/reaction bodies against capture a; roster hands and `receiveMessage` from capture d) and for the state (hand order, `MyHand`, floating reactions on the right tile and expiry, the unread rule). `cargo test --workspace` and `cargo build -p parley` pass with no new warnings.
+- Live, dev meeting, our own endpoints only, every call under a minute and left: the probe alone (raise → stateId, roster shows the hand, like/heart echoed, lower clears it).
+- Live, private app instance plus the probe as a second endpoint, with screenshots:
+  - The app's Raise shows Lower, the tile and roster ✋, and "1 raised hand: You".
+  - The probe's hand shows on our user (it's per user) and its lower cleared ours too: one hand per user.
+  - The probe's ❤️ floats up its "(other device)" tile, and our Like 👍 floats up our tile.
+  - Chat opens the meeting thread with its title and composer.
+
+**Not verified:**
+- Sending from the in-call chat panel: no message was posted anywhere. The scripted key events don't reach gpui's text input, so even the dry run didn't fire. It is the normal composer and `Backend::send`.
+- The unread badge with a real incoming message (needs someone else to post).
+- Another person's hand or reactions (only our own endpoints were used).
+
+**Notes:**
+- The chat panel uses the app theme (light in light mode) next to the dark stage.
+- The React menu covers the top of the side panel while open.
+- **Environment:** on 2026-11-05 the Metal Toolchain went missing after an Xcode reinstall, so fresh gpui build-script runs failed. Boss reinstalled it the same day; builds are normal again.
+
 ## 2026-11-05: renamed to Parley (app, bundle, Keychain, folders, env vars)
 
 **What:** the in-repo part of `docs/rename-parley.md`. Package and binary `parley`; bundle `target/<profile>/Parley.app` (name Parley, executable `parley`, id `rs.parley.app`, usage strings name Parley); `APP_NAME = "Parley"` (app menu, tray, Quit/Open Parley, notifications, welcome and splash with "Invoke the right of parley."); a new **About Parley** item in the app menu (version, tagline, Microsoft disclaimer, native alert); README.md with the name, tagline and long description. Sent to Microsoft: User-Agent `parley/<ver>`, DTLS cert CN `parley`. Unchanged on purpose: the dev meeting topic "msteams-rework dev meeting" (the app and probe find the existing meeting by it) and the probe's Meet now title; the `teams-*` crates; the repo folder and Orca workspace. Env vars `MSTEAMS_DEBUG_*` → `PARLEY_DEBUG_*`, `MSTEAMS_DEV_MEETING` → `PARLEY_DEV_MEETING` (code, docs, the snapshot above and every worker spec; history entries below keep the old names).

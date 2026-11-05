@@ -2,7 +2,11 @@
 //! participant (ours rings while we talk, or shows our camera), the participants list, Mute,
 //! Camera, Share (M12) and Leave. Video in (§16): cameras on their tiles and a share on the
 //! main stage (`video_tile`).
+//! Raise hand and reactions (`hands`), the meeting chat in the side panel (`chat`).
 //! The call itself runs in `Backend::start_call`; this view only shows its updates.
+
+mod chat;
+mod hands;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -93,6 +97,14 @@ pub struct CallClosed;
 /// Back to the rest of the app while the call goes on.
 pub struct CallMinimized;
 
+/// The side panel: one at a time, as in Teams.
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    None,
+    People,
+    Chat,
+}
+
 enum Phase {
     Connecting,
     InCall(Instant),
@@ -127,6 +139,9 @@ pub struct CallView {
     stage: Entity<VideoStage>,
     top: Entity<Part>,
     panel: Entity<Part>,
+    side: Side,
+    hands: hands::State,
+    chat: chat::MeetingChat,
 }
 
 /// A piece of the call screen that `CallView` draws, as a view of its own so it can be cached:
@@ -218,6 +233,9 @@ impl CallView {
             stage,
             top,
             panel,
+            side: Side::People,
+            hands: Default::default(),
+            chat: Default::default(),
         }
     }
 
@@ -260,7 +278,12 @@ impl CallView {
                     }
                 }
             }
-            CallUpdate::Roster(r) => self.roster = r,
+            CallUpdate::Roster(r) => {
+                self.roster = r;
+                self.on_roster_hands();
+            }
+            CallUpdate::HandFailed => self.hands.mine.failed(),
+            CallUpdate::Reaction(r) => return self.show_reaction(Some(r.mri), &r.name, cx),
             CallUpdate::Speaking(on) => self.speaking = on,
             CallUpdate::AudioError(e) => self.audio_error = Some(e),
             #[cfg(target_os = "macos")]
@@ -568,7 +591,10 @@ impl CallView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(Self::bar_button("call-people", "icons/users.svg", "People", true))
+                    .children(self.chat_button(cx))
+                    .child(Self::bar_button("call-people", "icons/users.svg", "People", true).on_click(cx.listener(|view, _, _, cx| view.show_side(Side::People, cx))))
+                    .child(self.hand_button(cx))
+                    .child(self.react_button(cx))
                     .child(
                         Self::bar_button("call-mic", if self.muted { "icons/mic-off.svg" } else { "icons/mic.svg" }, if self.muted { "Unmute" } else { "Mute" }, true)
                             .on_click(cx.listener(|view, _, _, cx| view.toggle_mute(cx))),
@@ -601,6 +627,7 @@ impl CallView {
     /// The participants list (a cached `Part`).
     fn render_panel(&mut self, _: &mut Window, _: &mut Context<Self>) -> AnyElement {
         let people = self.people();
+        let raised = self.raised_names();
         div()
             .w(px(280.))
             .h_full()
@@ -611,8 +638,13 @@ impl CallView {
             .flex_col()
             .gap_2()
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Participants"))
+            .when(!raised.is_empty(), |d| {
+                d.child(div().text_xs().text_color(rgb(MUTED_TEXT)).child(format!("Raised hands ({})", raised.len())))
+                    .children(raised.iter().enumerate().map(|(i, name)| div().text_sm().truncate().child(format!("{}. ✋ {name}", i + 1))))
+            })
             .child(div().text_xs().text_color(rgb(MUTED_TEXT)).child(format!("In this meeting ({})", people.len())))
-            .children(people.iter().map(|Person { mri, name, muted, talking, .. }| {
+            .children(people.iter().map(|person| {
+                let Person { mri, name, muted, talking, .. } = person;
                 div()
                     .flex()
                     .items_center()
@@ -626,6 +658,7 @@ impl CallView {
                             .child(crate::avatar::person(&self.backend, Some(mri), name).small()),
                     )
                     .child(div().flex_1().min_w_0().text_sm().truncate().child(name.clone()))
+                    .when(self.person_hand(person), |d| d.child("✋"))
                     .child(Icon::empty().path(if *muted { "icons/mic-off.svg" } else { "icons/mic.svg" }).small().text_color(rgb(MUTED_TEXT)))
             }))
             .into_any_element()
@@ -649,7 +682,16 @@ impl Render for CallView {
             .children(status.map(|s| div().px_4().py_1().bg(rgb(ERROR_STRIP)).text_sm().child(s)))
             .children(self.share_status())
             .children(self.sharing_banner(cx))
-            .child(div().flex_1().min_h_0().flex().child(self.stage.clone()).child(self.panel.clone().cached(StyleRefinement::default().w(px(280.)).h_full().flex_none())));
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(self.stage.clone())
+                    .when(self.side == Side::People, |d| d.child(self.panel.clone().cached(StyleRefinement::default().w(px(280.)).h_full().flex_none())))
+                    .children(self.chat_panel(cx)),
+            )
+            .children(self.hands_banner(cx));
         #[cfg(target_os = "macos")]
         let root = root.children(self.picker.clone());
         root

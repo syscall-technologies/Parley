@@ -394,6 +394,31 @@ pub fn media_descriptions_body(camera: bool, sharing: bool, tag: &str, request_i
     json!({"UpdateMediaDescriptions": {"mediaDescriptions": {"descriptions": descriptions, "negotiationTag": tag, "requestId": request_id}}})
 }
 
+/// Raise hand (`links.publishState`, capture a): answered by `publishStateResponse{typeRank,
+/// stateId}`; the state id is what lowering removes. `seq` is the call's one state counter
+/// (shared with [`remove_state_body`]: 1 to raise, 2 to lower in the capture).
+pub fn raise_hand_body(me: &Me, seq: u32) -> Value {
+    json!({"from": me.json(), "publishedState": {"content": {"skinTone": 0}, "level": "user", "stateType": "raiseHands", "sequenceNumber": seq}})
+}
+
+/// Lower hand (`links.removeState`): removes the published states `state_ids`.
+pub fn remove_state_body(me: &Me, seq: u32, state_ids: &[&str]) -> Value {
+    json!({"from": me.json(), "sequenceNumber": seq, "scope": "specified", "stateIds": state_ids})
+}
+
+/// The meeting reactions of Teams' React menu, by wire name (`sendMessage` `Reaction`).
+pub const REACTIONS: [&str; 5] = ["like", "heart", "applause", "laugh", "surprised"];
+
+/// A reaction to everyone (`links.sendMessage`, capture a; 202). Everyone, us included,
+/// gets it back as `conversation/receiveMessage`.
+pub fn reaction_body(me: &Me, name: &str) -> Value {
+    json!({"from": me.json(), "messageContent": [{
+        "operationId": uuid_v4(),
+        "payload": {"values": [{"id": uuid_v4(), "name": name, "count": 1, "attributes": {"skinTone": 0}}]},
+        "scope": "all", "to": [], "type": "Reaction",
+    }]})
+}
+
 /// `links.callLeg` keepalive, every 0.9 × `callKeepAliveInterval`.
 pub fn keepalive_body() -> Value {
     json!({"callParticipantUpdate": {}})
@@ -451,6 +476,16 @@ pub struct Participant {
     pub name: String,
     pub state: String,
     pub endpoints: Vec<Endpoint>,
+    /// Their raised hand (`publishedStates` `raiseHands`, per user, not per endpoint).
+    pub hand: Option<Hand>,
+}
+
+/// A raised hand: `typeRank` grows with the time of raising (hands are listed by it), and
+/// `stateId` is what `removeState` takes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hand {
+    pub rank: u64,
+    pub state_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -507,7 +542,37 @@ pub fn parse_roster(v: &Value) -> Vec<Participant> {
                         .collect()
                 })
                 .unwrap_or_default(),
+            hand: p.get("publishedStates").and_then(Value::as_array).and_then(|states| {
+                let s = states.iter().find(|s| s.get("stateType").and_then(Value::as_str) == Some("raiseHands"))?;
+                Some(Hand { rank: s.get("typeRank").and_then(Value::as_u64).unwrap_or(0), state_id: s.get("stateId")?.as_str()?.to_string() })
+            }),
         })
+        .collect()
+}
+
+/// `publishStateResponse.stateId` of a raise hand.
+pub fn parse_publish_state(v: &Value) -> Option<String> {
+    Some(v.pointer("/publishStateResponse/stateId")?.as_str()?.to_string())
+}
+
+/// A meeting reaction: who sent it (MRI and endpoint) and its wire name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reaction {
+    pub mri: String,
+    pub endpoint_id: String,
+    pub name: String,
+}
+
+/// `conversation/receiveMessage` of type `Reaction` (capture d): one per `payload.values` entry.
+pub fn parse_reactions(v: &Value) -> Vec<Reaction> {
+    if v.get("type").and_then(Value::as_str) != Some("Reaction") {
+        return vec![];
+    }
+    let from = |k: &str| v.pointer(&format!("/from/{k}")).and_then(Value::as_str).unwrap_or("").to_string();
+    let values = v.pointer("/payload/values").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    values
+        .iter()
+        .filter_map(|r| Some(Reaction { mri: from("id"), endpoint_id: from("endpointId"), name: r.get("name")?.as_str()?.to_string() }))
         .collect()
 }
 
@@ -576,6 +641,8 @@ pub enum CallEvent {
     Accepted(Acceptance),
     Roster(Vec<Participant>),
     ConversationUpdate(Conversation),
+    /// `conversation/receiveMessage` reactions (ours come back too).
+    Reactions(Vec<Reaction>),
     /// `call/end` or `conversation/conversationEnd`.
     Ended { code: i64, phrase: String },
     /// Any other callback, by kind (`conversation/updateParticipantPropertiesStatus`, ...).
@@ -601,12 +668,14 @@ pub struct Call {
     /// What mids 1 and 11 currently send, for every `updateMediaDescriptions`.
     camera_on: bool,
     sharing: bool,
+    /// `publishState` / `removeState` sequence numbers (one counter, as in the capture).
+    publish_seq: u32,
 }
 
 impl Call {
     pub fn new(me: Me, surl: &str) -> Self {
         let session_id = uuid_v4();
-        Self { cb: Callbacks::new(surl, &session_id), me, chain_id: uuid_v4(), session_id, conversation: None, acceptance: None, state_seq: 0, md_request: 1, shares: 0, cameras: 0, camera_on: false, sharing: false }
+        Self { cb: Callbacks::new(surl, &session_id), me, chain_id: uuid_v4(), session_id, conversation: None, acceptance: None, state_seq: 0, md_request: 1, shares: 0, cameras: 0, camera_on: false, sharing: false, publish_seq: 0 }
     }
 
     /// Applies a Trouter request to this call; `None` if it belongs to another call.
@@ -624,6 +693,7 @@ impl Call {
                 None => CallEvent::Other(kind),
             },
             "conversation/rosterUpdate" => CallEvent::Roster(parse_roster(body)),
+            "conversation/receiveMessage" => CallEvent::Reactions(parse_reactions(body)),
             "conversation/conversationUpdate" => match parse_conversation(body) {
                 Some(c) => {
                     // Updates carry the full, current link set.
@@ -743,6 +813,29 @@ impl Call {
             Some(0) | None => Ok(()),
             Some(code) => Err(Error::Other(format!("updateMediaDescriptions: {code} {}", resp.get("phrase").and_then(Value::as_str).unwrap_or("")))),
         }
+    }
+
+    /// Raise hand; returns its state id (for [`Call::lower_hand`]).
+    pub async fn raise_hand(&mut self, session: &Session) -> Result<String> {
+        let url = self.link("publishState")?;
+        self.publish_seq += 1;
+        let resp = post(session, &self.chain_id, &url, &raise_hand_body(&self.me, self.publish_seq)).await?;
+        parse_publish_state(&resp).ok_or_else(|| Error::Other(format!("publishState: no stateId in {resp:.200}")))
+    }
+
+    /// Lower hand: removes the raised hand's state.
+    pub async fn lower_hand(&mut self, session: &Session, state_id: &str) -> Result<()> {
+        let url = self.link("removeState")?;
+        self.publish_seq += 1;
+        post(session, &self.chain_id, &url, &remove_state_body(&self.me, self.publish_seq, &[state_id])).await?;
+        Ok(())
+    }
+
+    /// A reaction (one of [`REACTIONS`]) to everyone in the call.
+    pub async fn react(&self, session: &Session, name: &str) -> Result<()> {
+        let url = self.link("sendMessage")?;
+        post(session, &self.chain_id, &url, &reaction_body(&self.me, name)).await?;
+        Ok(())
     }
 
     pub async fn keepalive(&self, session: &Session) -> Result<()> {
@@ -1247,12 +1340,55 @@ mod tests {
     }
 
     #[test]
+    fn parses_raised_hands() {
+        // rosterUpdate after a raise (capture d), redacted: `publishedStates` is per participant.
+        let r = json!({"participants": {"8:orgid:a": {"details": {"displayName": "A"}, "endpoints": {"e1": {"call": {}}},
+            "publishedStates": [{"typeRank": 33233, "stateType": "raiseHands", "content": {"skinTone": 0}, "stateId": "2ecf5ce2"}]}}});
+        assert_eq!(parse_roster(&r)[0].hand, Some(Hand { rank: 33233, state_id: "2ecf5ce2".into() }));
+        // Lowered: the next delta has no `publishedStates`.
+        let lowered = json!({"participants": {"8:orgid:a": {"details": {"displayName": "A"}, "endpoints": {"e1": {"call": {}}}}}});
+        assert_eq!(parse_roster(&lowered)[0].hand, None);
+        let other = json!({"participants": {"8:orgid:a": {"publishedStates": [{"stateType": "other", "stateId": "x"}]}}});
+        assert_eq!(parse_roster(&other)[0].hand, None);
+        assert_eq!(parse_publish_state(&json!({"publishStateResponse": {"typeRank": 35845, "stateId": "fe06bb3d"}})).as_deref(), Some("fe06bb3d"));
+    }
+
+    #[test]
+    fn hand_and_reaction_bodies_have_the_web_shape() {
+        let m = me();
+        // Capture a, verbatim apart from our identity.
+        assert_eq!(
+            raise_hand_body(&m, 1),
+            json!({"from": m.json(), "publishedState": {"content": {"skinTone": 0}, "level": "user", "stateType": "raiseHands", "sequenceNumber": 1}})
+        );
+        assert_eq!(remove_state_body(&m, 2, &["fe06bb3d"]), json!({"from": m.json(), "sequenceNumber": 2, "scope": "specified", "stateIds": ["fe06bb3d"]}));
+        let r = reaction_body(&m, "applause");
+        let c = &r["messageContent"][0];
+        assert_eq!((c["type"].as_str(), c["scope"].as_str(), c["to"].as_array().map(Vec::len)), (Some("Reaction"), Some("all"), Some(0)));
+        assert_eq!(c["payload"]["values"][0]["name"], "applause");
+        assert_eq!(c["payload"]["values"][0]["count"], 1);
+        assert_eq!(c["payload"]["values"][0]["attributes"], json!({"skinTone": 0}));
+        assert_eq!(c["operationId"].as_str().map(str::len), Some(36));
+        assert_eq!(r["from"], m.json());
+    }
+
+    #[test]
+    fn parses_reactions() {
+        // receiveMessage (capture d), redacted.
+        let v = json!({"from": {"endpointId": "d230", "participantId": "126d", "id": "8:orgid:a", "displayName": "A"},
+            "type": "Reaction", "payload": {"values": [{"name": "applause", "count": 1, "attributes": {"skinTone": "0"}}]}, "operationId": "ba97"});
+        assert_eq!(parse_reactions(&v), vec![Reaction { mri: "8:orgid:a".into(), endpoint_id: "d230".into(), name: "applause".into() }]);
+        assert!(parse_reactions(&json!({"type": "Text", "payload": {"values": [{"name": "x"}]}})).is_empty());
+    }
+
+    #[test]
     fn roster_deltas_merge() {
         let p = |mri: &str, in_call: bool, muted: Option<bool>| Participant {
             mri: mri.into(),
             name: mri.to_uppercase(),
             state: "active".into(),
             endpoints: vec![Endpoint { id: "e".into(), participant_id: "p".into(), in_call, in_lobby: false, muted, sharing: false, video: None, share: None, audio: None }],
+            hand: None,
         };
         let mut roster = vec![];
         merge_roster(&mut roster, vec![p("8:me", true, None)]);
@@ -1293,7 +1429,7 @@ mod tests {
         let Some(CallEvent::Ended { code, phrase }) = call.on_callback(&path("call/end"), &end) else { panic!() };
         assert_eq!((code, phrase.as_str()), (0, "CallEndReasonLocalUserInitiated"));
         assert!(matches!(call.on_callback(&path("conversation/rosterUpdate"), &json!({"participants": {}})), Some(CallEvent::Roster(v)) if v.is_empty()));
-        assert!(matches!(call.on_callback(&path("conversation/receiveMessage"), &json!({})), Some(CallEvent::Other(k)) if k == "conversation/receiveMessage"));
+        assert!(matches!(call.on_callback(&path("conversation/receiveMessage"), &json!({})), Some(CallEvent::Reactions(v)) if v.is_empty()));
     }
 
     #[test]

@@ -425,13 +425,22 @@ impl Shell {
             log::info!("call: join stack: {}", frames.join(" < "));
         }
         match self.backend().and_then(|b| crate::call::dev_meeting(&b)) {
-            Some(m) => self.start_call(CallTarget::Meeting(m), title, cx),
+            Some(m) => {
+                let (thread, members) = (m.thread_id.clone(), self.members(&m.thread_id));
+                self.start_call(CallTarget::Meeting(m), title, cx);
+                if let Some(call) = &self.call {
+                    call.update(cx, |call, _| call.set_chat(thread, members));
+                }
+            }
             None => self.notify_error("No dev test meeting (run probe call dev-meeting-restore)", cx),
         }
     }
 
     fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
         self.window_active = active;
+        if let Some(call) = self.call.clone() {
+            call.update(cx, |call, cx| call.set_window_active(active, cx));
+        }
         let Some(view) = self.conversation.clone() else { return };
         view.update(cx, |view, _| view.set_window_active(active));
         // Back in front: the open chat is being read again.
@@ -1444,6 +1453,9 @@ impl Shell {
                 }
             }
             UiEvent::Message { conv, message, new } => {
+                if let Some(call) = self.call.clone() {
+                    call.update(cx, |call, cx| call.chat_message(&conv, &message, new, cx));
+                }
                 let open = self.conversation.as_ref().filter(|c| c.read(cx).conv() == conv).cloned();
                 if let Some(view) = &open {
                     view.update(cx, |view, cx| view.reload(cx));

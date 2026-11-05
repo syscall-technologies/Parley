@@ -101,12 +101,19 @@ impl VideoStage {
     }
 
     /// A tile at `rect`: the camera (ours from the capture, already mirrored) or the avatar.
-    fn tile(&self, lines: &HashMap<u32, String>, camera_on: bool, ix: usize, rect: Rect, person: &Person) -> AnyElement {
+    fn tile(&self, call: &CallView, camera_on: bool, ix: usize, rect: Rect, person: &Person) -> AnyElement {
+        let lines = &call.lines;
         let size = (rect.2, rect.3);
         let avatar_size = (size.1 * 0.4).clamp(32., 96.);
         let avatar = crate::avatar::person(&self.backend, Some(&person.mri), &person.name).with_size(gpui_component::Size::Size(px(avatar_size))).into_any_element();
         let picture = if person.me { self.self_view.frame().filter(|_| camera_on) } else { self.frame(lines, person.camera) };
-        div().absolute().left(px(rect.0)).top(px(rect.1)).child(video_tile::tile(("call-tile", ix), size, person, picture, avatar)).into_any_element()
+        div()
+            .absolute()
+            .left(px(rect.0))
+            .top(px(rect.1))
+            .child(video_tile::tile(("call-tile", ix), size, person, picture, avatar))
+            .child(call.tile_overlay(person, size))
+            .into_any_element()
     }
 }
 
@@ -147,9 +154,9 @@ impl Render for VideoStage {
         let stage = match layout {
             Layout::Gallery { cols, tile, .. } => {
                 let rects = video_tile::gallery_rects(shown.len(), cols, tile, iw, ih);
-                let floating = floating.map(|me| self.tile(&lines, camera_on, usize::MAX, video_tile::self_rect(w, h), &me));
+                let floating = floating.map(|me| self.tile(call, camera_on, usize::MAX, video_tile::self_rect(w, h), &me));
                 stage
-                    .children(shown.iter().zip(rects).enumerate().map(|(ix, (p, r))| self.tile(&lines, camera_on, ix, (r.0 + PAD, r.1 + PAD, r.2, r.3), p)))
+                    .children(shown.iter().zip(rects).enumerate().map(|(ix, (p, r))| self.tile(call, camera_on, ix, (r.0 + PAD, r.1 + PAD, r.2, r.3), p)))
                     .children(floating)
             }
             Layout::Share { tile, .. } => {
@@ -158,7 +165,7 @@ impl Render for VideoStage {
                 let share_h = (ih - STRIP_H).max(1.);
                 let strip_w = shown.len() as f32 * (tile.0 + GAP) - GAP;
                 let (strip_x, strip_y) = (PAD + ((iw - strip_w) / 2.).max(0.), PAD + share_h + GAP);
-                let floating = floating.map(|me| self.tile(&lines, camera_on, usize::MAX, video_tile::self_rect(w, PAD + share_h + PAD), &me));
+                let floating = floating.map(|me| self.tile(call, camera_on, usize::MAX, video_tile::self_rect(w, PAD + share_h + PAD), &me));
                 stage
                     .child(
                         div()
@@ -192,7 +199,7 @@ impl Render for VideoStage {
                                     .child(format!("{name} is presenting")),
                             ),
                     )
-                    .children(shown.iter().enumerate().map(|(ix, p)| self.tile(&lines, camera_on, ix, (strip_x + ix as f32 * (tile.0 + GAP), strip_y, tile.0, tile.1), p)))
+                    .children(shown.iter().enumerate().map(|(ix, p)| self.tile(call, camera_on, ix, (strip_x + ix as f32 * (tile.0 + GAP), strip_y, tile.0, tile.1), p)))
                     .children(floating)
             }
         };
