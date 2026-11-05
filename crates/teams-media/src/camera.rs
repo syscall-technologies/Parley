@@ -195,7 +195,7 @@ pub fn frame_due(since: Option<Duration>, fps: u32, keyframe: bool) -> bool {
     since.is_none_or(|s| keyframe || s >= Duration::from_secs(1) * 3 / (fps.clamp(1, MAX_FPS) * 4))
 }
 
-/// The synthetic camera (`MSTEAMS_DEBUG_CAMERA=synthetic`): colour bars with a white box that
+/// The synthetic camera (`PARLEY_DEBUG_CAMERA=synthetic`): colour bars with a white box that
 /// sweeps across and a frame counter bar, written into NV12 planes. Moves every frame, so the
 /// encoder sees motion like a face would give it.
 pub fn synthetic_frame(n: u64, y: &mut [u8], y_stride: usize, uv: &mut [u8], uv_stride: usize, w: u32, h: u32) {

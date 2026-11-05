@@ -149,19 +149,19 @@ pub const DEV_MEETING_TOPIC: &str = "msteams-rework dev meeting";
 /// Where M11 kept the dev meeting, per worktree (lost with the worktree). Still read as a fallback.
 pub const DEV_MEETING_OLD_PATH: &str = "target/tmp/m11-meeting.json";
 
-/// Where the dev meeting's join info is written: `MSTEAMS_DEV_MEETING`, else
-/// `~/Library/Application Support/msteams-rework/dev-meeting.json`, shared by every worktree.
+/// Where the dev meeting's join info is written: `PARLEY_DEV_MEETING`, else
+/// `~/Library/Application Support/Parley/dev-meeting.json`, shared by every worktree.
 pub fn dev_meeting_path() -> std::path::PathBuf {
-    match std::env::var_os("MSTEAMS_DEV_MEETING") {
+    match std::env::var_os("PARLEY_DEV_MEETING") {
         Some(p) => p.into(),
-        None => dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("msteams-rework").join("dev-meeting.json"),
+        None => crate::data_dir().join("dev-meeting.json"),
     }
 }
 
 /// The dev meeting file to read: `dev_meeting_path()`, or the old per-worktree file when only that exists.
 pub fn dev_meeting_file() -> std::path::PathBuf {
     let path = dev_meeting_path();
-    if std::env::var_os("MSTEAMS_DEV_MEETING").is_none() && !path.exists() && std::path::Path::new(DEV_MEETING_OLD_PATH).exists() {
+    if std::env::var_os("PARLEY_DEV_MEETING").is_none() && !path.exists() && std::path::Path::new(DEV_MEETING_OLD_PATH).exists() {
         return DEV_MEETING_OLD_PATH.into();
     }
     path
@@ -846,7 +846,7 @@ pub fn media_leg_id() -> String {
 /// SHA-256 fingerprint (`AA:BB:…`) of a freshly generated self-signed DTLS certificate,
 /// for an offer without a media stack. With media, `teams-media` owns the certificate.
 pub fn dtls_fingerprint() -> Result<String> {
-    let cert = rcgen::generate_simple_self_signed(vec!["msteams-rework".to_string()]).map_err(|e| Error::Other(e.to_string()))?;
+    let cert = rcgen::generate_simple_self_signed(vec!["parley".to_string()]).map_err(|e| Error::Other(e.to_string()))?;
     Ok(fingerprint(cert.cert.der()))
 }
 

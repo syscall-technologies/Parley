@@ -5,7 +5,7 @@ Sums the whole process tree (e.g. official Teams + all its WebView helpers),
 so our client and the official one are measured the same way.
 
     scripts/procstats.py "Microsoft Teams.app" --seconds 60
-    scripts/procstats.py target/release/msteams --seconds 60 --csv out.csv
+    scripts/procstats.py target/release/parley --seconds 60 --csv out.csv
 
 CPU is % of one core, computed from cumulative CPU-time deltas (not ps's
 decaying %cpu). RAM is resident set size, summed across processes.

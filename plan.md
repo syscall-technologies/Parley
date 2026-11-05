@@ -1,4 +1,4 @@
-# Plan: native Rust Microsoft Teams client ("msteams-rework")
+# Plan: Parley, a native Rust Microsoft Teams client (repo folder still `msteams-rework`)
 
 ## Context
 The official Teams desktop app is heavy, sends a lot of telemetry, and uses huge amounts of CPU during screenshare.
@@ -209,7 +209,7 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
 - [ ] **M11 Audio and video in** (step 1 done 2026-11-04: audio both ways, call screen)
 - Audio: Opus through `cpal`, with echo cancellation.
 - Video in: H.264 decoded with VideoToolbox and rendered as gpui video tiles.
-- **Step 1 done:** `teams-media` audio pipeline (libopus static from Homebrew, jitter buffer with FEC/PLC, cpal devices at their own rate with a linear resampler). Verified live: our test tone goes through the echo bot and comes back at the level we sent; the echo call creates no chat; 6.4 % of a core for the whole probe. App: call screen (dark stage, timer, roster, Mute, Leave, talking ring), Settings → Devices (mic/speaker dropdowns, saved; Make a test call), Calendar Join in the app only for the dev meeting (`MSTEAMS_DEV_MEETING`); leave on Leave, window close, quit and SIGTERM/SIGINT. See `docs/calling.md` §14.
+- **Step 1 done:** `teams-media` audio pipeline (libopus static from Homebrew, jitter buffer with FEC/PLC, cpal devices at their own rate with a linear resampler). Verified live: our test tone goes through the echo bot and comes back at the level we sent; the echo call creates no chat; 6.4 % of a core for the whole probe. App: call screen (dark stage, timer, roster, Mute, Leave, talking ring), Settings → Devices (mic/speaker dropdowns, saved; Make a test call), Calendar Join in the app only for the dev meeting (`PARLEY_DEV_MEETING`); leave on Leave, window close, quit and SIGTERM/SIGINT. See `docs/calling.md` §14.
 - **Left for M11:** echo cancellation (macOS Voice Processing IO, not done: use headphones), Boss's by-ear test (`progress.md`), video in.
 - **Boss by-ear test passed (2026-11-04):** the features work, and sound quality is OK.
 - **Later (Boss, 2026-11-04):**
@@ -271,7 +271,7 @@ For each platform, the verify step is the full parity checklist passing on that 
 ## Deferred checks (Boss to run when convenient)
 - [ ] **M4 resilience**: sleep the Mac for ~1 min then wake, and switch Wi-Fi networks. Expect "Offline, reconnecting…" briefly, then recovery, with messages sent in the meantime appearing.
 - [ ] **M3 sign-in button**: `probe logout`, then the in-app "Sign in" flow (requires MFA).
-- [ ] **M5 compose UI**: about 2 minutes in your notes-to-self chat. Launch with `MSTEAMS_DEBUG_OPEN=48:notes ./target/release/msteams`, then:
+- [ ] **M5 compose UI**: about 2 minutes in your notes-to-self chat. Launch with `PARLEY_DEBUG_OPEN=48:notes ./target/release/parley`, then:
   1. Type `hello **bold** _it_ \`code\``, then Enter: it is sent, formatted.
   2. Shift+Enter inserts a line break instead of sending.
   3. Hover a message, click 👍: a pill shows `👍 1`. Click the pill: the reaction is removed.
@@ -281,8 +281,8 @@ For each platform, the verify step is the full parity checklist passing on that 
   7. In a group chat, typing `@` and a few letters suggests names. Pick one but **don't send** unless you want to notify that person.
   8. In a channel, posts show replies indented with "↩ Reply". Replying would post publicly, so only check that the "Replying to …" banner appears, then press Esc.
 
-- [x] **M6 notifications and badge** (Boss, 2026-10-30): run `scripts/bundle-macos.sh release && open target/release/msteams.app`.
-  1. Allow notifications when macOS asks. (Launching with `MSTEAMS_DEBUG_NOTIFY=1` posts a test notification.)
+- [x] **M6 notifications and badge** (Boss, 2026-10-30): run `scripts/bundle-macos.sh release && open target/release/Parley.app`.
+  1. Allow notifications when macOS asks. (Launching with `PARLEY_DEBUG_NOTIFY=1` posts a test notification.)
   2. With the app in the background, a message from someone else raises a banner. Clicking it opens that chat.
   3. No banner appears for muted chats, while you're on Do not disturb, or for the chat you're currently looking at.
   4. The dock badge shows the number of unread, non-muted chats (8 at the time of writing) and drops as you read them.

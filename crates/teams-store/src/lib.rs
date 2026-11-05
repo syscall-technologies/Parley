@@ -40,7 +40,7 @@ pub struct Cursors {
 }
 
 pub fn default_path() -> PathBuf {
-    dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("msteams-rework").join("cache.sqlite")
+    teams_core::data_dir().join("cache.sqlite")
 }
 
 impl Store {

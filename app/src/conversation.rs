@@ -198,7 +198,7 @@ pub struct ConversationView {
     emoji_picker: Option<(String, Entity<EmojiPicker>)>,
     /// Message whose hover bar "…" menu is open (its bar stays up meanwhile).
     bar_menu: Option<String>,
-    /// Dev aid for screenshots: `MSTEAMS_DEBUG_EMOJI=bar|react[:query]|compose[:query]` shows
+    /// Dev aid for screenshots: `PARLEY_DEBUG_EMOJI=bar|react[:query]|compose[:query]` shows
     /// the hover bar on the newest message, or a picker, once messages are in.
     debug_emoji: Option<String>,
     /// Layout the rows were last drawn with; a change re-measures them.
@@ -267,7 +267,7 @@ impl ConversationView {
             reacting: None,
             emoji_picker: None,
             bar_menu: None,
-            debug_emoji: std::env::var("MSTEAMS_DEBUG_EMOJI").ok(),
+            debug_emoji: std::env::var("PARLEY_DEBUG_EMOJI").ok(),
             layout: MessageLayout::default(),
         };
         view.set_messages(backend.cached_messages(&conv));

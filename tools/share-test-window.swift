@@ -1,5 +1,5 @@
 // A synthetic window to share in automated runs (Boss's privacy rule: never share real
-// windows). Title "msteams share test". A static test pattern by default; `--moving` scrolls
+// windows). Title "Parley share test". A static test pattern by default; `--moving` scrolls
 // text and moves a bar at 60 fps (worst case for the encoder); `--fullscreen` covers the
 // main display (for the 60 s measurement, so a display share shows only this pattern);
 // `--large` is a borderless 2560×1440 pt window (a 5K display's worth of pixels) parked
@@ -55,7 +55,7 @@ let rect = fullscreen ? screen
     : NSRect(x: 200, y: 200, width: 960, height: 600)
 let style: NSWindow.StyleMask = fullscreen || large ? [.borderless] : [.titled, .closable, .resizable]
 let window = NSWindow(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
-window.title = "msteams share test"
+window.title = "Parley share test"
 if fullscreen { window.level = .screenSaver }
 let view = Pattern(frame: NSRect(origin: .zero, size: rect.size))
 window.contentView = view

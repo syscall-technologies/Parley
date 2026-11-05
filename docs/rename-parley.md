@@ -1,6 +1,6 @@
 # Rename plan: msteams-rework → Parley (for later)
 
-Status: planned 2026-11-04, not started. Boss's decision: the app is **Parley**, the repo is `parley` in Boss's GitHub org, and the website is probably `parley.rs`. That domain looked free on 2026-11-04 (no NS record) and must be confirmed at a registrar.
+Status: in-repo part done 2026-11-05 (rename branch; bundle id `rs.parley.app`; see progress.md). Left: the GitHub repo, the local folder, the Orca workspace and Santa (Boss and the coordinator). Boss's decision: the app is **Parley**, the repo is `parley` in Boss's GitHub org, and the website is probably `parley.rs`. That domain looked free on 2026-11-04 (no NS record) and must be confirmed at a registrar.
 
 Do the rename in one dedicated worker, at a quiet moment: no other worker running, everything merged into `dev`.
 
@@ -16,7 +16,7 @@ Do the rename in one dedicated worker, at a quiet moment: no other worker runnin
 | Avatar cache | `app/src/backend.rs`: `~/Library/Caches/msteams-rework/avatars` | `…/Parley/avatars` | Just a cache, no migration needed |
 | Settings | Wherever `app/src/settings.rs` stores them (check the path) | Same move as the cache | Must be migrated, so theme, layout and devices are kept |
 | Sent to Microsoft | User-Agent `msteams-rework/<ver>` (`teams-core/src/session.rs`); DTLS cert CN `msteams-rework` (`calling.rs`); Meet now title `msteams-rework probe` (`tools/probe`) | `parley/<ver>`, `parley`, `Parley test` | These are visible to the tenant/Microsoft; keep them neutral |
-| Dev env vars | `MSTEAMS_DEBUG_*` (OPEN, THEME, LAYOUT, EMOJI, CLICKS, NOTIFY, IMAGE) | `PARLEY_DEBUG_*` | Dev only: rename outright and update docs and worker specs |
+| Dev env vars | `PARLEY_DEBUG_*` (OPEN, THEME, LAYOUT, EMOJI, CLICKS, NOTIFY, IMAGE) | `PARLEY_DEBUG_*` | Dev only: rename outright and update docs and worker specs |
 | Scripts / docs | `scripts/procstats.py`, `progress.md`, `plan.md`, `docs/*.md`, `CLAUDE.md` | Update the paths and names | Leave the history entries in progress.md alone |
 | Internal crates | `teams-core`, `teams-store`, `teams-login`, `teams-media` | **Keep.** They describe the Teams protocol, not the app. | The crates.io name `parley` belongs to linebender's text layout library; we never publish under it |
 

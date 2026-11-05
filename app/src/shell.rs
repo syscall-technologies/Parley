@@ -87,10 +87,11 @@ fn render_splash(cx: &App) -> AnyElement {
                 .text_3xl()
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(0xFFFFFF))
-                .child("T")
+                .child("P")
                 .with_animation("splash-mark", Animation::new(std::time::Duration::from_millis(1600)).repeat().with_max_fps(30.).with_easing(pulsating_between(0.7, 1.)), |d, o| d.opacity(o)),
         )
-        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child("msteams"))
+        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child(crate::APP_NAME))
+        .child(div().text_sm().text_color(theme.muted_foreground).child("Invoke the right of parley."))
         .child(div().flex().gap_2().children((0..3).map(dot)))
         .into_any_element()
 }
@@ -242,7 +243,7 @@ pub struct Shell {
     suggestions_open: bool,
     /// Results page in the main area (`None` = normal view).
     search: Option<SearchResults>,
-    /// Dev aid (`MSTEAMS_DEBUG_OPEN=jump:<q>`): open the first message hit once results arrive.
+    /// Dev aid (`PARLEY_DEBUG_OPEN=jump:<q>`): open the first message hit once results arrive.
     debug_jump: bool,
 }
 
@@ -388,7 +389,7 @@ impl Shell {
         let processing = self.settings.audio_processing();
         let mut audio = AudioConfig { source: Source::Mic(self.settings.mic_device.clone()), sink: Sink::Speaker(self.settings.speaker_device.clone()), processing };
         // Dev aid for automated runs: a test tone or silence out, nothing played, never the mic.
-        match std::env::var("MSTEAMS_DEBUG_CALL_AUDIO").as_deref() {
+        match std::env::var("PARLEY_DEBUG_CALL_AUDIO").as_deref() {
             Ok("tone") => audio = AudioConfig { source: Source::Tone, sink: Sink::Discard, processing },
             Ok("silence") => audio = AudioConfig { source: Source::Silence, sink: Sink::Discard, processing },
             _ => {}
@@ -420,7 +421,7 @@ impl Shell {
         #[cfg(debug_assertions)]
         {
             let trace = std::backtrace::Backtrace::force_capture().to_string();
-            let frames: Vec<&str> = trace.lines().map(str::trim).filter(|l| l.contains("msteams::")).take(8).collect();
+            let frames: Vec<&str> = trace.lines().map(str::trim).filter(|l| l.contains("parley::")).take(8).collect();
             log::info!("call: join stack: {}", frames.join(" < "));
         }
         match self.backend().and_then(|b| crate::call::dev_meeting(&b)) {
@@ -517,20 +518,20 @@ impl Shell {
         })
         .detach();
         // Dev aid: post one notification at startup to check bundle/permission plumbing.
-        if std::env::var_os("MSTEAMS_DEBUG_NOTIFY").is_some() {
+        if std::env::var_os("PARLEY_DEBUG_NOTIFY").is_some() {
             cx.show_system_notification(SystemNotification {
                 tag: "48:notes".into(),
-                title: "msteams".into(),
+                title: crate::APP_NAME.into(),
                 body: "Notifications are working.".into(),
                 actions: Vec::new(),
             });
         }
         self.state = State::Ready(backend);
         // Dev aid for screenshots without Accessibility access: real input events through gpui,
-        // e.g. `MSTEAMS_DEBUG_CLICKS="wait:12;move:400,300;right:400,300;key:escape"` (points from the
+        // e.g. `PARLEY_DEBUG_CLICKS="wait:12;move:400,300;right:400,300;key:escape"` (points from the
         // top-left of the content, under the 28 pt title bar; steps are 1.5 s apart after sign-in;
         // `press:x,y` clicks without moving the pointer there first).
-        if let Ok(spec) = std::env::var("MSTEAMS_DEBUG_CLICKS") {
+        if let Ok(spec) = std::env::var("PARLEY_DEBUG_CLICKS") {
             let spec: &'static str = spec.leak(); // `Keystroke::parse` wants 'static; read once
             cx.spawn(async move |_, cx| {
                 for step in spec.split(';').map(str::trim) {
@@ -572,7 +573,7 @@ impl Shell {
         }
         // Dev aid for screenshots/tests: open the n-th chat, a conversation id, `tab:<name>`,
         // `jump:<query>` (first message hit), `suggest:<query>` (results + dropdown) or `activity:<n>`.
-        if let Ok(target) = std::env::var("MSTEAMS_DEBUG_OPEN") {
+        if let Ok(target) = std::env::var("PARLEY_DEBUG_OPEN") {
             let tab = match target.as_str() {
                 "tab:activity" => Some(Tab::Activity),
                 "tab:teams" => Some(Tab::Chat),
@@ -626,7 +627,7 @@ impl Shell {
                         }
                         let joined = this.update(cx, |shell, cx| {
                             if what == "dev" {
-                                shell.join_dev_meeting(crate::call::DEV_MEETING_TITLE.into(), "MSTEAMS_DEBUG_OPEN=call:dev", cx);
+                                shell.join_dev_meeting(crate::call::DEV_MEETING_TITLE.into(), "PARLEY_DEBUG_OPEN=call:dev", cx);
                             } else {
                                 shell.start_call(CallTarget::EchoTest, "Test call".into(), cx);
                             }
@@ -2232,7 +2233,7 @@ impl Shell {
 
     fn sign_in(&mut self, cx: &mut Context<Self>) {
         self.state = State::SignedOut { busy: true, error: None };
-        // The webview needs its own main thread/event loop, so sign-in runs as `msteams --login`.
+        // The webview needs its own main thread/event loop, so sign-in runs as `parley --login`.
         let login = cx.background_executor().spawn(async {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let status = std::process::Command::new(exe).arg("--login").status().map_err(|e| e.to_string())?;
@@ -2324,7 +2325,7 @@ impl Shell {
             .items_center()
             .justify_center()
             .gap_4()
-            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child("Welcome to msteams"))
+            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child(format!("Welcome to {}", crate::APP_NAME)))
             .child(div().text_color(theme.muted_foreground).child("Sign in with your work account."))
             .child(
                 Button::new("sign-in")

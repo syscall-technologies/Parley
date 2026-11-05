@@ -4786,37 +4786,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "msteams"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "dirs 7.0.0",
- "env_logger",
- "gpui-component",
- "gpui-kit-assets",
- "gpui-pre",
- "gpui-pre-platform",
- "image",
- "imagesize 0.15.0",
- "libc",
- "log",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-foundation 0.3.2",
- "serde",
- "serde_json",
- "sysinfo 0.40.0",
- "teams-core",
- "teams-login",
- "teams-media",
- "teams-store",
- "tokio",
- "url",
-]
-
-[[package]]
 name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5862,6 +5831,37 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "parley"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "dirs 7.0.0",
+ "env_logger",
+ "gpui-component",
+ "gpui-kit-assets",
+ "gpui-pre",
+ "gpui-pre-platform",
+ "image",
+ "imagesize 0.15.0",
+ "libc",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+ "serde",
+ "serde_json",
+ "sysinfo 0.40.0",
+ "teams-core",
+ "teams-login",
+ "teams-media",
+ "teams-store",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -8303,7 +8303,6 @@ dependencies = [
 name = "teams-store"
 version = "0.1.0"
 dependencies = [
- "dirs 7.0.0",
  "log",
  "rusqlite",
  "serde_json",

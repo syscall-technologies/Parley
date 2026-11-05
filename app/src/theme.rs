@@ -54,9 +54,9 @@ pub fn palette(cx: &App) -> Palette {
 }
 
 /// Applies the user's theme choice (`System` follows the window's appearance).
-/// `MSTEAMS_DEBUG_THEME=light|dark` overrides it (screenshots, without touching saved settings).
+/// `PARLEY_DEBUG_THEME=light|dark` overrides it (screenshots, without touching saved settings).
 pub fn apply(pref: ThemePref, window: Option<&mut Window>, cx: &mut App) {
-    let pref = match std::env::var("MSTEAMS_DEBUG_THEME").as_deref() {
+    let pref = match std::env::var("PARLEY_DEBUG_THEME").as_deref() {
         Ok("light") => ThemePref::Light,
         Ok("dark") => ThemePref::Dark,
         _ => pref,
