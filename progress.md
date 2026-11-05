@@ -50,6 +50,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
 - CLI probe: `cargo run -p probe -- <cmd>`. Commands: whoami, sync, chats, history, send, act, sendimg, search, listen, presence, manage, sections-selftest, nss-selftest, `call meetnow|echo [secs]` (live call, alone, max 120 s; `PROBE_CALL_DUMP=<dir>` keeps callback bodies), get <svc> <path>…
 - Dev aids:
   - `PARLEY_DEBUG_OPEN=<n | conv id | tab:activity|teams|calendar|calls|settings | search:<q> | jump:<q> | activity:<n> | filter:<name>>`
+  - `PARLEY_DEBUG_OPEN=call:dev` joins the dev meeting directly (no pre-join screen); `prejoin:dev` shows its pre-join screen; `prejoin:dev:join` turns the camera on and the mic off there, presses Join now after 8 s and leaves 60 s later.
   - `PARLEY_DEBUG_NOTIFY=1`
   - `PARLEY_DEBUG_THEME=light|dark` (overrides the saved theme, for screenshots)
   - `RUST_LOG=…`
@@ -111,7 +112,7 @@ These are listed in `plan.md` under "Deferred checks":
 - `crates/teams-store`: SQLite cache (sidebar, messages, profiles, cursors, kv) and sync.
 - `crates/teams-login`: webview sign-in.
 - `app/`: the gpui desktop app (package and binary `parley`, bundle `Parley.app`, id `rs.parley.app`).
-  - Window: `shell` (main window), `chat_list` (list builder), `conversation`, `composer`, `calendar`, `calls`, `call` (in-call screen).
+  - Window: `shell` (main window), `chat_list` (list builder), `conversation`, `composer`, `calendar`, `calls`, `prejoin` (pre-join screen), `call` (in-call screen).
   - Search, settings and look: `search`, `settings`, `theme`, `avatar`, `links`.
   - Infrastructure: `backend` (tokio bridge, caches), `platform` (dock badge, idle time), `tray` (menu bar icon), `stats`.
 - `tools/probe`: CLI for protocol work.
@@ -119,6 +120,16 @@ These are listed in `plan.md` under "Deferred checks":
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-05: pre-join screen (camera preview, mic level, devices, join muted / with camera)
+Join (calendar, meeting chat header) now opens a pre-join screen instead of joining at once (`app/src/prejoin.rs`; the shell keeps it with the meeting it joins and draws it full window, like the call screen):
+- The meeting title; a 16:9 camera preview (off by default, Camera switch); a Microphone switch (on by default) with a 12-bar level meter; Microphone / Speaker / Camera dropdowns and the Echo cancellation / Noise suppression switches. These are the same saved settings as Settings → Devices: a change here is saved at once (`PreJoinSettings` → `update_settings`). Then Cancel or Join now.
+- **Camera:** the call's own capture (`webcam::Capture`, preview slot, `SelfView`, drawn with `video_tile::picture`), started off the UI thread. Preview only: nobody asks for layers, so nothing is encoded. Turning it off, Cancel and Join now drop the capture (synchronous `stopRunning`); a start that finishes after the switch went off, the camera changed or the screen closed is stopped at once (`Starts`, unit-tested). Picking another camera restarts it.
+- **Mic level:** `audio::LevelMeter` (new, teams-media): the mic alone on plain cpal, no processing, nothing sent, open only while the screen shows and the mic switch is on; RMS → -60…0 dBFS fill (`meter_fill`, unit-tested). It **never opens official Teams' virtual device** ("Microsoft Teams Audio", `MSLoopbackDriverDevice`; also when it is the system default): `audio::is_teams_loopback`, unit-tested, also used by VPIO's `io_for`. The speaker is not opened by the pre-join screen.
+- **Choices carry into the call** (`Choices::join_options` → `JoinOptions {muted, camera}`, unit-tested): `Backend::start_call(…, muted, …)` sets the media's mute right after it starts (silence from the first frame) and the post-join `updateEndpointState` carries `state{isMuted:true}` (the shape the Mute button already sends; an unmute before the media is up is kept). `CallView` starts with Mute on, and turns the camera on once connected (the path `PARLEY_DEBUG_CAMERA_ON` used). The test call and `call:dev` join directly as before (unmuted, camera off).
+- **Verified** (debug build, private instance, `PARLEY_DEBUG_CAMERA=synthetic PARLEY_DEBUG_CALL_AUDIO=silence`, dev meeting only, alone, about 60 s): `prejoin:dev` shows the screen (camera off, mic on with the default mic; the meter stayed nearly empty in a quiet room); `prejoin:dev:join` showed the synthetic bars in the preview with the mic off, joined with `JoinOptions { muted: true, camera: true }`: the post-join `updateEndpointState {isMuted:true}` succeeded (no warning logged), our tile and list entry showed muted and the button read Unmute (both drawn from our local state), the camera came on after connecting, and the call left at 60 s (`call: left`).
+- **Not verified:** Cancel and the camera switch by real clicks (the code path is the same capture drop the call uses), the light of the real camera going out after Cancel, the dropdowns by click, the mic meter moving with real speech (not tried, to keep the mic test silent), and another client seeing us muted at join (we were alone; the server's roster value for our endpoint was not checked).
+- Build note: Xcode's Metal toolchain is missing on this Mac again (`cannot execute tool 'metal'`); this worktree reused the dev worktree's compiled gpui shaders (a copy of its `target/debug`).
 
 ## 2026-11-05: renamed to Parley (app, bundle, Keychain, folders, env vars)
 

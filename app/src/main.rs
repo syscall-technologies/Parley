@@ -7,6 +7,7 @@ mod chat_list;
 mod composer;
 mod emoji_picker;
 mod platform;
+mod prejoin;
 mod search;
 mod self_view;
 mod settings;

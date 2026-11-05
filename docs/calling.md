@@ -879,6 +879,12 @@ The target (well under 15 % for one remote 720p camera plus ours) is reached in 
 
 **Camera rates (measured against the bundle; capture d has no camera numbers: the official client encoded 0 frames alone):** the MP answers `profile-level-id=42C02A` (Constrained Baseline), and we encode Constrained Baseline, real-time, no frame reordering, low-latency rate control, keyframes only on PLI/FIR/`KeyFrame=1` (like the web client, which has no periodic keyframe), frame rate `max-fps`. The bitrate is now also capped by the web client's ladder for the size (`camera::bitrate_ceiling`: 720p 2.5 Mbit/s, 540p 1.125, 360p 575 kbit/s, 240p 500, 180p 175), under the MP's `max-br`; the ceiling went from 2 to 2.5 Mbit/s. In practice `max-br` decides (one 720p viewer: 1.1–1.8 Mbit/s).
 
+## 20. Pre-join screen and joining muted (2026-11-05)
+Code: `app/src/prejoin.rs`, `teams_media::audio::LevelMeter`, `Backend::start_call(…, muted, …)`.
+- Join opens the pre-join screen: camera preview (the call's capture, preview only, nothing encoded), mic switch + level meter (plain cpal, never "Microsoft Teams Audio"), the device dropdowns and audio processing switches (the saved settings). Its camera and mic close before the call opens its own.
+- **Joining muted:** the media's mute is set right after it starts (silence from the first frame), and the post-join `updateEndpointState` (§5) carries `state{isMuted:true}` instead of no state. Verified alone in the dev meeting: the request succeeds; whether other clients see us muted was not checked (no second client). The web client's own join-muted sequence was not looked up in the captures.
+- **Joining with the camera:** the usual camera-on (§17) once media is connected.
+
 ## How to refetch the bundles (tooling, gitignored)
 1. Read the current `runtime-<hash>.js` URL from `https://teams.cloud.microsoft/v2/` (unauthenticated GET).
 2. In it, `a.u = id => (a.un[id]||id) + "-" + a.uh[id] + ".js"`: `un` maps chunk ids to names (for example `432148:"calling-pluginless"`) and `uh` maps ids to hashes.

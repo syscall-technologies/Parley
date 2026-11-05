@@ -601,8 +601,10 @@ impl Backend {
     /// MP's answer. Updates arrive on `updates`; the call always ends with
     /// [`CallUpdate::Ended`], after our leave when we were in.
     /// `quality`: the screen sharing caps (Settings → Screen sharing); `camera`: the saved
-    /// camera (`None` = the system default). The camera starts off.
-    pub fn start_call(&self, target: CallTarget, audio: AudioConfig, quality: Quality, camera: Option<String>, updates: mpsc::UnboundedSender<CallUpdate>) -> CallHandle {
+    /// camera (`None` = the system default). The camera starts off; `muted`: join muted (the
+    /// pre-join screen's mic off), so no mic audio is ever sent before an unmute.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_call(&self, target: CallTarget, audio: AudioConfig, muted: bool, quality: Quality, camera: Option<String>, updates: mpsc::UnboundedSender<CallUpdate>) -> CallHandle {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let me = calling::Me {
@@ -625,7 +627,7 @@ impl Backend {
         let frames = video.clone();
         self.spawn(async move {
             let _done = done_tx;
-            let r = run_call(session, me, target, audio, quality, frames, webcam, cmd_rx, &updates).await;
+            let r = run_call(session, me, target, audio, muted, quality, frames, webcam, cmd_rx, &updates).await;
             *active.lock().unwrap() = None;
             let _ = updates.send(CallUpdate::Ended(r.err()));
         });
@@ -890,11 +892,13 @@ async fn send_requests(
 
 /// One call, start to end. Whatever happens in [`call_loop`] (error, server end, leave
 /// command, handle dropped), we leave if we joined, stop media and unregister.
+#[allow(clippy::too_many_arguments)]
 async fn run_call(
     session: Arc<Session>,
     me: calling::Me,
     target: CallTarget,
     audio: AudioConfig,
+    muted: bool,
     quality: Quality,
     video: Arc<teams_media::video::VideoFrames>,
     webcam: Webcam,
@@ -906,7 +910,7 @@ async fn run_call(
     let trouter_task = tokio::spawn(trouter::run_as(session.clone(), epid.clone(), &calling::TROUTER, tr_tx));
     let mut call = None;
     let mut running = None;
-    let r = call_loop(&session, me, target, audio, quality, video, &webcam, &mut cmds, &mut tr_rx, &mut call, &mut running, updates).await;
+    let r = call_loop(&session, me, target, audio, muted, quality, video, &webcam, &mut cmds, &mut tr_rx, &mut call, &mut running, updates).await;
     if let Some(c) = call.as_ref().filter(|c: &&calling::Call| c.conversation.is_some()) {
         match c.leave(&session).await {
             Ok(()) => log::info!("call: left"),
@@ -929,6 +933,7 @@ async fn call_loop(
     me: calling::Me,
     target: CallTarget,
     audio: AudioConfig,
+    mut muted: bool,
     #[allow(unused_variables)] quality: Quality,
     video: Arc<teams_media::video::VideoFrames>,
     webcam: &Webcam,
@@ -996,7 +1001,8 @@ async fn call_loop(
     loop {
         tokio::select! {
             cmd = cmds.recv() => match cmd {
-                Some(CallCmd::Mute(muted)) => {
+                Some(CallCmd::Mute(on)) => {
+                    muted = on;
                     if let Some(m) = running.as_ref() {
                         m.set_muted(muted);
                     }
@@ -1098,9 +1104,11 @@ async fn call_loop(
                         if let Some(m) = media.take() {
                             let answer = teams_media::msdp::parse_answer(&a.answer_sdp)?;
                             let tx = media_tx.clone();
-                            *running = Some(m.start(&answer, audio.take().unwrap_or_default(), move |ev| {
+                            let m = running.insert(m.start(&answer, audio.take().unwrap_or_default(), move |ev| {
                                 let _ = tx.send(ev);
                             })?);
+                            // Joining muted: silence from the first frame.
+                            m.set_muted(muted);
                             stream_ids = answer.media.iter().filter_map(|l| Some((l.mid.clone(), l.stream_id?))).collect();
                             let requests = wanted.as_ref().map(|(cams, share)| subs.update(cams, *share)).unwrap_or_default();
                             send_requests(session, c, running.as_ref(), &stream_ids, requests).await;
@@ -1134,8 +1142,8 @@ async fn call_loop(
             Some(ev) = media_rx.recv() => match ev {
                 teams_media::MediaEvent::Connected { .. } => {
                     let _ = updates.send(CallUpdate::Connected);
-                    // The post-join endpoint state, like the web client.
-                    if let Err(e) = c.update_endpoint_state(session, None).await {
+                    // The post-join endpoint state, like the web client; muted if we joined muted.
+                    if let Err(e) = c.update_endpoint_state(session, muted.then_some(true)).await {
                         log::warn!("call: endpoint state: {e}");
                     }
                 }

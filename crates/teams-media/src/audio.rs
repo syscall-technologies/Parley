@@ -105,13 +105,18 @@ enum Io {
 /// to new clients (2026-11-04), so it always gets the plain devices.
 const TEAMS_LOOPBACK: &str = "MSLoopbackDriverDevice";
 
+/// Whether a cpal device id is official Teams' virtual device ("Microsoft Teams Audio").
+pub fn is_teams_loopback(id: &str) -> bool {
+    id.contains(TEAMS_LOOPBACK)
+}
+
 fn io_for(config: &AudioConfig, echo_cancellation: bool) -> Io {
     let Source::Mic(mic) = &config.source else { return Io::Cpal };
     let speaker = match &config.sink {
         Sink::Speaker(id) => id.as_deref(),
         Sink::Discard => None,
     };
-    let loopback = [mic.as_deref(), speaker].into_iter().flatten().any(|id| id.contains(TEAMS_LOOPBACK));
+    let loopback = [mic.as_deref(), speaker].into_iter().flatten().any(is_teams_loopback);
     if echo_cancellation && cfg!(target_os = "macos") && !loopback { Io::Vpio } else { Io::Cpal }
 }
 
@@ -508,8 +513,36 @@ fn find(input: bool, id: Option<&str>) -> Result<cpal::Device, String> {
         .ok_or_else(|| "no device".to_string())
 }
 
+/// The pre-join screen's mic level: the mic alone on plain cpal, no processing, nothing sent.
+/// Never opens official Teams' virtual device. Dropping it closes the mic.
+pub struct LevelMeter {
+    queue: Queue,
+    _stream: cpal::Stream,
+}
+
+impl LevelMeter {
+    /// The mic by cpal id; `None` (or an id that is gone) is the system default.
+    pub fn open(id: Option<&str>) -> Result<Self, String> {
+        let device = find(true, id)?;
+        if device.id().is_ok_and(|d| is_teams_loopback(&d.to_string())) {
+            return Err("Microsoft Teams Audio is never opened here".into());
+        }
+        let (stream, queue, _) = open_input_device(device)?;
+        Ok(Self { queue, _stream: stream })
+    }
+
+    /// The RMS of what the mic gave since the last call (0 when nothing came).
+    pub fn level(&self) -> f32 {
+        let samples: Vec<f32> = self.queue.lock().unwrap().drain(..).collect();
+        rms(&samples)
+    }
+}
+
 fn open_input(id: Option<&str>) -> Result<(cpal::Stream, Queue, u32), String> {
-    let device = find(true, id)?;
+    open_input_device(find(true, id)?)
+}
+
+fn open_input_device(device: cpal::Device) -> Result<(cpal::Stream, Queue, u32), String> {
     let config: cpal::StreamConfig = device.default_input_config().map_err(|e| e.to_string())?.into();
     let (rate, channels) = (config.sample_rate, config.channels as usize);
     let queue: Queue = Arc::default();
@@ -590,6 +623,9 @@ mod tests {
         let loopback = Some("coreaudio:MSLoopbackDriverDevice_UID");
         assert_eq!(io_for(&config(mic(loopback), speaker(None)), true), Io::Cpal);
         assert_eq!(io_for(&config(mic(None), speaker(loopback)), true), Io::Cpal);
+        // The pre-join level meter refuses it too.
+        assert!(is_teams_loopback(loopback.unwrap()));
+        assert!(!is_teams_loopback("coreaudio:BuiltInMicrophoneDevice"));
     }
 
     #[test]
