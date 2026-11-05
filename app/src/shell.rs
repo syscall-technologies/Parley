@@ -615,19 +615,32 @@ impl Shell {
                 }
             } else if let Some(what) = target.strip_prefix("call:") {
                 // `call:echo` (test call) or `call:dev` (the dev meeting); left after 60 s,
-                // so a killed screenshot instance never leaves a call behind.
-                if what == "dev" {
-                    self.join_dev_meeting(crate::call::DEV_MEETING_TITLE.into(), "MSTEAMS_DEBUG_OPEN=call:dev", cx);
-                } else {
-                    self.start_call(CallTarget::EchoTest, "Test call".into(), cx);
-                }
+                // so a killed screenshot instance never leaves a call behind. `call:dev:<n>`:
+                // n calls in a row, each after 90 s idle (memory checks across calls in one process).
+                let (what, cycles) = what.split_once(':').map_or((what, 1), |(w, n)| (w, n.parse().unwrap_or(1).clamp(1, 5)));
+                let what = what.to_string();
                 cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(Duration::from_secs(60)).await;
-                    let _ = this.update(cx, |shell, cx| {
-                        if let Some(c) = &shell.call {
-                            c.update(cx, |c, _| c.leave_blocking());
+                    for _ in 0..cycles {
+                        if cycles > 1 {
+                            cx.background_executor().timer(Duration::from_secs(90)).await;
                         }
-                    });
+                        let joined = this.update(cx, |shell, cx| {
+                            if what == "dev" {
+                                shell.join_dev_meeting(crate::call::DEV_MEETING_TITLE.into(), "MSTEAMS_DEBUG_OPEN=call:dev", cx);
+                            } else {
+                                shell.start_call(CallTarget::EchoTest, "Test call".into(), cx);
+                            }
+                        });
+                        if joined.is_err() {
+                            break;
+                        }
+                        cx.background_executor().timer(Duration::from_secs(60)).await;
+                        let _ = this.update(cx, |shell, cx| {
+                            if let Some(c) = &shell.call {
+                                c.update(cx, |c, _| c.leave_blocking());
+                            }
+                        });
+                    }
                 })
                 .detach();
             } else if let Some(q) = target.strip_prefix("jump:") {

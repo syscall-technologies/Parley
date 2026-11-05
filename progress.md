@@ -43,7 +43,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
 - **Startup:** a pulsing splash until the first chat list is ready (with a timeout fallback).
 - **Security and robustness:** auth tokens only go to real AMS hosts over https; message links open only http/https/mailto; token expiry survives sleep; a revoked sign-in shows the login screen; HTTP and websocket timeouts.
 - **Settings:** Show hidden chats, Desktop notifications, Mentions/1:1 only, Resource bar, Theme (System, Light, Dark).
-- **Resources:** about 90–130 MB RAM and about 2–3 % idle CPU (release), against about 1.6 GB and 50 %+ for official Teams on the same Mac. A proper benchmark is still to do (M7).
+- **Resources:** about 90–130 MB RAM (footprint, which the status bar shows since 2026-11-05) and about 2–3 % idle CPU (release), against about 1.6 GB and 50 %+ for official Teams on the same Mac. A proper benchmark is still to do (M7).
 
 ### How to run
 - App: `cargo run -p msteams --release`, or `scripts/bundle-macos.sh release && open target/release/msteams.app` (the bundle is needed for notifications).
@@ -119,6 +119,33 @@ These are listed in `plan.md` under "Deferred checks":
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-05: honest RAM in the status bar (footprint, not RSS); memory after a call, round 2
+
+**Why:** Boss's status bar showed RAM 269 MB (peak 284) after a call. Measured read-only at the same time: RSS 270 MB, phys_footprint 167 MB (73 MB IOSurface in 20 regions, 11 MB IOAccelerator). Idle footprint was about 121 MB in the previous round.
+
+**Code:**
+- `stats`: the status bar's RAM and peak are now `phys_footprint` (`proc_pid_rusage` `RUSAGE_INFO_V2`, one syscall per 2 s sample), the number Activity Monitor's "Memory" column shows. RSS also counts the shared framework pages a call maps in (VideoToolbox, AVFoundation, CoreAudio, Metal), which stay resident. macOS only (`libc` is now a macOS dependency of `app`). Other platforms keep sysinfo's RSS; on Linux, PSS or RssAnon from `/proc/self/smaps_rollup` would be the honest number (M14). Test `footprint_counts_dirty_memory`: writing 64 MB raises the footprint by at least 60 MB.
+- Dev aid `MSTEAMS_DEBUG_OPEN=call:dev:<n>` (n ≤ 5): n dev-meeting calls in one process, each after 90 s idle, each left after 60 s. `call:dev` is unchanged.
+
+**Measured** (private debug instance, window 2560×1682 px, dev meeting, alone: synthetic camera on in the app, and the probe sharing the synthetic window from a second endpoint of ours, `probe call meetnow 45 --share synthetic`; all 3 + 3 calls left cleanly; `footprint -v`, `vmmap`, `heap`):
+
+| | footprint | RSS | IOSurface regions |
+|---|---|---|---|
+| idle before the first call (settled, 50–90 s) | 90–93 MB | 163 MB | 2 drawables dirty + 1 clean |
+| during (camera + received share), calls 1/2/3 | 126 / 123 / 122 MB | 178–180 MB | 22 |
+| 25 s after leave, calls 1/2/3 | 117 / 114 / 113 MB | 176–178 MB | 18 |
+
+- **No per-call growth:** after-leave footprint 117 → 114 → 113 MB and 18 IOSurface regions after each call. The leftover self-view surfaces get new IDs each call, so they are replaced, not piling up.
+- **What stays after leave (+20–24 MB), all inside gpui's Metal renderer (`gpui-pre-apple` 0.3.10), not our media code:**
+  1. The window's third `CAMetalLayer` drawable (`maximumDrawableCount` 3; 2560×1682 BGRA = 16.8 MB here). Before the call it was clean (purgeable). The call's 30 fps redraws make it dirty, and it stays dirty.
+  2. The last three self-preview IOSurfaces (1280×720 `420f`, 4 MB; about 9 MB with a real 1080p camera), held only by gpui's `CVMetalTextureCache`, which gpui never flushes (`CVMetalTextureCacheFlush`). `heap` after leave: 3 `CVPixelBufferBacking`, 0 `CVPixelBuffer`, 0 `CVMetalTexture`. Our pools, the capture and the VideoToolbox sessions are gone. The received share's buffers are freed: the camera kept drawing after the share ended, and that ages them out of the cache.
+  3. About 3 MB of Malloc Small.
+- **Cross-check:** in one run the private window was occluded (not drawn), so the stage never subscribed to the share. With no drawing, the footprint went straight back to idle after leave (90 → 88–99 MB, 0 CoreVideo surfaces). The leftovers come from drawing, not from teardown.
+- **Boss's 73 MB of IOSurface** fits three drawables at his window size (a large Retina window is about 20–24 MB each) plus the preview surfaces of a 1080p camera. That is normal for the window, not a leak.
+- **Decision (Boss, option C):** gpui is not patched or vendored. Known upstream item: `MetalRenderer::draw` should call `CVMetalTextureCacheFlush` (frees item 2), and could drop to 2 drawables when idle (item 1). Both are in `gpui-pre-apple`'s `metal_renderer.rs`.
+
+**Not verified:** a release build and Boss's real camera (the numbers above are debug + synthetic camera, with the join backtrace switched off locally for the measurement). The gpui flush fix was not measured: a patched build was made out of tree, then dropped after the decision. This Mac lost Xcode's Metal toolchain (`xcodebuild -showComponent MetalToolchain`: uninstalled), so a fresh `target/` can't compile gpui's shaders; this worktree built from an APFS clone of `dev`'s `target/debug`. `cargo test --workspace` and `cargo build -p msteams` pass with no new warnings.
 
 ## 2026-11-04: video CPU (no polling in the media loop, one redraw tick), moving shares 10/10, camera bitrate ladder
 
