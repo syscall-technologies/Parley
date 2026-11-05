@@ -366,6 +366,9 @@ impl Backend {
         self.spawn(async move {
             let bytes = ams::fetch(&session, &url).await.map_err(|e| e.to_string())?;
             let format = sniff_format(&bytes).ok_or("not an image")?;
+            if !within_decode_budget(&bytes) {
+                return Err("image too large".into());
+            }
             Ok(Image::from_bytes(format, bytes))
         })
     }
@@ -375,12 +378,14 @@ impl Backend {
         let session = self.session.clone();
         self.spawn(async move {
             let bytes = ams::fetch(&session, &url).await.map_err(|e| e.to_string())?;
+            let format = sniff_format(&bytes).ok_or("not an image")?;
+            let name = image_file_name(&name, format);
             let dir = dirs::download_dir().ok_or("no Downloads folder")?;
             let path = (0..)
                 .map(|n| dir.join(numbered_name(&name, n)))
                 .find(|p| !p.exists())
                 .expect("unbounded range");
-            std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            write_quarantined(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
             Ok(path)
         })
     }
@@ -1568,20 +1573,20 @@ impl ImageCache {
                 let bytes = if ams::is_ams_url(&url) {
                     ams::fetch(&this.session, &url).await
                 } else {
-                    ams::fetch_public(this.session.http(), &url, MAX_IMAGE_BYTES).await
+                    ams::fetch_public(&url, MAX_IMAGE_BYTES).await
                 };
                 let bytes = match (bytes, max_px) {
                     (Ok(b), Some(max)) => Ok(tokio::task::spawn_blocking(move || downscale(b, max)).await.unwrap_or_default()),
                     (bytes, _) => bytes,
                 };
                 let mut images = this.images.lock().unwrap();
-                match bytes.map(|b| (sniff_format(&b), b)) {
+                match bytes.map(|b| (decodable(&b), b)) {
                     Ok((Some(format), bytes)) => {
                         let size = bytes.len();
                         images.ready(&key, Arc::new(Image::from_bytes(format, bytes)), size);
                         let _ = this.ready.send(());
                     }
-                    // Not an image format we can show: don't download it again.
+                    // Not an image format we can show (or too big once decoded): don't download it again.
                     Ok((None, _)) => images.missing(&key),
                     Err(e) => {
                         log::warn!("image download failed: {e}");
@@ -1594,19 +1599,111 @@ impl ImageCache {
     }
 }
 
-/// An image larger than `max` px on a side, as a PNG that fits; others (and ones we can't
-/// decode) unchanged. A downscaled GIF keeps only its first frame.
+/// An image larger than `max` px on a side, as a PNG that fits; others unchanged. One we
+/// can't decode becomes empty (not shown): passing it on would let gpui decode it unbounded.
+/// A downscaled GIF keeps only its first frame.
 fn downscale(bytes: Vec<u8>, max: u32) -> Vec<u8> {
     let fits = imagesize::blob_size(&bytes).is_ok_and(|s| s.width <= max as usize && s.height <= max as usize);
     if fits {
         return bytes;
     }
-    let Ok(img) = image::load_from_memory(&bytes) else { return bytes };
+    let Ok(img) = image::load_from_memory(&bytes) else { return Vec::new() };
     let mut out = std::io::Cursor::new(Vec::new());
     match img.thumbnail(max, max).write_to(&mut out, image::ImageFormat::Png) {
         Ok(()) => out.into_inner(),
-        Err(_) => bytes,
+        Err(_) => Vec::new(),
     }
+}
+
+/// Decoded pixels (all frames) we let gpui allocate for one image: ~200 MB of RGBA,
+/// room for a 48 MP photo. gpui decodes GIFs with no limits and keeps every frame
+/// at full canvas size, so a few hundred bytes could otherwise ask for gigabytes.
+const MAX_DECODED_PIXELS: u64 = 50_000_000;
+
+/// The format of `bytes` if it's an image we can show without blowing the decode budget.
+fn decodable(bytes: &[u8]) -> Option<ImageFormat> {
+    sniff_format(bytes).filter(|_| within_decode_budget(bytes))
+}
+
+fn within_decode_budget(bytes: &[u8]) -> bool {
+    let Ok(size) = imagesize::blob_size(bytes) else { return false };
+    let canvas = size.width as u64 * size.height as u64;
+    let pixels = if bytes.starts_with(b"GIF") { gif_frame_pixels(bytes, canvas) } else { canvas };
+    pixels <= MAX_DECODED_PIXELS
+}
+
+/// Sum over a GIF's frames of the pixels the decoder allocates for each (at least the
+/// canvas), by walking the block structure without decoding anything.
+fn gif_frame_pixels(b: &[u8], canvas: u64) -> u64 {
+    let table = |packed: u8| if packed & 0x80 != 0 { 3 << ((packed & 7) + 1) } else { 0 };
+    let skip_sub_blocks = |mut i: usize| {
+        while let Some(&len) = b.get(i) {
+            i += 1 + len as usize;
+            if len == 0 {
+                break;
+            }
+        }
+        i
+    };
+    let Some(&packed) = b.get(10) else { return u64::MAX };
+    let (mut i, mut total) = (13 + table(packed), 0u64);
+    while let Some(&block) = b.get(i) {
+        match block {
+            0x21 => i = skip_sub_blocks(i + 2),
+            0x2c => {
+                let Some(d) = b.get(i + 1..i + 10) else { break };
+                let frame = u16::from_le_bytes([d[4], d[5]]) as u64 * u16::from_le_bytes([d[6], d[7]]) as u64;
+                total = total.saturating_add(frame.max(canvas));
+                i = skip_sub_blocks(i + 11 + table(d[8]));
+            }
+            _ => break,
+        }
+    }
+    total
+}
+
+/// `name` with control and bidi-override characters removed (they can disguise the real
+/// extension) and an extension matching the image's actual `format`.
+fn image_file_name(name: &str, format: ImageFormat) -> String {
+    let exts: &[&str] = match format {
+        ImageFormat::Png => &["png"],
+        ImageFormat::Jpeg => &["jpg", "jpeg"],
+        ImageFormat::Gif => &["gif"],
+        ImageFormat::Webp => &["webp"],
+        ImageFormat::Bmp => &["bmp"],
+        _ => &["img"],
+    };
+    let name: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .collect();
+    match name.rsplit_once('.') {
+        Some((_, ext)) if exts.contains(&ext.to_ascii_lowercase().as_str()) => name,
+        Some((stem, _)) => format!("{stem}.{}", exts[0]),
+        None => format!("{name}.{}", exts[0]),
+    }
+}
+
+/// Writes a downloaded file with `com.apple.quarantine` set, as browsers do, so Gatekeeper
+/// still vets it when opened (we're not sandboxed, so macOS doesn't add it for us).
+fn write_quarantined(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, bytes)?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let value = format!("0081;{secs:08x};Parley;");
+        let set = unsafe {
+            libc::setxattr(c_path.as_ptr(), c"com.apple.quarantine".as_ptr(), value.as_ptr().cast(), value.len(), 0, 0)
+        };
+        if set != 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = std::fs::remove_file(path);
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 /// `name` for n = 0, then `stem (n).ext` like Finder and browsers. Path separators in a
@@ -1677,7 +1774,7 @@ impl AvatarCache {
         match &cached {
             Some((_, bytes)) if bytes.is_empty() && fresh => images.missing(mri),
             Some((_, bytes)) => {
-                if let Some(format) = sniff_format(bytes) {
+                if let Some(format) = decodable(bytes) {
                     images.ready(mri, Arc::new(Image::from_bytes(format, bytes.clone())), bytes.len());
                 }
             }
@@ -1695,7 +1792,7 @@ impl AvatarCache {
                         if let Some(p) = this.path(&mri) {
                             let _ = std::fs::write(p, &bytes);
                         }
-                        match sniff_format(&bytes) {
+                        match decodable(&bytes) {
                             Some(format) => {
                                 let size = bytes.len();
                                 images.ready(&mri, Arc::new(Image::from_bytes(format, bytes)), size);
@@ -1731,7 +1828,72 @@ mod tests {
         assert_eq!(downscale(small.clone(), 100), small);
         let size = imagesize::blob_size(&downscale(png(1000, 250), 100)).unwrap();
         assert_eq!((size.width, size.height), (100, 25));
-        assert_eq!(downscale(b"not an image".to_vec(), 100), b"not an image");
+        assert!(downscale(b"not an image".to_vec(), 100).is_empty());
+    }
+
+    /// GIF89a with an 8000×8000 logical screen and `frames` 1×1 frames (see audit #2).
+    fn bomb_gif(frames: usize) -> Vec<u8> {
+        let mut g = b"GIF89a".to_vec();
+        g.extend([0x40, 0x1f, 0x40, 0x1f, 0x00, 0, 0]); // 8000×8000, no global table
+        for _ in 0..frames {
+            g.extend([0x21, 0xf9, 4, 0x04, 0, 0, 0, 0]); // GCE: disposal keep
+            g.extend([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0x80, 0, 0, 0, 0xff, 0xff, 0xff]); // 1×1 + 2-colour table
+            g.extend([2, 2, 0x44, 0x01, 0]); // LZW data
+        }
+        g.push(0x3b);
+        g
+    }
+
+    #[test]
+    fn gif_bombs_exceed_decode_budget() {
+        assert_eq!(gif_frame_pixels(&bomb_gif(8), 64_000_000), 8 * 64_000_000);
+        let size = imagesize::blob_size(&bomb_gif(1)).unwrap();
+        assert_eq!((size.width, size.height), (8000, 8000));
+        assert!(!within_decode_budget(&bomb_gif(1)));
+        assert!(!within_decode_budget(&bomb_gif(8)));
+        // A real animated GIF stays within budget.
+        let mut gif = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
+            let frame = || image::Frame::new(image::RgbaImage::new(480, 270));
+            enc.encode_frames([frame(), frame(), frame()]).unwrap();
+        }
+        assert_eq!(gif_frame_pixels(&gif, 480 * 270), 3 * 480 * 270);
+        assert!(within_decode_budget(&gif));
+        assert!(!within_decode_budget(b"not an image"));
+    }
+
+    #[test]
+    fn decodable_rejects_bombs_and_keeps_small_images() {
+        assert_eq!(decodable(&bomb_gif(1)), None);
+        assert_eq!(decodable(PLACEHOLDER_PNG), Some(ImageFormat::Png));
+    }
+
+    #[test]
+    fn saved_images_get_an_image_extension_and_no_bidi() {
+        assert_eq!(image_file_name("photo.png", ImageFormat::Png), "photo.png");
+        assert_eq!(image_file_name("photo.JPEG", ImageFormat::Jpeg), "photo.JPEG");
+        assert_eq!(image_file_name("photo.zip", ImageFormat::Png), "photo.png");
+        assert_eq!(image_file_name("run.terminal", ImageFormat::Gif), "run.gif");
+        assert_eq!(image_file_name("README", ImageFormat::Webp), "README.webp");
+        assert_eq!(image_file_name("evil\u{202e}gnp.zip", ImageFormat::Png), "evilgnp.png");
+        assert_eq!(image_file_name("a\nb.png", ImageFormat::Png), "ab.png");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn saved_images_are_quarantined() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::env::temp_dir().join(format!("parley-quarantine-{}.png", std::process::id()));
+        write_quarantined(&path, PLACEHOLDER_PNG).unwrap();
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut buf = [0u8; 128];
+        let n = unsafe {
+            libc::getxattr(c_path.as_ptr(), c"com.apple.quarantine".as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0)
+        };
+        let _ = std::fs::remove_file(&path);
+        assert!(n > 0, "no quarantine xattr");
+        assert!(std::str::from_utf8(&buf[..n as usize]).unwrap().ends_with(";Parley;"));
     }
 
     /// Quit with a call: Leave is sent, and we go on as soon as the call task is done.

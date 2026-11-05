@@ -66,7 +66,7 @@ pub fn meeting_join(conv: &str, join_url: Option<&str>, dev_thread: Option<&str>
     if dev_thread == Some(conv) {
         return Some(MeetingJoin::InApp);
     }
-    join_url.filter(|u| !u.is_empty()).map(|u| MeetingJoin::Browser(u.to_string()))
+    join_url.filter(|u| teams_core::richtext::is_safe_link(u)).map(|u| MeetingJoin::Browser(u.to_string()))
 }
 
 /// How a Join button was pressed, for the join log; `None` for a press we don't take: a mouse
@@ -882,6 +882,7 @@ mod tests {
             Some(MeetingJoin::Browser("https://teams.microsoft.com/l/meetup-join/x".into()))
         );
         assert_eq!(meeting_join("19:meeting_other@thread.v2", Some(""), dev), None, "no join link");
+        assert_eq!(meeting_join("19:meeting_other@thread.v2", Some("file:///System/Applications/Calculator.app"), dev), None, "unsafe scheme");
         assert_eq!(meeting_join("19:meeting_other@thread.v2", None, None), None);
         assert_eq!(meeting_join("19:abc@thread.v2", Some("https://x"), dev), None, "group chat");
     }

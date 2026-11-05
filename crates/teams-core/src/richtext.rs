@@ -119,7 +119,9 @@ pub fn attachments(m: &Message) -> Vec<Attachment> {
             let name = f.get("fileName").or_else(|| f.get("title"))?.as_str()?.to_string();
             let url = f.get("objectUrl").or_else(|| f.get("baseUrl"))?.as_str()?.to_string();
             let share = f.pointer("/fileInfo/shareUrl").and_then(|u| u.as_str()).filter(|u| u.starts_with("https://"));
-            Some(Attachment { image: image_preview(f, &name, share.unwrap_or(&url)), name, url })
+            // `objectUrl` is opened by "Open in browser": never hand a file:// or app scheme to the OS.
+            let file_url = share.unwrap_or(if is_safe_link(&url) { &url } else { "" });
+            Some(Attachment { image: image_preview(f, &name, file_url), name, url })
         })
         .collect()
 }
@@ -417,6 +419,20 @@ mod tests {
         m.properties = serde_json::json!({ "files": files.to_string() });
         let urls: Vec<_> = attachments(&m).into_iter().filter_map(|a| a.image).map(|i| i.file_url).collect();
         assert_eq!(urls, ["https://x.sharepoint.com/a.png", "https://x.sharepoint.com/b.png"]);
+    }
+
+    #[test]
+    fn image_file_url_never_unsafe_scheme() {
+        let mut m = msg("RichText/Html", "");
+        let preview = serde_json::json!({"previewUrl": "https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-x/views/imgo"});
+        let files = serde_json::json!([
+            {"fileName": "a.png", "objectUrl": "file:///System/Applications/Calculator.app", "filePreview": preview},
+            {"fileName": "b.png", "objectUrl": "x-apple.systempreferences:com.apple.preference.security", "filePreview": preview},
+            {"fileName": "c.png", "baseUrl": "smb://x.invalid/s", "filePreview": preview}
+        ]);
+        m.properties = serde_json::json!({ "files": files.to_string() });
+        let urls: Vec<_> = attachments(&m).into_iter().filter_map(|a| a.image).map(|i| i.file_url).collect();
+        assert_eq!(urls, ["", "", ""]);
     }
 
     #[test]

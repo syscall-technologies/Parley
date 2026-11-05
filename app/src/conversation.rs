@@ -1186,7 +1186,11 @@ impl ConversationView {
                             .icon(icon)
                             .disabled(true)
                         };
-                        menu.item(PopupMenuItem::new("Open in browser").icon(Lucide::Globe).on_click(move |_, _, cx| cx.open_url(&u1)))
+                        menu.item(PopupMenuItem::new("Open in browser").icon(Lucide::Globe).on_click(move |_, _, cx| {
+                            if richtext::is_safe_link(&u1) {
+                                cx.open_url(&u1);
+                            }
+                        }))
                             .item(PopupMenuItem::new("Download").icon(Lucide::Download).on_click(move |_, _, cx| {
                                 if let Some(v) = v1.upgrade() {
                                     v.update(cx, |v, cx| v.download_image(u2.clone(), name.clone(), cx));
@@ -1852,7 +1856,11 @@ impl Render for ConversationView {
                     }
                     MeetingJoin::Browser(url) => button
                         .tooltip("In-app join for other meetings comes with video in")
-                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                        .on_click(move |_, _, cx| {
+                            if richtext::is_safe_link(&url) {
+                                cx.open_url(&url);
+                            }
+                        }),
                 };
                 div().ml_auto().flex_none().child(button)
             }));
