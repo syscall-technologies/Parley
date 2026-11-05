@@ -903,6 +903,17 @@ Code: `app/src/prejoin.rs`, `teams_media::audio::LevelMeter`, `Backend::start_ca
 - **Joining muted:** the media's mute is set right after it starts (silence from the first frame), and the post-join `updateEndpointState` (§5) carries `state{isMuted:true}` instead of no state. Verified alone in the dev meeting: the request succeeds; whether other clients see us muted was not checked (no second client). The web client's own join-muted sequence was not looked up in the captures.
 - **Joining with the camera:** the usual camera-on (§17) once media is connected.
 
+## 22. Raise hand, reactions, meeting chat in the call (2026-11-05)
+Code: `calling` (`raise_hand_body`, `remove_state_body`, `reaction_body`, `Participant::hand`, `parse_reactions`, `CallEvent::Reactions`, `Call::{raise_hand, lower_hand, react}`), `app/src/call/hands.rs`, `app/src/call/chat.rs`, `probe call meetnow --hand-react`.
+
+**On the wire** (bodies from capture a, incoming shapes from the capture d netlog's Trouter frames; confirmed live by our probe and the app):
+- Raise / lower: `publishState` / `removeState` (§5f). The state is the **user's**: `rosterUpdate` carries `publishedStates` on the participant, beside `endpoints`, so a hand raised from any of our devices is on our tile. Live: two of our endpoints raised (two stateIds), one `removeState` cleared the user's hand, so a user has one hand.
+- `typeRank` (capture d 33233, capture a 35845, live 5476) grows with raising time; the app lists hands by it ("N raised hands", People panel).
+- Reactions: `sendMessage` type `Reaction` with `scope:"all"`; `receiveMessage` echoes to every endpoint, the sender's too (we drop the echo of our own endpoint and float ours at once). Names in Teams' menu: `like`, `heart`, `applause`, `laugh`, `surprised` (the same names as message reactions; only `applause` is in a capture, the others were accepted, 202, and echoed live).
+- The meeting chat is the meeting's `19:meeting_…@thread.v2` thread (`MeetingRef.thread_id`, the same as `groupChat.threadId`): the side panel is the normal conversation view (chatsvc send), nothing call-specific.
+
+**Live check** (dev meeting, private debug instance + `probe call meetnow 20 --hand-react` as a second endpoint of our user, < 1 min each, both left): the app's Raise lights "Lower", puts ✋ on our tile, the roster and "1 raised hand: You"; the probe's raise shows the same (it is our user's hand); the probe's like/heart float up its "(other device)" tile; our Like floats up our tile; Chat opens the meeting thread beside the stage with its composer.
+
 ## How to refetch the bundles (tooling, gitignored)
 1. Read the current `runtime-<hash>.js` URL from `https://teams.cloud.microsoft/v2/` (unauthenticated GET).
 2. In it, `a.u = id => (a.un[id]||id) + "-" + a.uh[id] + ".js"`: `un` maps chunk ids to names (for example `432148:"calling-pluginless"`) and `uh` maps ids to hashes.

@@ -35,6 +35,8 @@
 //!     probe call meetnow [secs] --watch        also receive video (§16): subscribe to every other endpoint's
 //!                                 camera and share, print decode counters; PROBE_VIDEO_DUMP=<dir> saves the
 //!                                 last frame of each line as a luma PGM every 10 s and at the end (combine with --share)
+//!     probe call meetnow [secs] --hand-react   also raise hand (4 s), react like (7 s) and heart (9 s), lower
+//!                                 hand (14 s): a second endpoint for the app's hands and reactions
 //!     probe call echo [secs] [--audio|--tone]      echo test call, hang up after secs (default 30, max 120)
 //!     probe share-bench <display|title> [secs] [--bitrate bps] [--ramp] [--dump file.h264] [--res ..] [--fps ..]
 //!                                 capture + encode + packetize locally, no network (M12 CPU/energy
@@ -223,6 +225,7 @@ fn main() {
             }
             let camera = args.iter().position(|a| a == "--camera").map(|i| args.get(i + 1).and_then(|n| n.parse().ok()).unwrap_or(1u64).clamp(1, 5));
             WATCH.store(args.iter().any(|a| a == "--watch"), std::sync::atomic::Ordering::Relaxed);
+            HAND_REACT.store(args.iter().any(|a| a == "--hand-react"), std::sync::atomic::Ordering::Relaxed);
             rt.block_on(call(&args[1], secs, audio, share.map(|s| (s, share_quality(&args), share_count(&args))), camera.unwrap_or(0)))
         }
         Some("call") if args.get(1).is_some_and(|a| a == "dev-meeting-restore") => {
@@ -618,6 +621,8 @@ async fn presence_cmd(set: Option<&str>) -> Result<()> {
 /// sequence with timings. Always leaves, also on errors, Ctrl-C and timeout.
 /// `call … --watch`: receive other endpoints' video.
 static WATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `call … --hand-react`: raise hand, two reactions, lower hand.
+static HAND_REACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 async fn call(kind: &str, secs: u64, audio: teams_media::audio::AudioConfig, share: Option<(String, teams_media::share::Quality, u64)>, camera: u64) -> Result<()> {
     use std::sync::Arc;
@@ -798,6 +803,7 @@ async fn in_call(
     let toggle_mute = audio == teams_media::audio::AudioConfig::default() && share.is_none() && camera == 0;
     let mut sharing = false;
     let mut camera_on = false;
+    let (mut hand, mut hand_step) = (None::<String>, 0u32);
     use std::time::Duration;
     use teams_core::calling::CallEvent;
 
@@ -940,6 +946,38 @@ async fn in_call(
                             Ok(()) => log("camera off: POST updateMediaDescriptions (mid 1 recvonly) -> ok".into()),
                             Err(e) => log(format!("camera off failed: {e}")),
                         }
+                    }
+                }
+                // --hand-react: hand up at 4 s, like at 7 s, heart at 9 s, hand down at 14 s.
+                if HAND_REACT.load(std::sync::atomic::Ordering::Relaxed) {
+                    let due = matches!((hand_step, after), (0, 4..) | (1, 7..) | (2, 9..) | (3, 14..));
+                    if due {
+                        hand_step += 1;
+                    }
+                    match hand_step {
+                        1 if due => match call.raise_hand(session).await {
+                            Ok(id) => {
+                                log(format!("POST publishState (raiseHands) -> stateId {id}"));
+                                hand = Some(id);
+                            }
+                            Err(e) => log(format!("raise hand failed: {e}")),
+                        },
+                        2 | 3 if due => {
+                            let name = if hand_step == 2 { "like" } else { "heart" };
+                            match call.react(session, name).await {
+                                Ok(()) => log(format!("POST sendMessage (Reaction {name}) -> ok")),
+                                Err(e) => log(format!("reaction failed: {e}")),
+                            }
+                        }
+                        4 if due => {
+                            if let Some(id) = hand.take() {
+                                match call.lower_hand(session, &id).await {
+                                    Ok(()) => log("POST removeState (lower hand) -> ok".into()),
+                                    Err(e) => log(format!("lower hand failed: {e}")),
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 // Post-join state, mute, unmute, one keepalive: like the web client, compressed.
@@ -1403,7 +1441,8 @@ fn print_trouter_event(call: &mut teams_core::calling::Call, at: f32, ev: teams_
                             e.muted.map(|m| if m { ", muted" } else { ", unmuted" }).unwrap_or(""))
                     })
                     .collect();
-                log(format!("     {} [{}] state={} endpoints: {}", p.name, p.mri, p.state, eps.join("; ")));
+                let hand = p.hand.as_ref().map(|h| format!(" hand raised (rank {})", h.rank)).unwrap_or_default();
+                log(format!("     {} [{}] state={}{hand} endpoints: {}", p.name, p.mri, p.state, eps.join("; ")));
             }
             // Our endpoint's streams: what others see of our camera and share (sourceId, direction).
             let ours = push.body.pointer(&format!("/participants/{}/endpoints/{}/call/mediaStreams", call.me.mri, call.me.endpoint_id));
@@ -1413,6 +1452,11 @@ fn print_trouter_event(call: &mut teams_core::calling::Call, at: f32, ev: teams_
             }
         }
         CallEvent::ConversationUpdate(c) => log(format!("<= conversationUpdate ({}, {} links)", c.conversation_type, c.links.len())),
+        CallEvent::Reactions(rs) => {
+            for r in rs {
+                log(format!("<= reaction {} from {} ({}{})", r.name, r.mri, &r.endpoint_id[..8.min(r.endpoint_id.len())], if r.endpoint_id == call.me.endpoint_id { ", us" } else { "" }));
+            }
+        }
         CallEvent::Ended { code, sub_code, phrase } => log(format!("<= end: code {code}/{sub_code} {phrase}")),
         CallEvent::Admitted(r) => log(format!("<= admit: {r:?}")),
         CallEvent::Other(kind) => log(format!("<= {kind}")),

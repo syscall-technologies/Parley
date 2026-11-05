@@ -403,9 +403,17 @@ impl Shell {
             Ok("silence") => audio = AudioConfig { source: Source::Silence, sink: Sink::Discard, processing },
             _ => {}
         }
+        // A meeting's chat, for the in-call Chat panel.
+        let chat = match &target {
+            CallTarget::Meeting(m) => Some((m.thread_id.clone(), self.members(&m.thread_id))),
+            _ => None,
+        };
         let (tx, rx) = mpsc::unbounded_channel();
         let handle = backend.start_call(target, audio, join.muted, self.settings.share_quality(), self.settings.camera_device.clone(), tx);
         let view = cx.new(|cx| CallView::new(backend, handle, rx, title, join, cx));
+        if let Some((thread, members)) = chat {
+            view.update(cx, |call, _| call.set_chat(thread, members));
+        }
         cx.subscribe(&view, |shell, _, _: &CallClosed, cx| {
             shell.call = None;
             shell.call_visible = false;
@@ -469,6 +477,9 @@ impl Shell {
 
     fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
         self.window_active = active;
+        if let Some(call) = self.call.clone() {
+            call.update(cx, |call, cx| call.set_window_active(active, cx));
+        }
         let Some(view) = self.conversation.clone() else { return };
         view.update(cx, |view, _| view.set_window_active(active));
         // Back in front: the open chat is being read again.
@@ -1512,6 +1523,9 @@ impl Shell {
                 }
             }
             UiEvent::Message { conv, message, new } => {
+                if let Some(call) = self.call.clone() {
+                    call.update(cx, |call, cx| call.chat_message(&conv, &message, new, cx));
+                }
                 let open = self.conversation.as_ref().filter(|c| c.read(cx).conv() == conv).cloned();
                 if let Some(view) = &open {
                     view.update(cx, |view, cx| view.reload(cx));

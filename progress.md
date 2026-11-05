@@ -122,6 +122,14 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-05: merged dev (lobby, pre-join, cards) into the in-call work
+
+**What:** `git merge dev` into the raise hand / reactions / meeting chat branch. Both sides kept: `CallCmd::{Hand, React, Admit}`, `CallUpdate::{HandFailed, Reaction, Lobby, AdmitError}`, `CallEvent::{Reactions, Admitted}` and dev's `Ended { sub_code }` with `end_reason`. The call screen has the lobby banner over the stage, the lobby waiting screen instead of the stage, and the People/Chat side panel (the People panel shows the lobby section and the raised hands). The lobby banner's View now also opens People (it no longer only hides the banner). The meeting chat's thread is now set in `Shell::start_call` for any meeting target, because the pre-join screen starts the call later. `docs/calling.md`: lobby §20, pre-join §21, raise hand / reactions / chat §22 (references updated).
+
+**Verified:** `cargo test --workspace` and `cargo build -p parley` pass with no new warnings. Live, private debug instance, dev meeting, alone, under 1 minute per join (4 joins: one ran to the 60 s auto-leave and was then killed, three left on SIGTERM with `call: left`): `prejoin:dev:join` shows the pre-join screen with the camera preview, then joins muted with the camera on. Scripted clicks: Raise lit Lower, put ✋ on our tile, showed the "1 raised hand: You" pill and the People panel's "Raised hands (1)". React showed the five-emoji menu and Like floated up our tile. Chat opened the meeting thread with its composer. People came back. Nothing was posted.
+
+**Not verified:** the lobby banner and its View button live (nobody was in the lobby, same as §20).
+
 ## 2026-11-05: About Parley shows again; Sign out (status menu and tray)
 
 **About Parley did nothing:** gpui runs a menu action inside the active window's update, and `about()` updated that same window again (`show_main_window`, then `window.prompt`); a nested update of a window fails with "window not found", silently (`let _ =`). The receiver being dropped was not it (the NSAlert completion just ignores the closed channel), and there is only one window. Fix: `about()` defers to the next cycle (`cx.defer`).
@@ -158,6 +166,35 @@ Private debug instances (`PARLEY_DEBUG_MIGRATE_DRY=1`, killed by PID): About Par
 **Not verified:** a full Jira preview header on screen (only its button row; Confluence has the same layout and is fully shown); clicking an OpenUrl button (no click step was run); hero/thumbnail/connector cards against real messages; ImageSet, weighted columns and container styles on screen (unit-tested only). Not done: the chat list preview for card messages still shows the Swift fallback text ("Card - access it on …").
 
 **Note:** the Metal Toolchain was missing for part of this session (`xcrun metal` failed, so a fresh `target/` couldn't build gpui's shaders); this worktree built from an APFS clone of `dev/target/debug`. It has been reinstalled since.
+
+## 2026-11-05: in-call raise hand, reactions and meeting chat
+
+**What:**
+- **Raise hand:** Raise / Lower in the call bar (lit yellow while up), `publishState` / `removeState` as the web client (capture a). Hands come from the roster's participant-level `publishedStates` (per user). A ✋ badge shows on tiles and in the participants list. A "✋ N raised hands: …" pill over the stage lists hands in raising order (`typeRank`) and opens People. The People panel also gets a numbered "Raised hands" list. Our button follows what we asked for until the roster agrees (`hands::MyHand`).
+- **Reactions:** React opens Teams' five (Like 👍, Love ❤️, Applause 👏, Laugh 😆, Surprised 😮; wire names `like/heart/applause/laugh/surprised`) as `sendMessage` `Reaction`. Incoming `receiveMessage` reactions float up the sender's tile (a gpui animation, 2.6 s; emoji, no artwork). Ours float at once (our endpoint's echo is dropped).
+- **Meeting chat:** Chat in the call bar opens the meeting thread (`MeetingRef.thread_id`) in a 360 pt side panel with the normal `ConversationView`. People and Chat toggle (one side panel at a time; People is still open by default). A red unread badge counts others' new text messages while the panel is closed (`chat::counts_as_unread`). The chat view only exists while open, so read receipts go out only then. A test call has no Chat button.
+- Code: `crates/teams-core/src/calling.rs` (bodies, `Participant::hand`, `parse_reactions`, `CallEvent::Reactions`, `Call::{raise_hand, lower_hand, react}`); `app/src/call/hands.rs` and `app/src/call/chat.rs` (submodules, so `call.rs` changes stay small); `backend` (`CallCmd::Hand/React`, `CallUpdate::Reaction/HandFailed`); `shell` forwards messages and window focus to the call; `video_stage` draws `tile_overlay`.
+- Dev aids: `probe call meetnow [secs] --hand-react` (raise 4 s, like 7 s, heart 9 s, lower 14 s); `PARLEY_DEBUG_SEND_DRY=1` makes `Backend::send` log instead of posting or uploading.
+- Docs: `docs/protocol.md` (publishState, removeState, sendMessage, receiveMessage, publishedStates), `docs/calling.md` §22 (§20 before the merge with the lobby work).
+
+**Verified:**
+- Unit tests for the payloads and their parsing (raise/lower/reaction bodies against capture a; roster hands and `receiveMessage` from capture d) and for the state (hand order, `MyHand`, floating reactions on the right tile and expiry, the unread rule). `cargo test --workspace` and `cargo build -p parley` pass with no new warnings.
+- Live, dev meeting, our own endpoints only, every call under a minute and left: the probe alone (raise → stateId, roster shows the hand, like/heart echoed, lower clears it).
+- Live, private app instance plus the probe as a second endpoint, with screenshots:
+  - The app's Raise shows Lower, the tile and roster ✋, and "1 raised hand: You".
+  - The probe's hand shows on our user (it's per user) and its lower cleared ours too: one hand per user.
+  - The probe's ❤️ floats up its "(other device)" tile, and our Like 👍 floats up our tile.
+  - Chat opens the meeting thread with its title and composer.
+
+**Not verified:**
+- Sending from the in-call chat panel: no message was posted anywhere. The scripted key events don't reach gpui's text input, so even the dry run didn't fire. It is the normal composer and `Backend::send`.
+- The unread badge with a real incoming message (needs someone else to post).
+- Another person's hand or reactions (only our own endpoints were used).
+
+**Notes:**
+- The chat panel uses the app theme (light in light mode) next to the dark stage.
+- The React menu covers the top of the side panel while open.
+- **Environment:** on 2026-11-05 the Metal Toolchain went missing after an Xcode reinstall, so fresh gpui build-script runs failed. Boss reinstalled it the same day; builds are normal again.
 
 ## 2026-11-05: pre-join screen (camera preview, mic level, devices, join muted / with camera)
 Join (calendar, meeting chat header) now opens a pre-join screen instead of joining at once (`app/src/prejoin.rs`; the shell keeps it with the meeting it joins and draws it full window, like the call screen):

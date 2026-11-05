@@ -192,6 +192,11 @@ impl Backend {
                     out.mentions.push(chat::Mention { mri: mri.clone(), display_name: name.clone(), mention_type: "person".into() });
                 }
             }
+            // Dev aid for private instances: log what would be posted, post (and upload) nothing.
+            if std::env::var_os("PARLEY_DEBUG_SEND_DRY").is_some() {
+                log::info!("send (dry run) to {conv}: {html} ({} images)", draft.images.len());
+                return Ok(());
+            }
             for img in draft.images {
                 let (w, h) = display_size(img.width, img.height);
                 let up = ams::upload_image(&session, &conv, img.bytes, "image.png").await.map_err(|e| e.to_string())?;
@@ -805,6 +810,10 @@ pub enum CallUpdate {
     VideoLines(HashMap<u32, String>),
     /// The roster audio `sourceId`s talking now.
     Talking(Vec<u32>),
+    /// Raising or lowering our hand failed (the roster still has the server's state).
+    HandFailed,
+    /// Someone else's reaction (ours come back too and are left out: the screen shows them at once).
+    Reaction(calling::Reaction),
     /// We wait in the meeting's lobby (`true`) or were let in (`false`).
     Lobby(bool),
     /// Admitting someone from the lobby failed.
@@ -821,6 +830,10 @@ enum CallCmd {
     Camera(bool),
     /// The cameras and the share the call screen shows.
     Video(Vec<teams_core::video::Want>, Option<teams_core::video::Want>),
+    /// Raise (`true`) or lower our hand.
+    Hand(bool),
+    /// A meeting reaction, by wire name (`calling::REACTIONS`).
+    React(&'static str),
     /// Let these lobby participants (`(mri, name)`) in; `None` = everyone.
     Admit(Option<Vec<(String, String)>>),
     Leave,
@@ -878,6 +891,15 @@ impl CallHandle {
     /// Shows these cameras and this share: the call subscribes, keeps and frees receive lines.
     pub fn show_video(&self, cameras: Vec<teams_core::video::Want>, share: Option<teams_core::video::Want>) {
         let _ = self.cmd.send(CallCmd::Video(cameras, share));
+    }
+
+    /// Raise or lower our hand (the roster confirms; `CallUpdate::HandFailed` if not).
+    pub fn set_hand(&self, raised: bool) {
+        let _ = self.cmd.send(CallCmd::Hand(raised));
+    }
+
+    pub fn react(&self, name: &'static str) {
+        let _ = self.cmd.send(CallCmd::React(name));
     }
 
     /// Organiser: let these lobby participants (`(mri, name)`) in, or everyone (`None`).
@@ -1030,6 +1052,8 @@ async fn call_loop(
     let mut http = false;
     let (media_tx, mut media_rx) = mpsc::unbounded_channel();
     let mut keepalive: Option<tokio::time::Interval> = None;
+    // Our raised hand's state id, for lowering it.
+    let mut hand: Option<String> = None;
     loop {
         tokio::select! {
             cmd = cmds.recv() => match cmd {
@@ -1124,6 +1148,30 @@ async fn call_loop(
                     send_requests(session, c, running.as_ref().filter(|_| !http), &stream_ids, requests).await;
                     let _ = updates.send(CallUpdate::VideoLines(subs.lines().map(|(m, s)| (s, m.to_string())).collect()));
                 }
+                Some(CallCmd::Hand(true)) => match c.raise_hand(session).await {
+                    Ok(id) => hand = Some(id),
+                    Err(e) => {
+                        log::warn!("call: raise hand: {e}");
+                        let _ = updates.send(CallUpdate::HandFailed);
+                    }
+                },
+                Some(CallCmd::Hand(false)) => {
+                    // Raised here, or from another of our devices (the hand is per user).
+                    let id = hand.take().or_else(|| roster.iter().find(|p| p.mri == c.me.mri).and_then(|p| Some(p.hand.as_ref()?.state_id.clone())));
+                    let r = match id {
+                        Some(id) => c.lower_hand(session, &id).await,
+                        None => Ok(()),
+                    };
+                    if let Err(e) = r {
+                        log::warn!("call: lower hand: {e}");
+                        let _ = updates.send(CallUpdate::HandFailed);
+                    }
+                }
+                Some(CallCmd::React(name)) => {
+                    if let Err(e) = c.react(session, name).await {
+                        log::warn!("call: reaction {name}: {e}");
+                    }
+                }
                 Some(CallCmd::Admit(who)) => {
                     let r = match &who {
                         Some(who) => c.admit(session, who).await,
@@ -1172,6 +1220,11 @@ async fn call_loop(
                             log::info!("call: {}", if lobby { "waiting in the lobby" } else { "admitted from the lobby" });
                             in_lobby = lobby;
                             let _ = updates.send(CallUpdate::Lobby(lobby));
+                        }
+                    }
+                    Some(CallEvent::Reactions(rs)) => {
+                        for r in rs.into_iter().filter(|r| r.endpoint_id != c.me.endpoint_id) {
+                            let _ = updates.send(CallUpdate::Reaction(r));
                         }
                     }
                     Some(CallEvent::Admitted(Err(e))) => {
