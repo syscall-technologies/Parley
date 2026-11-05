@@ -187,7 +187,7 @@ fn parse_files(v: &Value) -> Vec<FileHit> {
             let s = &r["Source"];
             let text = |k: &str| s[k].as_str().unwrap_or_default().to_string();
             let name = s["FileName"].as_str().or(s["Title"].as_str()).filter(|n| !n.is_empty())?.to_string();
-            let url = s["DefaultEncodingUrl"].as_str().or(s["Path"].as_str()).filter(|u| !u.is_empty())?.to_string();
+            let url = s["DefaultEncodingUrl"].as_str().or(s["Path"].as_str()).filter(|u| crate::richtext::is_safe_link(u))?.to_string();
             let location = s["SiteName"].as_str().map(str::to_string).unwrap_or_else(|| text("ParentLink"));
             Some(FileHit {
                 name,
@@ -274,6 +274,16 @@ mod tests {
                 "LastModifiedTime":"2026-10-27T10:00:00Z","SiteName":"Ops"}}]}]}]});
         let f = &parse_files(&v)[0];
         assert_eq!((f.name.as_str(), f.location.as_str(), f.summary.as_str()), ("audit.pdf", "Ops", "… NetBird VPN"));
+    }
+
+    #[test]
+    fn drops_file_hits_with_unsafe_urls() {
+        let hit = |url: &str| json!({"Source":{"FileName":"f","Path":url}});
+        let v = json!({"EntitySets":[{"ResultSets":[{"Results":[
+            hit("file:///Applications/Calculator.app"), hit("x-apple.systempreferences:com.apple.preference.security"),
+            hit("https://x.sharepoint.com/a/audit.pdf")]}]}]});
+        let urls: Vec<_> = parse_files(&v).into_iter().map(|f| f.url).collect();
+        assert_eq!(urls, ["https://x.sharepoint.com/a/audit.pdf"]);
     }
 
     #[test]

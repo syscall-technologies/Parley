@@ -96,7 +96,12 @@ impl Depacketizer {
                 let after = self.packets.range(seq + 1..).next().is_some();
                 if !after {
                     self.gap_since = None;
-                    return None;
+                    // A stream that never sets the marker must not grow the buffer without end.
+                    if self.packets.len() < MAX_PACKETS {
+                        return None;
+                    }
+                    self.lose(seq);
+                    continue;
                 }
                 let since = *self.gap_since.get_or_insert(now);
                 if now.duration_since(since) < LOSS_WAIT && self.packets.len() < MAX_PACKETS {
@@ -325,6 +330,17 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert!(all[0].keyframe);
         assert!(d.take_keyframe_request());
+    }
+
+    #[test]
+    fn a_stream_without_markers_stays_bounded() {
+        let (mut d, now) = (Depacketizer::new(), Instant::now());
+        for seq in 0..20_000 {
+            d.push(seq, 0, false, &[0x7C, 0x05, 0xAA]);
+            assert!(d.pop(now).is_none());
+            assert!(d.packets.len() <= MAX_PACKETS);
+        }
+        assert!(d.stats.lost > 0);
     }
 
     #[test]

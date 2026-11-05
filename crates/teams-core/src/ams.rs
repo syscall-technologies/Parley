@@ -37,10 +37,99 @@ pub async fn fetch(session: &Session, url: &str) -> Result<Vec<u8>> {
     Ok(resp.bytes().await?.to_vec())
 }
 
+/// Client for [`fetch_public`]: https only, and every hop (redirects included) must
+/// resolve to a public address, so a sender's `<img src>` can't make us probe the
+/// recipient's LAN or localhost.
+fn public_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(concat!("parley/", env!("CARGO_PKG_VERSION")))
+        .timeout(crate::session::HTTP_TIMEOUT)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .https_only(true)
+        .dns_resolver(std::sync::Arc::new(PublicResolver))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                attempt.error("too many redirects")
+            } else if let Err(e) = check_public_url(attempt.url()) {
+                attempt.error(e)
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .expect("http client")
+}
+
+/// Resolves like the system resolver, then drops non-public addresses.
+struct PublicResolver;
+
+impl reqwest::dns::Resolve for PublicResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = tokio::task::spawn_blocking(move || {
+                std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 0)).map(|a| a.collect::<Vec<_>>())
+            })
+            .await??;
+            let public: Vec<_> = addrs.into_iter().filter(|a| is_public_ip(a.ip())).collect();
+            if public.is_empty() {
+                return Err("host resolves to no public address".into());
+            }
+            Ok(Box::new(public.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// https with a host that isn't a non-public IP literal (IP literals skip the resolver).
+fn check_public_url(url: &url::Url) -> std::result::Result<(), String> {
+    if url.scheme() != "https" {
+        return Err(format!("refusing non-https image url {url}"));
+    }
+    let ip = match url.host() {
+        Some(url::Host::Ipv4(ip)) => std::net::IpAddr::V4(ip),
+        Some(url::Host::Ipv6(ip)) => std::net::IpAddr::V6(ip),
+        Some(url::Host::Domain(_)) => return Ok(()),
+        None => return Err("image url without host".into()),
+    };
+    if is_public_ip(ip) { Ok(()) } else { Err(format!("refusing image url on non-public address {ip}")) }
+}
+
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || a == 0
+                || (a == 100 && (64..128).contains(&b)) // CGNAT 100.64/10
+                || a >= 240)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(v4.into());
+            }
+            let first = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (first & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (first & 0xffc0) == 0xfe80) // link-local fe80::/10
+        }
+    }
+}
+
 /// Downloads a public (non-AMS) image, e.g. a GIF from Giphy, without any
-/// Teams credentials. Refuses bodies larger than `max_bytes`.
-pub async fn fetch_public(http: &reqwest::Client, url: &str, max_bytes: usize) -> Result<Vec<u8>> {
-    let resp = http.get(url).send().await?;
+/// Teams credentials, on a dedicated client restricted to public https hosts.
+/// Refuses bodies larger than `max_bytes`.
+pub async fn fetch_public(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let parsed = url::Url::parse(url).map_err(|e| Error::Other(e.to_string()))?;
+    check_public_url(&parsed).map_err(Error::Other)?;
+    let resp = HTTP.get_or_init(public_http_client).get(parsed).send().await?;
     let status = resp.status();
     if !status.is_success() {
         return Err(Error::Status("image", status.as_u16(), String::new()));
@@ -136,5 +225,28 @@ mod tests {
         assert!(!is_ams_url("https://asm.skype.com.evil.example/x.png"));
         assert!(!is_ams_url("http://eu-api.asm.skype.com/v1/objects/x/views/imgo"));
         assert!(!is_ams_url("not a url"));
+    }
+
+    #[test]
+    fn public_ip_classifier() {
+        for ip in ["127.0.0.1", "10.0.0.1", "172.16.5.5", "192.168.1.1", "169.254.169.254", "0.0.0.0", "100.64.0.1",
+            "255.255.255.255", "::1", "::", "fd00::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1"]
+        {
+            assert!(!is_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["8.8.8.8", "151.101.1.1", "2606:4700::1111", "::ffff:8.8.8.8"] {
+            assert!(is_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_public_rejects_http_and_private_targets() {
+        for url in ["http://media.giphy.com/x.gif", "https://127.0.0.1/x.png", "https://10.0.0.1/x.png",
+            "https://[::1]/x.png", "https://169.254.169.254/latest", "https://[fd00::1]/x.png", "file:///etc/passwd"]
+        {
+            let err = fetch_public(url, 1 << 20).await.unwrap_err().to_string();
+            assert!(err.contains("refusing"), "{url}: {err}");
+        }
+        assert!(check_public_url(&url::Url::parse("https://media.giphy.com/x.gif").unwrap()).is_ok());
     }
 }

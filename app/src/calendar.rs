@@ -320,7 +320,7 @@ impl CalendarView {
             _ => "Not responded",
         };
         let chat = e.meeting_chat().map(|c| (c.to_string(), SharedString::from(e.subject.clone())));
-        let join = e.skype_teams_meeting_url.clone().filter(|u| !u.is_empty());
+        let join = e.skype_teams_meeting_url.clone().filter(|u| teams_core::richtext::is_safe_link(u));
         // In-app join only for the dev test meeting for now; every other one opens the browser.
         let join_here = e.meeting_chat().is_some_and(|c| crate::call::dev_meeting(&self.backend).is_some_and(|m| m.thread_id == c));
         let button = |id: &'static str, text: &'static str, primary: bool| {
@@ -376,7 +376,11 @@ impl CalendarView {
                             )))
                         })
                         .children(join.filter(|_| !join_here).map(|url| {
-                            button("cal-join", "Join (browser)", true).on_click(move |_, _, cx| cx.open_url(&url))
+                            button("cal-join", "Join (browser)", true).on_click(move |_, _, cx| {
+                                if teams_core::richtext::is_safe_link(&url) {
+                                    cx.open_url(&url);
+                                }
+                            })
                         }))
                         .children(chat.map(|(id, title)| {
                             button("cal-chat", "Open chat", false).on_click(cx.listener(move |_, _, _, cx| {

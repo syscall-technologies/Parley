@@ -1291,7 +1291,11 @@ impl Shell {
                         .child(div().w_full().text_xs().text_color(theme.muted_foreground).truncate().child(crate::search::file_location(&f.url, &f.location)))
                         .child(div().text_xs().text_color(theme.muted_foreground).child(format!("Modified by {} · {when}", f.modified_by)))
                         .children((!f.summary.is_empty()).then(|| div().w_full().text_sm().line_clamp(2).child(f.summary.clone())))
-                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                        .on_click(move |_, _, cx| {
+                            if teams_core::richtext::is_safe_link(&url) {
+                                cx.open_url(&url);
+                            }
+                        }),
                 );
             }
         }
