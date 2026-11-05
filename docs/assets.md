@@ -4,7 +4,7 @@
 
 - **`app/assets/parley-logo.svg`** is the master artwork: two overlapping speech bubbles, hand-drawn vector on a transparent 1024 canvas. The front one (indigo, #6158F0 → #2723A0 diagonal) has its tail bottom-left and holds a white geometric "P" (76-unit strokes, concentric bowl). The back one (lavender, #A39BFC → #6E65EE) has its tail bottom-right. The welcome / sign-in screen shows it (`include_bytes!` in `app/src/shell.rs`).
 - **`app/assets/parley-icon.svg`** is the macOS app icon: the logo on Apple's icon grid (an 824 px squircle tile on a 1024 canvas, white → #EDECF7, soft drop shadow). The logo paths are copied inline, so edit both files together. A lavender tile was tried too; white reads better against the back bubble in light and dark Docks.
-- **`app/assets/Parley.icns`** is generated from `parley-icon.svg` and committed, so bundling needs no extra tools. Regenerate after editing the artwork with `scripts/make-icons.sh` (needs `rsvg-convert` from `brew install librsvg`, and `iconutil`). It renders 16–512 px at @1x and @2x into `target/Parley.iconset`.
+- **`app/assets/Parley.icns`** is generated from `parley-icon.svg` and committed, so bundling needs no extra tools. Regenerate after editing the artwork with `scripts/make-icons.sh` (needs `rsvg-convert` from `brew install librsvg`, and `iconutil`). It renders 16–512 px at @1x and @2x into a fresh temporary `.iconset`.
 - `scripts/bundle-macos.sh` copies the .icns into `Contents/Resources` and sets `CFBundleIconFile`. A bare `target/*/parley` run (not in a bundle) sets the same icon at startup (`platform::set_app_icon`), which the Dock and the About alert use.
 
 ## Menu bar (tray) icon
