@@ -897,6 +897,12 @@ Code: `crates/teams-core/src/calling.rs` (`admit_body`, `admit_all_body`, `lobby
 
 **Not verified live:** anyone in the lobby. The dev meeting lets Boss's org straight in, and testing would need a second identity (an anonymous join, which we don't have) or a change of meeting options, both off limits without asking. Live (2026-11-05, `probe call meetnow 20` and `10`, dev meeting, alone, left with code 0): `controllerName` was not `lobby`, the admit links and `lobbyParticipants: 0` are as above.
 
+## 21. Pre-join screen and joining muted (2026-11-05)
+Code: `app/src/prejoin.rs`, `teams_media::audio::LevelMeter`, `Backend::start_call(…, muted, …)`.
+- Join opens the pre-join screen: camera preview (the call's capture, preview only, nothing encoded), mic switch + level meter (plain cpal, never "Microsoft Teams Audio"), the device dropdowns and audio processing switches (the saved settings). Its camera and mic close before the call opens its own.
+- **Joining muted:** the media's mute is set right after it starts (silence from the first frame), and the post-join `updateEndpointState` (§5) carries `state{isMuted:true}` instead of no state. Verified alone in the dev meeting: the request succeeds; whether other clients see us muted was not checked (no second client). The web client's own join-muted sequence was not looked up in the captures.
+- **Joining with the camera:** the usual camera-on (§17) once media is connected.
+
 ## How to refetch the bundles (tooling, gitignored)
 1. Read the current `runtime-<hash>.js` URL from `https://teams.cloud.microsoft/v2/` (unauthenticated GET).
 2. In it, `a.u = id => (a.un[id]||id) + "-" + a.uh[id] + ".js"`: `un` maps chunk ids to names (for example `432148:"calling-pluginless"`) and `uh` maps ids to hashes.

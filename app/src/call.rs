@@ -14,6 +14,7 @@ use teams_core::calling::Participant;
 use tokio::sync::mpsc;
 
 use crate::backend::{Backend, CallHandle, CallUpdate};
+use crate::prejoin::JoinOptions;
 use crate::self_view::CameraState;
 use crate::video_stage::VideoStage;
 use crate::video_tile::Person;
@@ -113,6 +114,8 @@ pub struct CallView {
     share_error: Option<String>,
     camera: CameraState,
     camera_error: Option<String>,
+    /// The pre-join screen's camera choice: turned on once connected.
+    camera_at_join: bool,
     /// Screen Recording is not granted: the status strip explains and links to Settings.
     share_permission_needed: bool,
     #[cfg(target_os = "macos")]
@@ -163,7 +166,7 @@ impl EventEmitter<CallClosed> for CallView {}
 impl EventEmitter<CallMinimized> for CallView {}
 
 impl CallView {
-    pub fn new(backend: Arc<Backend>, handle: CallHandle, mut updates: mpsc::UnboundedReceiver<CallUpdate>, title: SharedString, cx: &mut Context<Self>) -> Self {
+    pub fn new(backend: Arc<Backend>, handle: CallHandle, mut updates: mpsc::UnboundedReceiver<CallUpdate>, title: SharedString, join: JoinOptions, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
             while let Some(u) = updates.recv().await {
                 if this.update(cx, |view, cx| view.apply(u, cx)).is_err() {
@@ -209,12 +212,13 @@ impl CallView {
             title,
             phase: Phase::Connecting,
             roster: Vec::new(),
-            muted: false,
+            muted: join.muted,
             speaking: false,
             audio_error: None,
             share_error: None,
             camera: CameraState::Off,
             camera_error: None,
+            camera_at_join: join.camera,
             share_permission_needed: false,
             #[cfg(target_os = "macos")]
             picker: None,
@@ -268,8 +272,8 @@ impl CallView {
             CallUpdate::Connected => {
                 if matches!(self.phase, Phase::Connecting) {
                     self.phase = Phase::InCall(Instant::now());
-                    // Dev aid for automated runs (CPU measurements): the camera on at once.
-                    if std::env::var_os("PARLEY_DEBUG_CAMERA_ON").is_some() {
+                    // The pre-join choice, or the dev aid for automated runs (CPU measurements).
+                    if self.camera_at_join || std::env::var_os("PARLEY_DEBUG_CAMERA_ON").is_some() {
                         self.toggle_camera(cx);
                     }
                 }
