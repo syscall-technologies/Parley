@@ -2442,6 +2442,10 @@ impl Shell {
             .items_center()
             .justify_center()
             .gap_4()
+            .child(
+                gpui::img(Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, include_bytes!("../assets/parley-logo.svg").to_vec())))
+                    .size(px(120.)),
+            )
             .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child(format!("Welcome to {}", crate::APP_NAME)))
             .child(div().text_color(theme.muted_foreground).child("Sign in with your work account."))
             .child(
