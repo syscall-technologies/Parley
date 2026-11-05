@@ -19,10 +19,12 @@ pub const MAX_FPS: u32 = 30;
 /// Below this the frame rate halves rather than the picture turning to blocks.
 const LOW_BITRATE: u32 = 300_000;
 pub const MIN_BITRATE: u32 = 150_000;
-/// The MP's fmtp `max-br=2000` (kbit/s) on the video lines; WebRTC sends 720p30 at 1.5–2.5 Mbit/s.
-pub const MAX_BITRATE: u32 = 2_000_000;
-/// How often the call screen looks for a new self-preview frame: the capture's own rate (each
-/// frame is a mirrored copy in an IOSurface, drawn without an upload).
+/// The web client's camera ceiling (720p30, its `SEND_240P` ladder); the MP's `max-br` in each
+/// request is the real cap (it ramped to 1482 × 1200 = 1.8 Mbit/s for one 720p viewer, live).
+pub const MAX_BITRATE: u32 = 2_500_000;
+/// How often the call screen looks for new video (decoded frames and the self-preview), and so
+/// its highest redraw rate: the capture's own rate (each preview frame is a mirrored copy in an
+/// IOSurface, drawn without an upload).
 pub const PREVIEW_EVERY: Duration = Duration::from_millis(33);
 /// The largest capture: cameras that can do 1080p30 give the self-preview their full
 /// sharpness; the encoder scales down to what the MP asks for (720p at most).
@@ -60,6 +62,15 @@ pub struct Controls {
 /// The web client's 16:9 ladder (`max-fs` = 16×16 macroblocks per frame): 720p 3600, 540p
 /// 2040, 360p 920, 270p 510, 180p 240.
 const LADDER: [(u32, u32); 5] = [(1280, 720), (960, 540), (640, 360), (480, 270), (320, 180)];
+/// The web client's bitrate ceiling for each [`LADDER`] size (bundle `SEND_240P`, under the
+/// MP's `max-br`): 720p 2.5 Mbit/s, 540p 1.125, 360p 575 kbit/s, 240p 500, 180p 175.
+const LADDER_BITRATE: [u32; 5] = [MAX_BITRATE, 1_125_000, 575_000, 500_000, 175_000];
+
+/// The ceiling for frames of at most `max_fs` macroblocks: the largest ladder size that fits.
+pub fn bitrate_ceiling(max_fs: u32) -> u32 {
+    let i = LADDER.iter().position(|&(w, h)| macroblocks(w, h) <= max_fs).unwrap_or(LADDER.len() - 1);
+    LADDER_BITRATE[i]
+}
 
 fn macroblocks(w: u32, h: u32) -> u32 {
     w.div_ceil(16) * h.div_ceil(16)
@@ -148,12 +159,13 @@ impl Adapter {
     }
 
     /// The MP's request for our camera: the highest layer's size, frame rate and bitrate cap
-    /// ours (we send one layer), and `KeyFrame=1` asks for a keyframe.
+    /// ours (we send one layer), the bitrate also by the size's [`bitrate_ceiling`] like the
+    /// web client, and `KeyFrame=1` asks for a keyframe.
     pub fn on_request(&mut self, layers: &[Layer]) {
         let top = |f: fn(&Layer) -> Option<u32>| layers.iter().filter_map(f).max();
         self.max_fs = top(|l| l.max_fs).unwrap_or(macroblocks(SIZE.0, SIZE.1));
         self.max_fps = top(|l| l.max_fps).unwrap_or(MAX_FPS).clamp(share::MIN_FPS, MAX_FPS);
-        self.max_bitrate = top(|l| l.max_br).unwrap_or(MAX_BITRATE).clamp(MIN_BITRATE, MAX_BITRATE);
+        self.max_bitrate = top(|l| l.max_br).unwrap_or(MAX_BITRATE).min(bitrate_ceiling(self.max_fs)).clamp(MIN_BITRATE, MAX_BITRATE);
         if layers.iter().any(|l| l.keyframe) {
             self.inner.request_keyframe();
         }
@@ -294,14 +306,21 @@ mod tests {
         assert_eq!(a.target(), share::Target { bitrate: 170_000, fps: 15 });
         a.on_remb(50_000);
         assert_eq!(a.target().bitrate, MIN_BITRATE);
-        // The MP asks for 15 fps at most 600 kbit/s (max-br 500 × 1200).
+        // The MP asks for 15 fps at most 600 kbit/s (max-br 500 × 1200); 360p stops at 575.
         a.on_remb(10_000_000);
         a.on_request(&[Layer::parse("max-fs=920;max-fps=1500;max-br=500")]);
-        assert_eq!(a.target(), share::Target { bitrate: 600_000, fps: 15 });
+        assert_eq!(a.target(), share::Target { bitrate: 575_000, fps: 15 });
         assert_eq!(a.max_fs(), 920);
+        a.on_request(&[Layer::parse("max-fs=3600;max-br=1482")]);
+        assert_eq!(a.target().bitrate, 1_778_400, "720p: the MP's max-br");
         // A request without caps lifts them again.
         a.on_request(&[Layer::default()]);
         assert_eq!(a.target(), share::Target { bitrate: MAX_BITRATE, fps: 30 });
+    }
+
+    #[test]
+    fn bitrate_ceiling_by_size() {
+        assert_eq!([8160, 3600, 2040, 920, 510, 240, 10].map(bitrate_ceiling), [2_500_000, 2_500_000, 1_125_000, 575_000, 500_000, 175_000, 175_000]);
     }
 
     #[test]

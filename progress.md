@@ -120,6 +120,24 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-04: video CPU (no polling in the media loop, one redraw tick), moving shares 10/10, camera bitrate ladder
+
+**What** (branch `videoperf`, details and tables in `docs/calling.md` §19):
+- **Profile** (release with symbols, private instance, dev meeting, synthetic camera both ways): capture → scale → encode and decode are already zero-copy and in hardware (VideoToolbox scales on the hardware scaler and encodes out of process; the self-preview mirror is ~0.1 %). The avoidable cost was wakeups: the media loop woke every 5 ms while sending video and called `setsockopt` on every turn; decoded frames and the self-preview redrew the window independently; the synthetic camera made an IOSurface per frame.
+- **Fixes:** non-blocking media socket + `poll(2)`, encoders wake the loop with an empty datagram (`share::FrameTx`), `Stats::wakeups`; the stage redraws on one 33 ms tick; synthetic camera from a pool.
+- **Moving shares:** nothing is sent on mid 11 before the MP's first request (like the web client, whose share encoding stays inactive), the stream starts with a keyframe, and `max-br` is used in full (was half). `vdclc` is in our `syn` and handled (the MP still used HTTP). New `probe call meetnow --share synthetic` (moving 1640×1080 texture, no display needed).
+- **Camera:** bitrate also capped by the web client's ladder for the encoded size (`camera::bitrate_ceiling`, 720p 2.5 Mbit/s … 180p 175 kbit/s), ceiling 2 → 2.5 Mbit/s; the rest already matched (Constrained Baseline 42C02A, real-time, no reordering, keyframes on request only, `max-fps`).
+
+**Verified live** (dev meeting, our endpoints only, calls ≤ 90 s, all left):
+- Moving share forwarded in **10 of 10 runs** (295–582 frames of 1640×1080 decoded per run, 0 lost; the MP ramped `max-br` to 3081–3236; 1.5–2.2 Mbit/s). Run 1 with the SCK test window, runs 2–10 with the synthetic share (the screen was locked).
+- CPU, before → after, same scenario: instructions retired 209 → 160 M/s (−23 %), wakeups ~372 → ~308 /s, billed energy ~10 → ~6.2 mW, media-thread busy samples −40 to −47 %. Whole-process % of a core: 17–21 % → 13–21 % (display awake, 3 runs each), 14.6–16.9 % → 14.0–15.2 % (display asleep). Audio-only: 7.8 → 8.1 %, 106 → 108 M instructions/s (no regression).
+
+**Not verified / open:**
+- **Why** the MP held moving shares back is not proven: a control with the old sending (pre-request ≤ 150 kbit/s, half `max-br`) and the synthetic source was forwarded 6 of 6 tonight too (with 3–5× fewer frames). The old-vs-new comparison with the SCK moving window needs an unlocked screen.
+- The < 15 % target is met only in quiet runs; the Mac was loaded (load average 5–17) and the time-based CPU numbers spread ±4 points. No comparison with the official client in the same call (Boss away; earlier measurement 50 %+).
+- `vdclc` over MCP is unit-tested only; `ssbwe` is not sent; Opus encoding (~2 % of a core even when muted) left for after the echo-cancellation work.
+- Around 22:00 coreaudiod stopped answering new clients (any VideoToolbox encoder creation hung in the HAL); Boss restarted it. Cause unknown (several agents were opening audio devices).
+
 ## 2026-11-04: echo cancellation and noise suppression (opt-in), paused before the call tests
 
 **What** (branch `echo`, details in `docs/calling.md` §14):

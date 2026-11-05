@@ -18,8 +18,9 @@ const RECIPIENT_MP: u32 = 0xFFFF_FFFC;
 pub const UNKNOWN_SOURCE: u32 = 0xFFFF_FFFE;
 const HEADER_LEN: usize = 15;
 /// What we say we handle: the MP's dominant speaker history and bandwidth (ignored for now),
-/// our source requests and their results (`sr_res`), heartbeats both ways.
-const CAPABILITIES: [&str; 5] = ["dsh", "bwe", "sr", "sr_res", "heartbeat"];
+/// our source requests and their results (`sr_res`), the MP's requests for what we send
+/// (`vdclc`, otherwise HTTP `call/controlVideoStreaming`), heartbeats both ways.
+const CAPABILITIES: [&str; 6] = ["dsh", "bwe", "sr", "sr_res", "vdclc", "heartbeat"];
 /// The web client gives up on the handshake after 5 s.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT: Duration = Duration::from_secs(1);
@@ -76,12 +77,14 @@ pub struct Mcp {
     bwe: Option<Value>,
     /// The MP's latest dominant speaker history (`dsh`), not yet taken.
     dominant: Option<Vec<u32>>,
+    /// The MP's requests for our camera or share (`vdclc`): `sourceId` and `fmtParamsList`.
+    requests: Vec<(u64, Vec<String>)>,
 }
 
 impl Mcp {
     /// `source`: our data line's roster `sourceId` (the answer's mid 12 `x-source-streamid`).
     pub fn new(source: Option<u32>) -> Self {
-        Self { seq: 0, source: source.unwrap_or(UNKNOWN_SOURCE), opened: None, ready: false, failed: false, heartbeat: false, next_heartbeat: None, queue: vec![], bwe: None, dominant: None }
+        Self { seq: 0, source: source.unwrap_or(UNKNOWN_SOURCE), opened: None, ready: false, failed: false, heartbeat: false, next_heartbeat: None, queue: vec![], bwe: None, dominant: None, requests: vec![] }
     }
 
     fn next(&mut self, messages: &[String]) -> Vec<u8> {
@@ -135,6 +138,16 @@ impl Mcp {
                     self.bwe = Some(m);
                 }
                 Some("bwe") => {}
+                // What to send for one of our sources, as the HTTP callback says it (the web
+                // client turns that into this shape); no reply.
+                Some("vdclc") => {
+                    log::info!("mcp: {m}");
+                    let source = m.get("sourceId").and_then(|s| s.as_u64().or_else(|| s.as_str()?.parse().ok()));
+                    let params = m.get("fmtParamsList").and_then(Value::as_array).map(|l| l.iter().filter_map(Value::as_str).map(String::from).collect());
+                    if let (Some(source), Some(params)) = (source, params) {
+                        self.requests.push((source, params));
+                    }
+                }
                 Some(_) => log::info!("mcp: {m}"),
                 None => {}
             }
@@ -145,6 +158,11 @@ impl Mcp {
     /// The dominant speaker history from the last `dsh`, once.
     pub fn take_dominant(&mut self) -> Option<Vec<u32>> {
         self.dominant.take()
+    }
+
+    /// The MP's `vdclc` requests since the last call, oldest first.
+    pub fn take_requests(&mut self) -> Vec<(u64, Vec<String>)> {
+        std::mem::take(&mut self.requests)
     }
 
     /// Queues or sends one `sr` message (its JSON object); `None` when MCP is unavailable.
@@ -235,6 +253,18 @@ mod tests {
         m.on_open(t0);
         let ack = frame(0, 1, r#"[{"type":"ack","send_capabilities":[],"receive_capabilities":["dsh"]}]"#);
         assert!(matches!(m.on_data(&ack, t0).1, Some(McpEvent::Unavailable(_))));
+    }
+
+    #[test]
+    fn video_requests_over_mcp() {
+        let t0 = Instant::now();
+        let mut m = Mcp::new(Some(426));
+        assert!(parse(&m.on_open(t0))[0]["client_capabilities"].as_array().unwrap().contains(&json!("vdclc")));
+        let f = frame(0, 1, r#"[{"type":"vdclc","sourceId":212,"fmtParamsList":["KeyFrame=1;max-br=378;max-fps=1500;max-fs=8160"]},{"type":"vdclc","sourceId":"202","fmtParamsList":[]}]"#);
+        let (out, ev) = m.on_data(&f, t0);
+        assert!(out.is_empty() && ev.is_none(), "no reply");
+        assert_eq!(m.take_requests(), vec![(212, vec!["KeyFrame=1;max-br=378;max-fps=1500;max-fs=8160".to_string()]), (202, vec![])]);
+        assert!(m.take_requests().is_empty());
     }
 
     #[test]

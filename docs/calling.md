@@ -841,6 +841,44 @@ Code: `app/src/video_stage.rs` (the stage as its own view), `video_tile.rs` (gri
 - Also: the share starts at ≤ 150 kbit/s until the first request (`share::FIRST_CAP`), runs at half of `max-br` (which is ~25 % above the viewer's budget: 378 × 1200 for `video_bw` 360000), and a forced keyframe that VideoToolbox's rate control drops is forced again on the next frame (16 such drops in one 80 s run, never re-asked by the MP).
 - Result: **3 of ~11 runs** came through: 1640×1080 at ~10 fps, ~1.9 Mbit/s, 0 lost, the MP raising our `max-br` 378 → 748 → 1666 → 2414 → 3236. By setting: 0.6–1 × `max-br` 0 of 6; 0.3–0.5 × 3 of 7; 0.25 × once, failed. Failure signature: exactly one request (`max-br=378;max-fps=1500;…`, no `ssrc=`/`sequence-number=`) then nothing. Success: requests with `KeyFrame=0;…;max-fps=375.000000;…;sequence-number=N;ssrc=<our share SSRC>` and a ramp. The path is chosen before we answer the first request; bitrate alone and subscription timing don't explain it. **Open**, untested ideas: `vdclc` in our `syn` (requests over the data channel, like the web client); `ssbwe` for mid 11; a smaller share (1640×1080 at 150–450 kbit/s makes VideoToolbox drop ~75 % of frames); phantom loss in str0m's TWCC on the viewer. Not checked with the app as the sharer, nor with the official client as the viewer.
 
+## 19. Video CPU, moving shares, camera rates (2026-11-04)
+Code: `teams_media` media loop (`recv`, `share::FrameTx`/`Waker`), `app/src/video_stage.rs` (one redraw tick), `share::Adapter` (no RTP before the MP asks), `mcp` (`vdclc`), `camera::bitrate_ceiling`, `screen::Source::synthetic` (`probe call meetnow --share synthetic`).
+
+**Where the CPU goes** (release build with symbols, private app instance in the dev meeting, our synthetic camera on, our probe sending a synthetic 720p camera and watching ours; per-thread CPU from `proc_pidinfo`, `sample` 5 s; the Mac was loaded by other agents' builds, load average 5–17):
+- *Media thread* (str0m, SRTP, depacketize, our packetizing, Opus): ~5–7 % of a core before. It woke **every 5 ms** while any video was sent (to look for encoded frames on a channel) and called `setsockopt(SO_RCVTIMEO)` on **every** loop turn (83 of ~230 busy samples). Opus encoding is ~2 % of a core on its own, even for silence.
+- *Main thread* (gpui): 2.5–9 %, mostly wakeups and Metal/WindowServer traffic per draw (the busy samples in our own code are few). Decoded frames and the self-preview were two unsynchronised 30 fps sources, each asking for a redraw.
+- *Capture, scaling, encode:* already zero-copy. AVFoundation hands IOSurface NV12 to `VTCompressionSessionEncodeFrame`; VideoToolbox scales 1080p → the requested size on the hardware scaler (`VTPixelTransferSession` → `IOSurfaceAcceleratorTransformSurface`, the thread only waits) and encodes in `VTEncoderXPCService`, outside our process. The mirrored self-preview (vImage, 1080p) is ~0.1 % (2 samples in 5 s). No CPU pixel conversion remains. A 720p capture format instead of 1080p (so no scaling for a 720p request) was tried once with the real FaceTime camera and was not cheaper (31 % against 17 % for 1080p, single noisy runs); 1080p stays.
+- *Decode:* VideoToolbox, ~0.5 %; *GCD workers* (VT callbacks, CMIO, Metal submission): 2–7 %, per frame, not ours to shorten.
+- *The synthetic camera* (test only) made a new IOSurface per frame (`CVPixelBufferCreate`, ~3 % of a core): now a pool.
+
+**Changes:**
+- The media socket is non-blocking and the loop waits in `poll(2)` (`recv`): no `setsockopt` per turn. Encoders wake the loop with an empty datagram from a socket of ours (`share::FrameTx`; the loop drops it by its source address), so the 5 ms polling is gone. Stats count the loop's `wakeups`.
+- The call stage redraws on one 33 ms tick for decoded frames and the self-preview together (`VideoStage`), at most 30 draws a second.
+- Synthetic camera: a `CVPixelBufferPool`.
+
+**Measured** (same scenario; the time-based numbers are unreliable on a loaded Mac with P and E cores, so the totals are backed by instructions retired, energy and `sample` counts):
+| | before | after |
+|---|---|---|
+| whole process, display awake, real-audio scenario (3 interleaved runs each) | 18.9 / 17.2 / 20.8 % | 13.4 / 20.6 / 19.8 % |
+| media thread busy samples (5 s `sample`, same runs) | 187 / 345 / 261 | 136 / 163 / 169 |
+| display asleep (window not drawn, so sending only), silent audio (2 runs each) | 14.6 / 16.9 % | 14.0 / 15.2 % |
+| — instructions retired | 209 / 209 M/s | 160 / 160 M/s (−23 %) |
+| — process wakeups | 376 / 369 /s | 308 / 309 /s |
+| — billed energy | 9.8 / 10.1 mW | 6.1 / 6.3 mW (−38 %) |
+| — media thread busy samples | 415 / 449 | 222 / 240 (−47 %) |
+| audio-only call (app, silent audio, display asleep) | 7.8 %, 106 M instr/s | 8.1 %, 108 M instr/s (no regression) |
+
+The target (well under 15 % for one remote 720p camera plus ours) is reached in quiet runs (13.4 %) but not reliably shown: on this loaded Mac the run-to-run spread (±4 points) is larger than the gain. The official client was not in the call (night, Boss away); the number measured earlier for it on this Mac is 50 %+ (progress.md snapshot). **Next for CPU:** skip the Opus encoder for muted/all-zero frames (~2 % of a core per call; the audio files are being changed by another worker now); per-turn str0m `poll_output` costs (~540 k instructions per wakeup in an audio-only call, 13 m-lines); the GCD/Metal per-frame overhead.
+
+**Moving shares** (the §18 open item):
+- What the web client does (bundle `calling-pluginless-24b5e59cf0d574dc.js`): its share encoding stays `active:false` (0 bytes) until the MP's first request (capture d: alone, mid 11 sent nothing), then sets `maxBitrate = max-br × 1200` (the full value), `maxFramerate = max-fps / 100`, and scales to `max-fs`. It sends no reply to a request. `vdclc` (`{"type":"vdclc","sourceId":N,"fmtParamsList":["…"]}`) is the HTTP callback's shape over MCP; `ssbwe` reports `min(availableOutgoingBitrate, …)` per sending stream, ~1/s.
+- We sent from the start (≤ 150 kbit/s, VideoToolbox dropping ~75 % of 1640×1080 frames) and at **half** of `max-br`. Now nothing is sent on mid 11 until the MP's first request (frames are encoded at the floor and dropped: `ShareStats::unasked`), the stream starts with a keyframe, and `max-br` is used in full.
+- **Result: 10 of 10 runs forwarded** (probe A sharing, probe B `--watch`, dev meeting, 70 s calls): 295–582 frames of 1640×1080 decoded per run (~6–10 fps), 0 lost, 0 PLI; the MP raised `max-br` 360 → 3081–3236 in every run and A sent 10.0–14.3 MB in ~52 s (1.5–2.2 Mbit/s). Run 1 used the moving test window (SCK); runs 2–10 used the new **synthetic share** (`--share synthetic`: a still picture with a band of noise scrolling 8 rows a frame), because the Mac's screen was locked and asleep for the rest of the night, so SCK delivered no frames.
+- **The cause is not proven.** A control with the old behaviour (pre-request sending at ≤ 150 kbit/s, half `max-br`) and the synthetic source was forwarded too, 6 of 6 (the MP ramped the same way), only with fewer, larger frames (103–127 decoded, 4–5 keyframes, ~360 frames dropped by the encoder against 122–210 now). And 8 of the 10 successful runs started with exactly the request that §18 called the failure signature (no `ssrc=`, no `sequence-number=`). So tonight the MP forwarded both; the 3/11 failures came from the SCK window in the afternoon, which could not be re-run. Still to do (needs an unlocked screen): the old and new code with the SCK moving window, 10 runs each.
+- `vdclc` is now in our `syn` and handled like the HTTP callback (`Mcp::take_requests` → the same routing). Live, the MP still sent the share's requests over HTTP even to a sender with a data channel (its `ack` was unchanged), so the MCP path is unit-tested only. `ssbwe` is not sent.
+
+**Camera rates (measured against the bundle; capture d has no camera numbers: the official client encoded 0 frames alone):** the MP answers `profile-level-id=42C02A` (Constrained Baseline), and we encode Constrained Baseline, real-time, no frame reordering, low-latency rate control, keyframes only on PLI/FIR/`KeyFrame=1` (like the web client, which has no periodic keyframe), frame rate `max-fps`. The bitrate is now also capped by the web client's ladder for the size (`camera::bitrate_ceiling`: 720p 2.5 Mbit/s, 540p 1.125, 360p 575 kbit/s, 240p 500, 180p 175), under the MP's `max-br`; the ceiling went from 2 to 2.5 Mbit/s. In practice `max-br` decides (one 720p viewer: 1.1–1.8 Mbit/s).
+
 ## How to refetch the bundles (tooling, gitignored)
 1. Read the current `runtime-<hash>.js` URL from `https://teams.cloud.microsoft/v2/` (unauthenticated GET).
 2. In it, `a.u = id => (a.un[id]||id) + "-" + a.uh[id] + ".js"`: `un` maps chunk ids to names (for example `432148:"calling-pluginless"`) and `uh` maps ids to hashes.

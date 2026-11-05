@@ -9,7 +9,6 @@
 use std::ffi::c_void;
 use std::ptr::{NonNull, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -27,7 +26,7 @@ use objc2_core_media::CMVideoFormatDescriptionGetDimensions;
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{CMSampleBuffer, CMTime, kCMTimeInvalid};
 use objc2_core_video::{
-    CVImageBuffer, CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight,
+    CVImageBuffer, CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight,
     CVPixelBufferGetHeightOfPlane, CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
     CVPixelBufferPool, CVPixelBufferUnlockBaseAddress, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey,
     kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
@@ -115,7 +114,7 @@ struct State {
 struct Shared {
     state: Mutex<SendBox<State>>,
     controls: Arc<Controls>,
-    out: Sender<Encoded>,
+    out: share::FrameTx,
     start: Instant,
     stats: Arc<CaptureStats>,
     preview: PreviewSlot,
@@ -300,23 +299,34 @@ unsafe extern "C-unwind" fn encoded(refcon: *mut c_void, _frame: *mut c_void, st
     shared.stats.encoded.fetch_add(1, Ordering::Relaxed);
     shared.stats.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
     shared.stats.keyframes.fetch_add(keyframe as u64, Ordering::Relaxed);
-    let _ = shared.out.send(Encoded { data, keyframe, at: shared.start + Duration::from_micros(pts.value.max(0) as u64) });
+    shared.out.send(Encoded { data, keyframe, at: shared.start + Duration::from_micros(pts.value.max(0) as u64) });
 }
 
-/// The synthetic camera: a 30 fps thread writing [`camera::synthetic_frame`] into fresh NV12
-/// buffers (VideoToolbox may still hold the previous ones).
+/// The synthetic camera: a 30 fps thread writing [`camera::synthetic_frame`] into NV12 buffers
+/// from a pool (VideoToolbox may still hold the previous ones; a new IOSurface per frame cost
+/// more than the pattern).
 fn synthetic(shared: Arc<Shared>, quit: Arc<AtomicBool>) {
     let (w, h) = camera::SIZE;
-    let attrs: CFRetained<CFDictionary<CFString, CFType>> = dictionary(&[(unsafe { kCVPixelBufferIOSurfacePropertiesKey }, &CFDictionary::<CFString, CFType>::empty())]);
+    let (cw, ch, format) = (CFNumber::new_i32(w as i32), CFNumber::new_i32(h as i32), CFNumber::new_i32(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as i32));
+    let attrs: CFRetained<CFDictionary<CFString, CFType>> = dictionary(&[
+        (unsafe { kCVPixelBufferIOSurfacePropertiesKey }, &CFDictionary::<CFString, CFType>::empty()),
+        (unsafe { kCVPixelBufferWidthKey }, &cw),
+        (unsafe { kCVPixelBufferHeightKey }, &ch),
+        (unsafe { kCVPixelBufferPixelFormatTypeKey }, &format),
+    ]);
+    let mut pool: *mut CVPixelBufferPool = null_mut();
+    let status = unsafe { CVPixelBufferPool::create(None, None, Some(attrs.as_opaque()), NonNull::from(&mut pool)) };
+    let Some(pool) = NonNull::new(pool).filter(|_| status == 0).map(|p| unsafe { CFRetained::from_raw(p) }) else {
+        log::warn!("camera: synthetic pool: {status}");
+        return;
+    };
     let started = Instant::now();
     for n in 0u64.. {
         if quit.load(Ordering::Relaxed) {
             break;
         }
-        let mut buffer: *mut CVImageBuffer = null_mut();
-        let status = unsafe {
-            CVPixelBufferCreate(None, w as usize, h as usize, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, Some(attrs.as_opaque()), NonNull::from(&mut buffer))
-        };
+        let mut buffer: *mut CVPixelBuffer = null_mut();
+        let status = unsafe { CVPixelBufferPool::create_pixel_buffer(None, &pool, NonNull::from(&mut buffer)) };
         if let (0, Some(b)) = (status, NonNull::new(buffer)) {
             let buffer = unsafe { CFRetained::from_raw(b) };
             unsafe {
@@ -377,7 +387,7 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn start(source: &Source, controls: Arc<Controls>, out: Sender<Encoded>, preview: PreviewSlot) -> Result<Capture, String> {
+    pub fn start(source: &Source, controls: Arc<Controls>, out: share::FrameTx, preview: PreviewSlot) -> Result<Capture, String> {
         let shared = Arc::new(Shared {
             state: Mutex::new(SendBox(State { session: None, size: (0, 0), last_encode: None, mirror: None, bitrate: 0, fps: 0, logged: (0, 0) })),
             controls,

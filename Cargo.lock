@@ -8276,6 +8276,7 @@ dependencies = [
  "block2 0.6.2",
  "cpal",
  "dispatch2",
+ "libc",
  "log",
  "nnnoiseless",
  "objc2 0.6.5",

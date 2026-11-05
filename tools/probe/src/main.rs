@@ -23,7 +23,8 @@
 //!     probe call dev-meeting-restore [--out <path>]  rebuild that file from the existing "msteams-rework dev
 //!                                 meeting" chat (read-only GETs; default path as above)
 //!     probe call meetnow [secs] --share <display|title> [--res 1080p|1440p|native] [--fps 15|30|60]
-//!                                 also share the main display or the window whose title contains <title>
+//!                                 also share the main display, the window whose title contains <title>,
+//!                                 or `synthetic` (a moving 1640×1080 texture, no display needed)
 //!                                 (M12), stop 12 s before leaving; --res/--fps raise the caps (default
 //!                                 1080p, 30 fps, like Teams); secs must come before them; --shares N
 //!                                 shares N times with an 8 s pause after each (stop → start cycles)
@@ -1126,8 +1127,8 @@ fn media_stats(s: &teams_media::Stats) -> String {
     let db = dbfs;
     let a = &s.audio;
     format!(
-        "media: udp in {} out {}, audio in {} ({} B) out {}, other rtp {} | decoded {} fec {} plc {} late {} overflow {} underruns {} | mic peak {} mean {} dBFS{}, rx peak {} dBFS",
-        s.udp_in, s.udp_out, s.audio_in, s.audio_in_bytes, s.audio_out, s.other_rtp_in,
+        "media: udp in {} out {}, wakeups {}, audio in {} ({} B) out {}, other rtp {} | decoded {} fec {} plc {} late {} overflow {} underruns {} | mic peak {} mean {} dBFS{}, rx peak {} dBFS",
+        s.udp_in, s.udp_out, s.wakeups, s.audio_in, s.audio_in_bytes, s.audio_out, s.other_rtp_in,
         a.decoded, a.fec, a.concealed, a.late, a.overflow, a.underruns, db(a.mic_peak), db(a.mic_mean), if a.echo_cancelling { " (aec)" } else { "" }, db(a.rx_peak)
     ) + &share_stats(&s.share) + &camera_stats(&s.camera)
 }
@@ -1165,7 +1166,7 @@ fn share_bench(target: &str, secs: u64, bitrate: Option<u32>, quality: teams_med
     let source = share_source(target)?;
     let controls = Arc::new(share::Controls::default());
     let (tx, rx) = std::sync::mpsc::channel();
-    let capture = teams_media::screen::Capture::start(&source, quality.max_size, controls.clone(), tx).map_err(Error::Other)?;
+    let capture = teams_media::screen::Capture::start(&source, quality.max_size, controls.clone(), teams_media::share::FrameTx::new(tx, Default::default())).map_err(Error::Other)?;
     let top = share::ceiling(capture.size, quality.max_fps);
     let bitrate = bitrate.unwrap_or(top);
     let fps = |b| share::capped_fps(b, top, quality.max_fps);
@@ -1218,6 +1219,9 @@ type ShareSource = String;
 #[cfg(target_os = "macos")]
 fn share_source(target: &str) -> Result<ShareSource> {
     use teams_media::screen::{self, SourceKind};
+    if target == screen::SYNTHETIC {
+        return Ok(screen::Source::synthetic());
+    }
     if !screen::has_permission() && !screen::request_permission() {
         return Err(Error::Other("Screen Recording permission is not granted to this terminal".into()));
     }
