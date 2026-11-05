@@ -50,6 +50,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
 - CLI probe: `cargo run -p probe -- <cmd>`. Commands: whoami, sync, chats, history, send, act, sendimg, search, listen, presence, manage, sections-selftest, nss-selftest, `call meetnow|echo [secs]` (live call, alone, max 120 s; `PROBE_CALL_DUMP=<dir>` keeps callback bodies), get <svc> <path>…
 - Dev aids:
   - `PARLEY_DEBUG_OPEN=<n | conv id | tab:activity|teams|calendar|calls|settings | search:<q> | jump:<q> | activity:<n> | filter:<name>>`
+  - `PARLEY_DEBUG_OPEN=call:dev` joins the dev meeting directly (no pre-join screen); `prejoin:dev` shows its pre-join screen; `prejoin:dev:join` turns the camera on and the mic off there, presses Join now after 8 s and leaves 60 s later.
   - `PARLEY_DEBUG_NOTIFY=1`
   - `PARLEY_DEBUG_THEME=light|dark` (overrides the saved theme, for screenshots)
   - `RUST_LOG=…`
@@ -111,7 +112,7 @@ These are listed in `plan.md` under "Deferred checks":
 - `crates/teams-store`: SQLite cache (sidebar, messages, profiles, cursors, kv) and sync.
 - `crates/teams-login`: webview sign-in.
 - `app/`: the gpui desktop app (package and binary `parley`, bundle `Parley.app`, id `rs.parley.app`).
-  - Window: `shell` (main window), `chat_list` (list builder), `conversation`, `composer`, `calendar`, `calls`, `call` (in-call screen).
+  - Window: `shell` (main window), `chat_list` (list builder), `conversation`, `composer`, `calendar`, `calls`, `prejoin` (pre-join screen), `call` (in-call screen).
   - Search, settings and look: `search`, `settings`, `theme`, `avatar`, `links`.
   - Infrastructure: `backend` (tokio bridge, caches), `platform` (dock badge, idle time), `tray` (menu bar icon), `stats`.
 - `tools/probe`: CLI for protocol work.
@@ -119,6 +120,35 @@ These are listed in `plan.md` under "Deferred checks":
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-05: merged dev (lobby, pre-join, cards) into the in-call work
+
+**What:** `git merge dev` into the raise hand / reactions / meeting chat branch. Both sides kept: `CallCmd::{Hand, React, Admit}`, `CallUpdate::{HandFailed, Reaction, Lobby, AdmitError}`, `CallEvent::{Reactions, Admitted}` and dev's `Ended { sub_code }` with `end_reason`. The call screen has the lobby banner over the stage, the lobby waiting screen instead of the stage, and the People/Chat side panel (the People panel shows the lobby section and the raised hands). The lobby banner's View now also opens People (it no longer only hides the banner). The meeting chat's thread is now set in `Shell::start_call` for any meeting target, because the pre-join screen starts the call later. `docs/calling.md`: lobby §20, pre-join §21, raise hand / reactions / chat §22 (references updated).
+
+**Verified:** `cargo test --workspace` and `cargo build -p parley` pass with no new warnings. Live, private debug instance, dev meeting, alone, under 1 minute per join (4 joins: one ran to the 60 s auto-leave and was then killed, three left on SIGTERM with `call: left`): `prejoin:dev:join` shows the pre-join screen with the camera preview, then joins muted with the camera on. Scripted clicks: Raise lit Lower, put ✋ on our tile, showed the "1 raised hand: You" pill and the People panel's "Raised hands (1)". React showed the five-emoji menu and Like floated up our tile. Chat opened the meeting thread with its composer. People came back. Nothing was posted.
+
+**Not verified:** the lobby banner and its View button live (nobody was in the lobby, same as §20).
+
+## 2026-11-05: cards in messages (Adaptive Cards, link previews, hero/thumbnail, connector cards)
+
+**Why:** bot, Workflows and connector messages (Grafana alerts, Opsgenie, Leapsome) showed "Card message (cards are not displayed yet)", and Jira/Confluence/YouTube link previews were missing under messages.
+
+**Format** (`docs/protocol.md`, "Cards in messages"): `RichText/Media_Card` carries a base64 Bot Framework activity in `<Swift b64="…">` (its `attachments`); link previews are Adaptive Cards in `properties.cards` on HTML messages. Card images go through the AMS URL proxy (`…asyncgw…/urlp/v1/url/content?url=…`).
+
+**Code:**
+- `teams_core::cards` (new): `cards(&Message)` parses both places into one element tree (`Card`, `Item`, `Element`). Kept: TextBlock (size, weight, colour, subtle, wrap, maxLines, alignment), RichTextBlock (TextRuns: bold, italic, strikethrough, link), Image (size, px width/height, person, selectAction), ImageSet, Container (styles as a tint, selectAction), ColumnSet/Column (auto, stretch, weighted, px; vertical alignment; separators), FactSet, ActionSet and card actions, spacing and separators, `isVisible: false`. Hero and thumbnail cards and O365 connector `MessageCard`s (title, text, sections with activity header, facts, images; `potentialAction` OpenUri) map onto the same elements. Unknown elements (Media, inputs, …) are skipped; a card with nothing left is dropped. `markdown()` turns card markdown into CommonMark (single line breaks kept). Only http(s) URLs open.
+- `richtext::display`: a `Media_Card` with at least one card is an empty HTML body (the cards are drawn under it); otherwise the old notice stays.
+- `app/src/cards.rs` (new): draws cards natively under the message body (bordered, max 560 px): text through the markdown `TextView` (links open in the browser), Teams host-config sizes and spacing, colours from the theme (`Palette.good/warning/attention` added, light and dark). Action.OpenUrl buttons open the browser; Submit, Execute, ShowCard, ToggleVisibility (and connector ActionCard/HttpPOST) are disabled with the tooltip "Open in Teams to use this".
+- `conversation.rs`: the parsed cards are cached with the display (`Row.app_cards`) and drawn under the body; Copy text on a card message copies the card's text.
+- `ImageCache::resolve_max`: card images larger than 1120 px on a side are downscaled once downloaded (`image` crate, decoders gpui already builds). Opsgenie's 32 px alert icon is a 10000×10000 PNG: without this, opening that channel cost +200 MB (303 vs 102 MB footprint); with it, 111 MB once settled. The one-off decode still spikes memory for a few seconds.
+
+**Verified:**
+- Unit tests (12 new): scrubbed real cards from the cache (Workflows/Grafana alert, Opsgenie alert with facts and ShowCard actions, Leapsome birthday, Jira link preview), an announcement banner (skipped), broken Swift payloads, unknown/hidden elements, unsafe URLs, hero, thumbnail and connector cards (spec-shaped: none in the captures or the cache), markdown line breaks, RichText runs, card plain text, image downscaling. Every card message in Boss's cache parses (667 of 668; the miss is the announcement banner).
+- Screenshots of a private debug instance, light and dark: Workflows alert channel (markdown lists, links, View URL button, separator, footer), Atlassian ChatOps/Opsgenie alert (proxied icon, linked title, FactSet, disabled Acknowledge/Close/…), Confluence link preview in a meeting chat (icon, title link, "Open in Confluence" enabled, "Preview Page" and "Notify" disabled), YouTube preview in a channel thread. Nothing was sent or changed.
+
+**Not verified:** a full Jira preview header on screen (only its button row; Confluence has the same layout and is fully shown); clicking an OpenUrl button (no click step was run); hero/thumbnail/connector cards against real messages; ImageSet, weighted columns and container styles on screen (unit-tested only). Not done: the chat list preview for card messages still shows the Swift fallback text ("Card - access it on …").
+
+**Note:** the Metal Toolchain was missing for part of this session (`xcrun metal` failed, so a fresh `target/` couldn't build gpui's shaders); this worktree built from an APFS clone of `dev/target/debug`. It has been reinstalled since.
 
 ## 2026-11-05: in-call raise hand, reactions and meeting chat
 
@@ -128,7 +158,7 @@ These are listed in `plan.md` under "Deferred checks":
 - **Meeting chat:** Chat in the call bar opens the meeting thread (`MeetingRef.thread_id`) in a 360 pt side panel with the normal `ConversationView`. People and Chat toggle (one side panel at a time; People is still open by default). A red unread badge counts others' new text messages while the panel is closed (`chat::counts_as_unread`). The chat view only exists while open, so read receipts go out only then. A test call has no Chat button.
 - Code: `crates/teams-core/src/calling.rs` (bodies, `Participant::hand`, `parse_reactions`, `CallEvent::Reactions`, `Call::{raise_hand, lower_hand, react}`); `app/src/call/hands.rs` and `app/src/call/chat.rs` (submodules, so `call.rs` changes stay small); `backend` (`CallCmd::Hand/React`, `CallUpdate::Reaction/HandFailed`); `shell` forwards messages and window focus to the call; `video_stage` draws `tile_overlay`.
 - Dev aids: `probe call meetnow [secs] --hand-react` (raise 4 s, like 7 s, heart 9 s, lower 14 s); `PARLEY_DEBUG_SEND_DRY=1` makes `Backend::send` log instead of posting or uploading.
-- Docs: `docs/protocol.md` (publishState, removeState, sendMessage, receiveMessage, publishedStates), `docs/calling.md` §20.
+- Docs: `docs/protocol.md` (publishState, removeState, sendMessage, receiveMessage, publishedStates), `docs/calling.md` §22 (§20 before the merge with the lobby work).
 
 **Verified:**
 - Unit tests for the payloads and their parsing (raise/lower/reaction bodies against capture a; roster hands and `receiveMessage` from capture d) and for the state (hand order, `MyHand`, floating reactions on the right tile and expiry, the unread rule). `cargo test --workspace` and `cargo build -p parley` pass with no new warnings.
@@ -148,6 +178,28 @@ These are listed in `plan.md` under "Deferred checks":
 - The chat panel uses the app theme (light in light mode) next to the dark stage.
 - The React menu covers the top of the side panel while open.
 - **Environment:** on 2026-11-05 the Metal Toolchain went missing after an Xcode reinstall, so fresh gpui build-script runs failed. Boss reinstalled it the same day; builds are normal again.
+
+## 2026-11-05: pre-join screen (camera preview, mic level, devices, join muted / with camera)
+Join (calendar, meeting chat header) now opens a pre-join screen instead of joining at once (`app/src/prejoin.rs`; the shell keeps it with the meeting it joins and draws it full window, like the call screen):
+- The meeting title; a 16:9 camera preview (off by default, Camera switch); a Microphone switch (on by default) with a 12-bar level meter; Microphone / Speaker / Camera dropdowns and the Echo cancellation / Noise suppression switches. These are the same saved settings as Settings → Devices: a change here is saved at once (`PreJoinSettings` → `update_settings`). Then Cancel or Join now.
+- **Camera:** the call's own capture (`webcam::Capture`, preview slot, `SelfView`, drawn with `video_tile::picture`), started off the UI thread. Preview only: nobody asks for layers, so nothing is encoded. Turning it off, Cancel and Join now drop the capture (synchronous `stopRunning`); a start that finishes after the switch went off, the camera changed or the screen closed is stopped at once (`Starts`, unit-tested). Picking another camera restarts it.
+- **Mic level:** `audio::LevelMeter` (new, teams-media): the mic alone on plain cpal, no processing, nothing sent, open only while the screen shows and the mic switch is on; RMS → -60…0 dBFS fill (`meter_fill`, unit-tested). It **never opens official Teams' virtual device** ("Microsoft Teams Audio", `MSLoopbackDriverDevice`; also when it is the system default): `audio::is_teams_loopback`, unit-tested, also used by VPIO's `io_for`. The speaker is not opened by the pre-join screen.
+- **Choices carry into the call** (`Choices::join_options` → `JoinOptions {muted, camera}`, unit-tested): `Backend::start_call(…, muted, …)` sets the media's mute right after it starts (silence from the first frame) and the post-join `updateEndpointState` carries `state{isMuted:true}` (the shape the Mute button already sends; an unmute before the media is up is kept). `CallView` starts with Mute on, and turns the camera on once connected (the path `PARLEY_DEBUG_CAMERA_ON` used). The test call and `call:dev` join directly as before (unmuted, camera off).
+- **Verified** (debug build, private instance, `PARLEY_DEBUG_CAMERA=synthetic PARLEY_DEBUG_CALL_AUDIO=silence`, dev meeting only, alone, about 60 s): `prejoin:dev` shows the screen (camera off, mic on with the default mic; the meter stayed nearly empty in a quiet room); `prejoin:dev:join` showed the synthetic bars in the preview with the mic off, joined with `JoinOptions { muted: true, camera: true }`: the post-join `updateEndpointState {isMuted:true}` succeeded (no warning logged), our tile and list entry showed muted and the button read Unmute (both drawn from our local state), the camera came on after connecting, and the call left at 60 s (`call: left`).
+- **Not verified:** Cancel and the camera switch by real clicks (the code path is the same capture drop the call uses), the light of the real camera going out after Cancel, the dropdowns by click, the mic meter moving with real speech (not tried, to keep the mic test silent), and another client seeing us muted at join (we were alone; the server's roster value for our endpoint was not checked).
+- Build note: Xcode's Metal toolchain is missing on this Mac again (`cannot execute tool 'metal'`); this worktree reused the dev worktree's compiled gpui shaders (a copy of its `target/debug`).
+
+## 2026-11-05: meeting lobby, both sides (admit, admit all, waiting screen, rejection reasons)
+- **Protocol** (`docs/calling.md` §20, `docs/protocol.md`): read from the web bundle (refetched, `calling-pluginless-24b5e59cf0d574dc.js`): `links.admit` / `links.admitAll` payloads, the `admitParticipantSuccess|Failure` and `admitAllStatus` callbacks, the roster's `lobby` endpoint key, `callAcceptance.controllerName: "lobby"` for us, and the lobby end sub-codes (5854 denied, 5855 timed out, 5807 lobby full) with Teams' wording.
+- **Code:** `teams-core::calling` builders and parsers (unit test `lobby_admit_and_wait` on bundle-shaped payloads), `CallEvent::Admitted`, `Ended.sub_code`, `end_reason`. The call runner tracks whether we wait in the lobby (`CallUpdate::Lobby`) and sends admits (`CallHandle::admit`). Call screen: organiser banner "{name} is waiting in the lobby" / "N people waiting in the lobby" with View, a "Waiting in lobby (N)" section on top of the participants list with Admit and Admit all, the system alert sound when the lobby grows, admit errors in the strip; lobby people are no longer listed as in the meeting. Attendee: "Waiting for someone to let you in" with Leave instead of the stage, timer from admission, the rejection reason in the ended strip. The probe logs `lobby` on `call/acceptance` and admit callbacks.
+- **Verified live:** only the organiser side's preconditions (dev meeting, `probe call meetnow 20` and `10`, alone, left with code 0): the admit links are present, `controllerName` is not `lobby`, `participantCounts.lobbyParticipants: 0`, `usersCanAdmitFromLobby: OrganizersAndPresentersOnly`.
+- **Not verified:** anyone actually in the lobby, either side, and the UI was not screenshotted with a lobby (no lobby without a second identity). The dev meeting lets the org straight in; a live test needs an anonymous join (not implemented) or a meeting-options change, both need the coordinator's OK. Deny is not implemented.
+- Note: the Metal toolchain is still missing, so this worktree built from an APFS clone of `dev`'s `target/debug`.
+
+## 2026-11-05: Reset status fixed (PUT with no body, not DELETE)
+- `DELETE /v1/me/forceavailability/` got 401 / 40102. The HARs only have the `PUT`, so I fetched the current web bundle. In `presence-service`, `forceAvailability` exists only as `PUT` (`body: i ? JSON.stringify(i) : void 0`), and its validator accepts an empty body. So the reset is the same `PUT` with no body. `presence::force_availability(None)` now sends exactly that, and a unit test covers the request body (`force_body`). Callers are unchanged (avatar menu, tray, `probe presence reset`).
+- **Not verified live:** Boss had set Appear offline himself, so no presence change was sent. Next time Boss's status is forced, check with `probe presence reset` and then `probe presence`.
+- Seen but not changed: the bundle sends Appear offline as `{"availability":"Offline","activity":"OffWork"}`. We send it without the activity. This is noted in `docs/protocol.md`.
 
 ## 2026-11-05: renamed to Parley (app, bundle, Keychain, folders, env vars)
 

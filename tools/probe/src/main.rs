@@ -1417,11 +1417,12 @@ fn print_trouter_event(call: &mut teams_core::calling::Call, at: f32, ev: teams_
         CallEvent::Accepted(a) => {
             let setup = a.answer_sdp.lines().find(|l| l.starts_with("a=setup:")).unwrap_or("");
             log(format!(
-                "<= call/acceptance (acked in the reply): keepalive {} s, {} m-lines, {setup}, ice-lite {}, MP {}",
+                "<= call/acceptance (acked in the reply): keepalive {} s, {} m-lines, {setup}, ice-lite {}, MP {}, lobby {}",
                 a.keepalive_secs,
                 a.answer_sdp.matches("\nm=").count(),
                 a.answer_sdp.contains("a=ice-lite"),
                 a.media_processor.split('/').nth(2).unwrap_or("?"),
+                a.lobby,
             ));
             for c in calling::sdp_candidates(&a.answer_sdp) {
                 log(format!("     MP candidate {c}"));
@@ -1456,7 +1457,8 @@ fn print_trouter_event(call: &mut teams_core::calling::Call, at: f32, ev: teams_
                 log(format!("<= reaction {} from {} ({}{})", r.name, r.mri, &r.endpoint_id[..8.min(r.endpoint_id.len())], if r.endpoint_id == call.me.endpoint_id { ", us" } else { "" }));
             }
         }
-        CallEvent::Ended { code, phrase } => log(format!("<= end: code {code} {phrase}")),
+        CallEvent::Ended { code, sub_code, phrase } => log(format!("<= end: code {code}/{sub_code} {phrase}")),
+        CallEvent::Admitted(r) => log(format!("<= admit: {r:?}")),
         CallEvent::Other(kind) => log(format!("<= {kind}")),
     }
     Some(event)

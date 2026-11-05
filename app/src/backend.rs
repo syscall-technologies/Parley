@@ -606,8 +606,10 @@ impl Backend {
     /// MP's answer. Updates arrive on `updates`; the call always ends with
     /// [`CallUpdate::Ended`], after our leave when we were in.
     /// `quality`: the screen sharing caps (Settings → Screen sharing); `camera`: the saved
-    /// camera (`None` = the system default). The camera starts off.
-    pub fn start_call(&self, target: CallTarget, audio: AudioConfig, quality: Quality, camera: Option<String>, updates: mpsc::UnboundedSender<CallUpdate>) -> CallHandle {
+    /// camera (`None` = the system default). The camera starts off; `muted`: join muted (the
+    /// pre-join screen's mic off), so no mic audio is ever sent before an unmute.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_call(&self, target: CallTarget, audio: AudioConfig, muted: bool, quality: Quality, camera: Option<String>, updates: mpsc::UnboundedSender<CallUpdate>) -> CallHandle {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let me = calling::Me {
@@ -630,7 +632,7 @@ impl Backend {
         let frames = video.clone();
         self.spawn(async move {
             let _done = done_tx;
-            let r = run_call(session, me, target, audio, quality, frames, webcam, cmd_rx, &updates).await;
+            let r = run_call(session, me, target, audio, muted, quality, frames, webcam, cmd_rx, &updates).await;
             *active.lock().unwrap() = None;
             let _ = updates.send(CallUpdate::Ended(r.err()));
         });
@@ -794,6 +796,10 @@ pub enum CallUpdate {
     HandFailed,
     /// Someone else's reaction (ours come back too and are left out: the screen shows them at once).
     Reaction(calling::Reaction),
+    /// We wait in the meeting's lobby (`true`) or were let in (`false`).
+    Lobby(bool),
+    /// Admitting someone from the lobby failed.
+    AdmitError(String),
     /// The call is over; `Some` = why, when it was not our own leave.
     Ended(Option<String>),
 }
@@ -810,6 +816,8 @@ enum CallCmd {
     Hand(bool),
     /// A meeting reaction, by wire name (`calling::REACTIONS`).
     React(&'static str),
+    /// Let these lobby participants (`(mri, name)`) in; `None` = everyone.
+    Admit(Option<Vec<(String, String)>>),
     Leave,
 }
 
@@ -876,6 +884,11 @@ impl CallHandle {
         let _ = self.cmd.send(CallCmd::React(name));
     }
 
+    /// Organiser: let these lobby participants (`(mri, name)`) in, or everyone (`None`).
+    pub fn admit(&self, who: Option<Vec<(String, String)>>) {
+        let _ = self.cmd.send(CallCmd::Admit(who));
+    }
+
     /// Leaves and waits, at most [`LEAVE_TIMEOUT`], until the server has our leave: for
     /// window close and quit, where the process may end right after.
     pub fn leave_blocking(&self) {
@@ -912,11 +925,13 @@ async fn send_requests(
 
 /// One call, start to end. Whatever happens in [`call_loop`] (error, server end, leave
 /// command, handle dropped), we leave if we joined, stop media and unregister.
+#[allow(clippy::too_many_arguments)]
 async fn run_call(
     session: Arc<Session>,
     me: calling::Me,
     target: CallTarget,
     audio: AudioConfig,
+    muted: bool,
     quality: Quality,
     video: Arc<teams_media::video::VideoFrames>,
     webcam: Webcam,
@@ -928,7 +943,7 @@ async fn run_call(
     let trouter_task = tokio::spawn(trouter::run_as(session.clone(), epid.clone(), &calling::TROUTER, tr_tx));
     let mut call = None;
     let mut running = None;
-    let r = call_loop(&session, me, target, audio, quality, video, &webcam, &mut cmds, &mut tr_rx, &mut call, &mut running, updates).await;
+    let r = call_loop(&session, me, target, audio, muted, quality, video, &webcam, &mut cmds, &mut tr_rx, &mut call, &mut running, updates).await;
     if let Some(c) = call.as_ref().filter(|c: &&calling::Call| c.conversation.is_some()) {
         match c.leave(&session).await {
             Ok(()) => log::info!("call: left"),
@@ -951,6 +966,7 @@ async fn call_loop(
     me: calling::Me,
     target: CallTarget,
     audio: AudioConfig,
+    mut muted: bool,
     #[allow(unused_variables)] quality: Quality,
     video: Arc<teams_media::video::VideoFrames>,
     webcam: &Webcam,
@@ -986,13 +1002,15 @@ async fn call_loop(
     let c = call.insert(calling::Call::new(me, &surl));
 
     let mut add = None;
+    let mut roster = Vec::new();
     match &target {
         CallTarget::Meeting(m) => {
             c.open_meeting(session, m).await.map_err(err)?;
-            let roster = c.join_meeting(session, m, &offer).await.map_err(err)?;
-            if !roster.is_empty() {
-                let _ = updates.send(CallUpdate::Roster(roster.into_iter().filter(|p| p.present()).collect()));
+            let joined = c.join_meeting(session, m, &offer).await.map_err(err)?;
+            if !joined.is_empty() {
+                let _ = updates.send(CallUpdate::Roster(joined.iter().filter(|p| p.present()).cloned().collect()));
             }
+            roster = joined.into_iter().filter(|p| p.present()).collect();
         }
         CallTarget::EchoTest => {
             c.start_test_call(session, &offer).await.map_err(err)?;
@@ -1006,7 +1024,8 @@ async fn call_loop(
 
     let mut media = Some(media.with_video(video.clone()));
     let mut audio = Some(audio);
-    let mut roster: Vec<calling::Participant> = Vec::new();
+    // We wait in the lobby (§20): from `call/acceptance`, then our endpoint in the roster.
+    let mut in_lobby = false;
     let mut subs = teams_core::video::Subscriptions::default();
     // Each receive line's `x-source-streamid` (from the answer), and the screen's last wish.
     let mut stream_ids: HashMap<String, u32> = HashMap::new();
@@ -1020,7 +1039,8 @@ async fn call_loop(
     loop {
         tokio::select! {
             cmd = cmds.recv() => match cmd {
-                Some(CallCmd::Mute(muted)) => {
+                Some(CallCmd::Mute(on)) => {
+                    muted = on;
                     if let Some(m) = running.as_ref() {
                         m.set_muted(muted);
                     }
@@ -1134,6 +1154,16 @@ async fn call_loop(
                         log::warn!("call: reaction {name}: {e}");
                     }
                 }
+                Some(CallCmd::Admit(who)) => {
+                    let r = match &who {
+                        Some(who) => c.admit(session, who).await,
+                        None => c.admit_all(session).await,
+                    };
+                    if let Err(e) = r {
+                        log::warn!("call: admit: {e}");
+                        let _ = updates.send(CallUpdate::AdmitError(e.to_string()));
+                    }
+                }
                 Some(CallCmd::Leave) | None => return Ok(()),
             },
             r = async { add.as_mut().unwrap().await }, if add.is_some() => {
@@ -1143,12 +1173,18 @@ async fn call_loop(
             ev = tr_rx.recv() => match ev {
                 Some(Event::Push(push)) => match c.on_callback(&push.path, &push.body) {
                     Some(CallEvent::Accepted(a)) => {
+                        if a.lobby && !in_lobby {
+                            in_lobby = true;
+                            let _ = updates.send(CallUpdate::Lobby(true));
+                        }
                         if let Some(m) = media.take() {
                             let answer = teams_media::msdp::parse_answer(&a.answer_sdp)?;
                             let tx = media_tx.clone();
-                            *running = Some(m.start(&answer, audio.take().unwrap_or_default(), move |ev| {
+                            let m = running.insert(m.start(&answer, audio.take().unwrap_or_default(), move |ev| {
                                 let _ = tx.send(ev);
                             })?);
+                            // Joining muted: silence from the first frame.
+                            m.set_muted(muted);
                             stream_ids = answer.media.iter().filter_map(|l| Some((l.mid.clone(), l.stream_id?))).collect();
                             let requests = wanted.as_ref().map(|(cams, share)| subs.update(cams, *share)).unwrap_or_default();
                             send_requests(session, c, running.as_ref(), &stream_ids, requests).await;
@@ -1162,13 +1198,22 @@ async fn call_loop(
                     Some(CallEvent::Roster(delta)) => {
                         calling::merge_roster(&mut roster, delta);
                         let _ = updates.send(CallUpdate::Roster(roster.clone()));
+                        if let Some(lobby) = calling::self_in_lobby(&roster, &c.me.mri, &c.me.endpoint_id).filter(|l| *l != in_lobby) {
+                            log::info!("call: {}", if lobby { "waiting in the lobby" } else { "admitted from the lobby" });
+                            in_lobby = lobby;
+                            let _ = updates.send(CallUpdate::Lobby(lobby));
+                        }
                     }
                     Some(CallEvent::Reactions(rs)) => {
                         for r in rs.into_iter().filter(|r| r.endpoint_id != c.me.endpoint_id) {
                             let _ = updates.send(CallUpdate::Reaction(r));
                         }
                     }
-                    Some(CallEvent::Ended { code, phrase }) => return Err(format!("the call ended ({code} {phrase})")),
+                    Some(CallEvent::Admitted(Err(e))) => {
+                        log::warn!("call: admit failed: {e}");
+                        let _ = updates.send(CallUpdate::AdmitError(e));
+                    }
+                    Some(CallEvent::Ended { code, sub_code, phrase }) => return Err(calling::end_reason(code, sub_code, &phrase)),
                     Some(CallEvent::Other(kind)) if kind == "call/controlVideoStreaming" => {
                         // The MP asks our camera or share for layers (each sends one: its caps apply).
                         for (source, params) in calling::control_video_streaming(&push.body) {
@@ -1187,8 +1232,8 @@ async fn call_loop(
             Some(ev) = media_rx.recv() => match ev {
                 teams_media::MediaEvent::Connected { .. } => {
                     let _ = updates.send(CallUpdate::Connected);
-                    // The post-join endpoint state, like the web client.
-                    if let Err(e) = c.update_endpoint_state(session, None).await {
+                    // The post-join endpoint state, like the web client; muted if we joined muted.
+                    if let Err(e) = c.update_endpoint_state(session, muted.then_some(true)).await {
                         log::warn!("call: endpoint state: {e}");
                     }
                 }
@@ -1477,10 +1522,25 @@ impl ImageCache {
     /// Image source for a URL in message HTML. Remote images download in the
     /// background; the view is re-rendered once they arrive.
     pub fn resolve(self: &Arc<Self>, url: &str) -> ImageSource {
+        self.load(url, None)
+    }
+
+    /// Like [`Self::resolve`] for images shown small (cards): one larger than `max_px` on a
+    /// side is downscaled after download. Card images can be huge: Opsgenie's 32 px alert
+    /// icon is 10000×10000, 400 MB once decoded.
+    pub fn resolve_max(self: &Arc<Self>, url: &str, max_px: u32) -> ImageSource {
+        self.load(url, Some(max_px))
+    }
+
+    fn load(self: &Arc<Self>, url: &str, max_px: Option<u32>) -> ImageSource {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return ImageSource::from(url.to_string());
         }
-        let (img, download) = self.images.lock().unwrap().get(url, std::time::Instant::now());
+        let key = match max_px {
+            Some(max) => format!("{url}#max{max}"),
+            None => url.to_string(),
+        };
+        let (img, download) = self.images.lock().unwrap().get(&key, std::time::Instant::now());
         if let Some(img) = img {
             return ImageSource::Image(img);
         }
@@ -1492,23 +1552,42 @@ impl ImageCache {
                 } else {
                     ams::fetch_public(this.session.http(), &url, MAX_IMAGE_BYTES).await
                 };
+                let bytes = match (bytes, max_px) {
+                    (Ok(b), Some(max)) => Ok(tokio::task::spawn_blocking(move || downscale(b, max)).await.unwrap_or_default()),
+                    (bytes, _) => bytes,
+                };
                 let mut images = this.images.lock().unwrap();
                 match bytes.map(|b| (sniff_format(&b), b)) {
                     Ok((Some(format), bytes)) => {
                         let size = bytes.len();
-                        images.ready(&url, Arc::new(Image::from_bytes(format, bytes)), size);
+                        images.ready(&key, Arc::new(Image::from_bytes(format, bytes)), size);
                         let _ = this.ready.send(());
                     }
                     // Not an image format we can show: don't download it again.
-                    Ok((None, _)) => images.missing(&url),
+                    Ok((None, _)) => images.missing(&key),
                     Err(e) => {
                         log::warn!("image download failed: {e}");
-                        images.failed(&url, std::time::Instant::now());
+                        images.failed(&key, std::time::Instant::now());
                     }
                 }
             });
         }
         ImageSource::Image(self.placeholder.clone())
+    }
+}
+
+/// An image larger than `max` px on a side, as a PNG that fits; others (and ones we can't
+/// decode) unchanged. A downscaled GIF keeps only its first frame.
+fn downscale(bytes: Vec<u8>, max: u32) -> Vec<u8> {
+    let fits = imagesize::blob_size(&bytes).is_ok_and(|s| s.width <= max as usize && s.height <= max as usize);
+    if fits {
+        return bytes;
+    }
+    let Ok(img) = image::load_from_memory(&bytes) else { return bytes };
+    let mut out = std::io::Cursor::new(Vec::new());
+    match img.thumbnail(max, max).write_to(&mut out, image::ImageFormat::Png) {
+        Ok(()) => out.into_inner(),
+        Err(_) => bytes,
     }
 }
 
@@ -1622,6 +1701,20 @@ impl AvatarCache {
 mod tests {
     use super::*;
     use teams_core::csa::ConversationFolders;
+
+    #[test]
+    fn huge_card_images_are_downscaled() {
+        let png = |w, h| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(w, h).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let small = png(40, 30);
+        assert_eq!(downscale(small.clone(), 100), small);
+        let size = imagesize::blob_size(&downscale(png(1000, 250), 100)).unwrap();
+        assert_eq!((size.width, size.height), (100, 25));
+        assert_eq!(downscale(b"not an image".to_vec(), 100), b"not an image");
+    }
 
     /// Quit with a call: Leave is sent, and we go on as soon as the call task is done.
     #[test]

@@ -352,6 +352,31 @@ pub fn leave_body(me: &Me) -> Value {
     })
 }
 
+/// `links.admit` (organiser, §20): let these lobby participants (`(mri, displayName)`) in.
+/// The server answers on `admitParticipantSuccess` / `admitParticipantFailure`.
+pub fn admit_body(me: &Me, cb: &Callbacks, to: &[(String, String)]) -> Value {
+    let to: Vec<Value> = to.iter().map(|(id, name)| json!({"id": id, "displayName": name})).collect();
+    json!({
+        "participants": {"from": me.json(), "to": to},
+        "links": {
+            "admitFailure": cb.link("conversation/admitParticipantFailure"),
+            "admitSuccess": cb.link("conversation/admitParticipantSuccess"),
+        },
+        "debugContent": {"causeId": uuid_v4()},
+    })
+}
+
+/// `links.admitAll` (organiser, §20): everyone in the lobby. The server answers on
+/// `admitAllStatus` with this `operationId`.
+pub fn admit_all_body(me: &Me, cb: &Callbacks, operation_id: &str) -> Value {
+    json!({
+        "participants": {"from": me.json()},
+        "links": {"admitAllStatus": cb.link("conversation/admitAllStatus")},
+        "operationId": operation_id,
+        "debugContent": {"causeId": operation_id},
+    })
+}
+
 /// Screenshare, step 1 (`links.updateParticipantProperties`, capture c): we become the screen
 /// sharer. `sequenceNumber` was 1 for every share in the capture.
 pub fn screen_sharer_body(me: &Me, cb: &Callbacks) -> Value {
@@ -458,6 +483,8 @@ pub struct Acceptance {
     pub keepalive_secs: u64,
     /// `debugContent.MPInstanceServiceUri`, the media processor serving us.
     pub media_processor: String,
+    /// `controllerName` is `lobby`: we joined but wait in the meeting's lobby (§20).
+    pub lobby: bool,
 }
 
 pub fn parse_acceptance(v: &Value) -> Option<Acceptance> {
@@ -467,6 +494,7 @@ pub fn parse_acceptance(v: &Value) -> Option<Acceptance> {
         answer_sdp: a.pointer("/mediaContent/blob").and_then(Value::as_str).unwrap_or("").to_string(),
         keepalive_secs: a.get("callKeepAliveInterval").and_then(Value::as_u64).unwrap_or(0),
         media_processor: v.pointer("/debugContent/MPInstanceServiceUri").and_then(Value::as_str).unwrap_or("").to_string(),
+        lobby: a.get("controllerName").and_then(Value::as_str) == Some("lobby"),
     })
 }
 
@@ -610,6 +638,55 @@ pub fn control_video_streaming(v: &Value) -> Vec<(u64, Vec<String>)> {
         .collect()
 }
 
+/// Who waits in the lobby: participants with a `lobby` endpoint and none in the call.
+pub fn lobby(roster: &[Participant]) -> Vec<&Participant> {
+    roster.iter().filter(|p| p.endpoints.iter().any(|e| e.in_lobby) && !p.endpoints.iter().any(|e| e.in_call)).collect()
+}
+
+/// Our own endpoint in the roster: `Some(true)` while it waits in the lobby, `Some(false)` once
+/// it is in the call (admitted), `None` while the roster doesn't have it.
+pub fn self_in_lobby(roster: &[Participant], mri: &str, endpoint_id: &str) -> Option<bool> {
+    let e = roster.iter().filter(|p| p.mri == mri).flat_map(|p| &p.endpoints).find(|e| e.id == endpoint_id)?;
+    Some(e.in_lobby && !e.in_call)
+}
+
+/// What to tell the user when a call ends on the server's side: Teams' wording for the lobby
+/// sub-codes (`DeniedInLobby` 5854, `TimedOutInLobby` 5855, `MaxLobbyParticipantLimitReached`
+/// 5807), the raw code otherwise.
+pub fn end_reason(code: i64, sub_code: i64, phrase: &str) -> String {
+    match sub_code {
+        5854 => "Sorry, but you were denied access to the meeting.".into(),
+        5855 => "Sorry, no one has responded to your request to join. Please try again.".into(),
+        5807 => "The meeting lobby is full right now. Please try again in a few minutes.".into(),
+        _ => format!("the call ended ({code} {phrase})"),
+    }
+}
+
+/// The outcome of an admit callback: `admitParticipantSuccess` `{participants:[mri…]}`,
+/// `admitParticipantFailure` `{participants:{mri:{code, subCode, phrase}}}`, `admitAllStatus`
+/// `{transactionResponse:{operationId, result:{code, subCode}}}` (0 or 2xx is success).
+fn admit_result(kind: &str, body: &Value) -> std::result::Result<(), String> {
+    match kind {
+        "conversation/admitParticipantFailure" => {
+            let why = body.get("participants").and_then(Value::as_object).and_then(|m| m.values().next()).map(|f| {
+                let code = f.get("code").and_then(Value::as_i64).unwrap_or(0);
+                format!("{code} {}", f.get("phrase").and_then(Value::as_str).unwrap_or(""))
+            });
+            Err(why.unwrap_or_default().trim().to_string())
+        }
+        "conversation/admitAllStatus" => {
+            let result = body.pointer("/transactionResponse/result");
+            let code = result.and_then(|r| r.get("code")).and_then(Value::as_i64).unwrap_or(0);
+            if code == 0 || (200..300).contains(&code) {
+                Ok(())
+            } else {
+                Err(format!("{code} {}", result.and_then(|r| r.get("phrase")).and_then(Value::as_str).unwrap_or("")).trim().to_string())
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Applies a `rosterUpdate` delta: changed participants replace their entry (by MRI) or
 /// are added, and those who left are removed.
 pub fn merge_roster(roster: &mut Vec<Participant>, delta: Vec<Participant>) {
@@ -644,7 +721,9 @@ pub enum CallEvent {
     /// `conversation/receiveMessage` reactions (ours come back too).
     Reactions(Vec<Reaction>),
     /// `call/end` or `conversation/conversationEnd`.
-    Ended { code: i64, phrase: String },
+    Ended { code: i64, sub_code: i64, phrase: String },
+    /// An admit or admit-all callback: `Err` with the server's reason when it failed.
+    Admitted(std::result::Result<(), String>),
     /// Any other callback, by kind (`conversation/updateParticipantPropertiesStatus`, ...).
     Other(String),
 }
@@ -708,9 +787,11 @@ impl Call {
                 let end = body.get("callEnd").or_else(|| body.get("conversationEnd")).unwrap_or(body);
                 CallEvent::Ended {
                     code: end.get("code").and_then(Value::as_i64).unwrap_or(0),
+                    sub_code: end.get("subCode").and_then(Value::as_i64).unwrap_or(0),
                     phrase: end.get("phrase").and_then(Value::as_str).unwrap_or("").to_string(),
                 }
             }
+            "conversation/admitParticipantSuccess" | "conversation/admitParticipantFailure" | "conversation/admitAllStatus" => CallEvent::Admitted(admit_result(&kind, body)),
             _ => CallEvent::Other(kind),
         })
     }
@@ -835,6 +916,20 @@ impl Call {
     pub async fn react(&self, session: &Session, name: &str) -> Result<()> {
         let url = self.link("sendMessage")?;
         post(session, &self.chain_id, &url, &reaction_body(&self.me, name)).await?;
+        Ok(())
+    }
+
+    /// Organiser: let these lobby participants (`(mri, displayName)`) in.
+    pub async fn admit(&self, session: &Session, to: &[(String, String)]) -> Result<()> {
+        let url = self.link("admit")?;
+        post(session, &self.chain_id, &url, &admit_body(&self.me, &self.cb, to)).await?;
+        Ok(())
+    }
+
+    /// Organiser: let everyone in the lobby in.
+    pub async fn admit_all(&self, session: &Session) -> Result<()> {
+        let url = self.link("admitAll")?;
+        post(session, &self.chain_id, &url, &admit_all_body(&self.me, &self.cb, &uuid_v4())).await?;
         Ok(())
     }
 
@@ -1426,10 +1521,63 @@ mod tests {
         assert!(matches!(call.on_callback(&path("conversation/conversationUpdate"), &upd), Some(CallEvent::ConversationUpdate(_))));
         assert_eq!(call.link("leave").unwrap(), "https://fp/leave");
         let end = json!({"callEnd": {"reason": "noError", "code": 0, "subCode": 0, "phrase": "CallEndReasonLocalUserInitiated"}});
-        let Some(CallEvent::Ended { code, phrase }) = call.on_callback(&path("call/end"), &end) else { panic!() };
+        let Some(CallEvent::Ended { code, phrase, .. }) = call.on_callback(&path("call/end"), &end) else { panic!() };
         assert_eq!((code, phrase.as_str()), (0, "CallEndReasonLocalUserInitiated"));
         assert!(matches!(call.on_callback(&path("conversation/rosterUpdate"), &json!({"participants": {}})), Some(CallEvent::Roster(v)) if v.is_empty()));
         assert!(matches!(call.on_callback(&path("conversation/receiveMessage"), &json!({})), Some(CallEvent::Reactions(v)) if v.is_empty()));
+    }
+
+    /// The lobby (§20): payload shapes from the web client's builders (`AV` admit, `GV`
+    /// admitAll) and handlers (`fromRosterEndpoints`, `applyLobbyStateIfNeeded`,
+    /// `handleAdmitAllStatus`, `internalHandleAdmitParticipant{Success,Failure}`).
+    #[test]
+    fn lobby_admit_and_wait() {
+        let cb = Callbacks::new(SURL, "s");
+        let admit = admit_body(&me(), &cb, &[("8:guest:x".into(), "Guest X".into())]);
+        assert_eq!(admit["participants"]["from"]["id"], me().mri);
+        assert_eq!(admit["participants"]["to"], json!([{"id": "8:guest:x", "displayName": "Guest X"}]));
+        assert!(admit["links"]["admitSuccess"].as_str().unwrap().ends_with("/conversation/admitParticipantSuccess/"));
+        assert!(admit["links"]["admitFailure"].as_str().unwrap().ends_with("/conversation/admitParticipantFailure/"));
+        let all = admit_all_body(&me(), &cb, "op1");
+        assert_eq!((all["operationId"].clone(), all["debugContent"]["causeId"].clone()), (json!("op1"), json!("op1")));
+        assert!(all["links"]["admitAllStatus"].as_str().unwrap().ends_with("/conversation/admitAllStatus/"));
+        assert!(all["participants"].get("to").is_none());
+
+        // A roster with one person in the call, one waiting, and our own endpoint waiting.
+        let r = parse_roster(&json!({"participants": {
+            "8:orgid:org": {"details": {"displayName": "Organiser"}, "endpoints": {"e1": {"participantId": "p1", "call": {"mediaStreams": []}}}},
+            "8:guest:x": {"details": {"displayName": "Guest X"}, "endpoints": {"e2": {"participantId": "p2", "lobby": {"mediaStreams": []}}}},
+            "8:orgid:me": {"details": {"displayName": "Me"}, "endpoints": {"mine": {"participantId": "p3", "lobby": {}}}}}}));
+        let mut waiting: Vec<&str> = lobby(&r).iter().map(|p| p.name.as_str()).collect();
+        waiting.sort();
+        assert_eq!(waiting, ["Guest X", "Me"]);
+        assert_eq!(self_in_lobby(&r, "8:orgid:me", "mine"), Some(true));
+        assert_eq!(self_in_lobby(&r, "8:orgid:me", "other device"), None);
+        assert_eq!(self_in_lobby(&r, "8:orgid:org", "e1"), Some(false), "in the call");
+
+        // `controllerName: "lobby"` on the acceptance puts us in the lobby.
+        let acc = |name: &str| json!({"callAcceptance": {"controllerName": name, "mediaContent": {"blob": "v=0"}}});
+        assert!(parse_acceptance(&acc("lobby")).unwrap().lobby);
+        assert!(!parse_acceptance(&acc("conversation")).unwrap().lobby);
+
+        let mut call = Call::new(me(), SURL);
+        let session = call.session_id.clone();
+        let path = |kind: &str| format!("/v4/f/AbCd/callAgent/{session}/12345678/{kind}/");
+        let ok = json!({"participants": ["8:guest:x"]});
+        assert!(matches!(call.on_callback(&path("conversation/admitParticipantSuccess"), &ok), Some(CallEvent::Admitted(Ok(())))));
+        let failed = json!({"participants": {"8:guest:x": {"code": 404, "subCode": 0, "phrase": "Not found"}}});
+        assert!(matches!(call.on_callback(&path("conversation/admitParticipantFailure"), &failed), Some(CallEvent::Admitted(Err(e))) if e == "404 Not found"));
+        let all_ok = json!({"transactionResponse": {"operationId": "op1", "result": {"code": 200, "subCode": 0}}});
+        assert!(matches!(call.on_callback(&path("conversation/admitAllStatus"), &all_ok), Some(CallEvent::Admitted(Ok(())))));
+        let all_bad = json!({"transactionResponse": {"operationId": "op1", "result": {"code": 403, "phrase": "Forbidden"}}});
+        assert!(matches!(call.on_callback(&path("conversation/admitAllStatus"), &all_bad), Some(CallEvent::Admitted(Err(e))) if e == "403 Forbidden"));
+
+        // Rejected from the lobby: `call/end` with the lobby sub-codes.
+        let denied = json!({"callEnd": {"code": 403, "subCode": 5854, "phrase": "DeniedInLobby"}});
+        let Some(CallEvent::Ended { code, sub_code, phrase }) = call.on_callback(&path("call/end"), &denied) else { panic!() };
+        assert_eq!(end_reason(code, sub_code, &phrase), "Sorry, but you were denied access to the meeting.");
+        assert!(end_reason(408, 5855, "").starts_with("Sorry, no one has responded"));
+        assert_eq!(end_reason(0, 0, "CallEndReasonLocalUserInitiated"), "the call ended (0 CallEndReasonLocalUserInitiated)");
     }
 
     #[test]

@@ -32,6 +32,7 @@ use crate::calls::CallsView;
 use crate::chat_list::{self, Filter, Item, RowKind, Section};
 use crate::conversation::{ConversationView, JumpMissed, OpenChatWith, format_time};
 use crate::platform;
+use crate::prejoin::{JoinNow, JoinOptions, PreJoinCancelled, PreJoinSettings, PreJoinView};
 use crate::settings::{MessageLayout, Settings, ShareFrameRate, ShareResolution, ThemePref};
 use crate::theme;
 use crate::stats::StatsView;
@@ -232,6 +233,8 @@ pub struct Shell {
     /// The call in progress (M11) and whether its screen is up (else a bar to return).
     call: Option<Entity<CallView>>,
     call_visible: bool,
+    /// The pre-join screen and the meeting it joins; it covers the window like the call screen.
+    prejoin: Option<(Entity<PreJoinView>, teams_core::calling::MeetingRef)>,
     /// Settings → Devices: (inputs, outputs), listed when the page is first shown.
     audio_devices: Option<(Vec<DeviceInfo>, Vec<DeviceInfo>)>,
     /// Cameras for Settings → Devices, listed with the audio devices.
@@ -308,6 +311,7 @@ impl Shell {
             calls: None,
             call: None,
             call_visible: false,
+            prejoin: None,
             audio_devices: None,
             cameras: Vec::new(),
             search_input: None,
@@ -379,7 +383,7 @@ impl Shell {
     }
 
     /// Starts a call with the saved devices and shows its screen. One call at a time.
-    fn start_call(&mut self, target: CallTarget, title: SharedString, cx: &mut Context<Self>) {
+    fn start_call(&mut self, target: CallTarget, title: SharedString, join: JoinOptions, cx: &mut Context<Self>) {
         let Some(backend) = self.backend() else { return };
         if self.call.is_some() {
             self.call_visible = true;
@@ -394,9 +398,17 @@ impl Shell {
             Ok("silence") => audio = AudioConfig { source: Source::Silence, sink: Sink::Discard, processing },
             _ => {}
         }
+        // A meeting's chat, for the in-call Chat panel.
+        let chat = match &target {
+            CallTarget::Meeting(m) => Some((m.thread_id.clone(), self.members(&m.thread_id))),
+            _ => None,
+        };
         let (tx, rx) = mpsc::unbounded_channel();
-        let handle = backend.start_call(target, audio, self.settings.share_quality(), self.settings.camera_device.clone(), tx);
-        let view = cx.new(|cx| CallView::new(backend, handle, rx, title, cx));
+        let handle = backend.start_call(target, audio, join.muted, self.settings.share_quality(), self.settings.camera_device.clone(), tx);
+        let view = cx.new(|cx| CallView::new(backend, handle, rx, title, join, cx));
+        if let Some((thread, members)) = chat {
+            view.update(cx, |call, _| call.set_chat(thread, members));
+        }
         cx.subscribe(&view, |shell, _, _: &CallClosed, cx| {
             shell.call = None;
             shell.call_visible = false;
@@ -415,8 +427,9 @@ impl Shell {
     }
 
     /// Every in-app join goes through here and logs what asked for it (`source`), with our own
-    /// frames of the call stack in debug builds.
-    fn join_dev_meeting(&mut self, title: SharedString, source: &str, cx: &mut Context<Self>) {
+    /// frames of the call stack in debug builds. `prejoin`: the pre-join screen first (Join
+    /// buttons); without it the call starts at once, unmuted with the camera off (`call:dev`).
+    fn join_dev_meeting(&mut self, title: SharedString, source: &str, prejoin: bool, cx: &mut Context<Self>) {
         log::info!("call: join requested by {source}");
         #[cfg(debug_assertions)]
         {
@@ -425,15 +438,36 @@ impl Shell {
             log::info!("call: join stack: {}", frames.join(" < "));
         }
         match self.backend().and_then(|b| crate::call::dev_meeting(&b)) {
-            Some(m) => {
-                let (thread, members) = (m.thread_id.clone(), self.members(&m.thread_id));
-                self.start_call(CallTarget::Meeting(m), title, cx);
-                if let Some(call) = &self.call {
-                    call.update(cx, |call, _| call.set_chat(thread, members));
-                }
-            }
+            Some(m) if prejoin && self.call.is_none() => self.open_prejoin(m, title, cx),
+            Some(m) => self.start_call(CallTarget::Meeting(m), title, JoinOptions::default(), cx),
             None => self.notify_error("No dev test meeting (run probe call dev-meeting-restore)", cx),
         }
+    }
+
+    fn open_prejoin(&mut self, meeting: teams_core::calling::MeetingRef, title: SharedString, cx: &mut Context<Self>) {
+        if self.prejoin.is_some() {
+            return;
+        }
+        let settings = self.settings.clone();
+        let view = cx.new(|cx| PreJoinView::new(title.clone(), settings, cx));
+        cx.subscribe(&view, |shell, _, e: &PreJoinSettings, cx| {
+            let new = e.0.clone();
+            shell.update_settings(cx, |s| *s = new);
+        })
+        .detach();
+        cx.subscribe(&view, move |shell, _, e: &JoinNow, cx| {
+            if let Some((_, m)) = shell.prejoin.take() {
+                shell.start_call(CallTarget::Meeting(m), title.clone(), e.0, cx);
+            }
+        })
+        .detach();
+        cx.subscribe(&view, |shell, _, _: &PreJoinCancelled, cx| {
+            shell.prejoin = None;
+            cx.notify();
+        })
+        .detach();
+        self.prejoin = Some((view, meeting));
+        cx.notify();
     }
 
     fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
@@ -636,9 +670,9 @@ impl Shell {
                         }
                         let joined = this.update(cx, |shell, cx| {
                             if what == "dev" {
-                                shell.join_dev_meeting(crate::call::DEV_MEETING_TITLE.into(), "PARLEY_DEBUG_OPEN=call:dev", cx);
+                                shell.join_dev_meeting(crate::call::DEV_MEETING_TITLE.into(), "PARLEY_DEBUG_OPEN=call:dev", false, cx);
                             } else {
-                                shell.start_call(CallTarget::EchoTest, "Test call".into(), cx);
+                                shell.start_call(CallTarget::EchoTest, "Test call".into(), JoinOptions::default(), cx);
                             }
                         });
                         if joined.is_err() {
@@ -653,6 +687,33 @@ impl Shell {
                     }
                 })
                 .detach();
+            } else if let Some(what) = target.strip_prefix("prejoin:dev") {
+                // The dev meeting's pre-join screen. `prejoin:dev:join`: camera on and mic off
+                // there, Join now after 8 s, left after 60 s (the choices carried into the call).
+                self.join_dev_meeting(crate::call::DEV_MEETING_TITLE.into(), "PARLEY_DEBUG_OPEN=prejoin:dev", true, cx);
+                if what == ":join" {
+                    if let Some((p, _)) = &self.prejoin {
+                        p.update(cx, |p, cx| {
+                            p.toggle_camera(cx);
+                            p.toggle_mic(cx);
+                        });
+                    }
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(8)).await;
+                        let _ = this.update(cx, |shell, cx| {
+                            if let Some((p, _)) = shell.prejoin.clone() {
+                                p.update(cx, |p, cx| p.join_now(cx));
+                            }
+                        });
+                        cx.background_executor().timer(Duration::from_secs(60)).await;
+                        let _ = this.update(cx, |shell, cx| {
+                            if let Some(c) = &shell.call {
+                                c.update(cx, |c, _| c.leave_blocking());
+                            }
+                        });
+                    })
+                    .detach();
+                }
             } else if let Some(q) = target.strip_prefix("jump:") {
                 self.debug_jump = true;
                 self.run_search(q.to_string(), cx);
@@ -1406,7 +1467,7 @@ impl Shell {
                 shell.open(e.id.clone(), e.title.clone(), cx);
             })
             .detach();
-            cx.subscribe(&view, |shell, _, e: &JoinMeeting, cx| shell.join_dev_meeting(e.title.clone(), &e.source, cx)).detach();
+            cx.subscribe(&view, |shell, _, e: &JoinMeeting, cx| shell.join_dev_meeting(e.title.clone(), &e.source, true, cx)).detach();
             self.calendar = Some(view);
         }
         self.calendar.clone()
@@ -1693,7 +1754,7 @@ impl Shell {
                     .label("Make a test call")
                     .small()
                     .disabled(self.call.is_some())
-                    .on_click(cx.listener(|shell, _, _, cx| shell.start_call(CallTarget::EchoTest, "Test call".into(), cx)))
+                    .on_click(cx.listener(|shell, _, _, cx| shell.start_call(CallTarget::EchoTest, "Test call".into(), JoinOptions::default(), cx)))
                     .into_any_element(),
                 theme,
             ))
@@ -2288,7 +2349,7 @@ impl Shell {
             view
         });
         cx.subscribe(&view, |shell, _, event: &OpenChatWith, cx| shell.open_chat_with(&event.0, cx)).detach();
-        cx.subscribe(&view, |shell, _, e: &JoinMeeting, cx| shell.join_dev_meeting(e.title.clone(), &e.source, cx)).detach();
+        cx.subscribe(&view, |shell, _, e: &JoinMeeting, cx| shell.join_dev_meeting(e.title.clone(), &e.source, true, cx)).detach();
         cx.subscribe(&view, |shell, _, _: &JumpMissed, cx| {
             shell.notify_info("Couldn't find that message in the history; showing the latest messages.", cx)
         })
@@ -3103,6 +3164,7 @@ impl Render for Shell {
             }
         }
         let call_screen = self.call.clone().filter(|_| self.call_visible);
+        let prejoin = self.prejoin.as_ref().map(|(p, _)| p.clone());
         let call_bar = self.call.clone().filter(|_| !self.call_visible).map(|call| {
             let c = call.read(cx);
             div()
@@ -3128,6 +3190,7 @@ impl Render for Shell {
             // The call screen covers it all: drawing only it keeps video frames (up to 30 a
             // second per tile) from re-rendering the chat list and conversation under it.
             State::Ready(_) if call_screen.is_some() => div().size_full().children(call_screen.clone()).into_any_element(),
+            State::Ready(_) if prejoin.is_some() => div().size_full().children(prejoin).into_any_element(),
             State::Ready(_) => div()
                 .relative()
                 .flex()

@@ -1,0 +1,226 @@
+[
+ {
+  "appId": "00000000-0000-0000-0000-000000000000",
+  "cardClientId": "app-preview-card-ps0",
+  "appName": "Jira",
+  "appIcon": "https://de-prod.asyncgw.teams.microsoft.com/urlp/v1/url/content?url=https%3a%2f%2fres.cdn.office.net%2fteamsappdata%2fais_prod_v1%2fevergreen-assets%2f00000000-0000-0000-0000-000000000000%2f2026102620232948%2f00000000-0000-0000-0000-000000000000_largeimage.png",
+  "content": {
+   "type": "AdaptiveCard",
+   "body": [
+    {
+     "columns": [
+      {
+       "width": "34px",
+       "items": [
+        {
+         "size": "medium",
+         "url": "https://de-prod.asyncgw.teams.microsoft.com/urlp/v1/url/content?url=https%3a%2f%2fproduct-integrations-cdn.atl-paas.net%2fjira-issuetype%2flarge%2ftask.png",
+         "width": "30px",
+         "height": "30px",
+         "spacing": "None",
+         "type": "Image"
+        }
+       ],
+       "verticalContentAlignment": "center",
+       "type": "Column"
+      },
+      {
+       "width": "stretch",
+       "items": [
+        {
+         "maxLines": 2,
+         "text": "[INFRA-1: Investigate connection timeouts on dev](https://example.atlassian.net/browse/INFRA-1?atlOrigin=x)",
+         "weight": "bolder",
+         "wrap": true,
+         "type": "TextBlock"
+        },
+        {
+         "isSubtle": true,
+         "maxLines": 1,
+         "size": "small",
+         "text": "Assigned to A Person",
+         "spacing": "None",
+         "type": "TextBlock"
+        }
+       ],
+       "verticalContentAlignment": "center",
+       "type": "Column"
+      }
+     ],
+     "type": "ColumnSet"
+    },
+    {
+     "items": [
+      {
+       "columns": [
+        {
+         "width": "16px",
+         "items": [
+          {
+           "size": "small",
+           "url": "https://de-prod.asyncgw.teams.microsoft.com/urlp/v1/url/content?url=https%3a%2f%2fproduct-integrations-cdn.atl-paas.net%2fjira-priority%2fsmall%2fmedium.png",
+           "width": "13px",
+           "height": "13px",
+           "spacing": "None",
+           "type": "Image"
+          }
+         ],
+         "verticalContentAlignment": "center",
+         "type": "Column"
+        },
+        {
+         "width": "auto",
+         "items": [
+          {
+           "maxLines": 2,
+           "size": "small",
+           "text": "**Urgent**",
+           "wrap": true,
+           "type": "TextBlock"
+          }
+         ],
+         "spacing": "None",
+         "type": "Column"
+        },
+        {
+         "width": "3px",
+         "items": [
+          {
+           "size": "small",
+           "text": "|",
+           "type": "TextBlock"
+          }
+         ],
+         "spacing": "small",
+         "type": "Column"
+        },
+        {
+         "width": "auto",
+         "items": [
+          {
+           "color": "accent",
+           "maxLines": 2,
+           "size": "small",
+           "text": "**REVIEW**",
+           "wrap": true,
+           "type": "TextBlock"
+          }
+         ],
+         "spacing": "small",
+         "type": "Column"
+        }
+       ],
+       "type": "ColumnSet"
+      }
+     ],
+     "spacing": "small",
+     "type": "Container"
+    },
+    {
+     "items": [
+      {
+       "columns": [
+        {
+         "width": "stretch",
+         "items": [
+          {
+           "actions": [
+            {
+             "data": {
+              "msteams": {
+               "type": "task/fetch"
+              },
+              "command": "comment",
+              "cloudId": "00000000-0000-0000-0000-000000000000",
+              "issueId": "1",
+              "issueKey": "INFRA-1",
+              "taskModuleRequestSource": "issueMECard"
+             },
+             "title": "Comment",
+             "style": "positive",
+             "type": "Action.Submit"
+            },
+            {
+             "data": {
+              "msteams": {
+               "type": "task/fetch"
+              },
+              "command": "editIssue",
+              "cloudId": "00000000-0000-0000-0000-000000000000",
+              "issueId": "1",
+              "issueKey": "INFRA-1",
+              "taskModuleRequestSource": "issueMECard"
+             },
+             "title": "Edit",
+             "type": "Action.Submit"
+            }
+           ],
+           "type": "ActionSet"
+          }
+         ],
+         "type": "Column"
+        },
+        {
+         "width": "auto",
+         "items": [
+          {
+           "actions": [
+            {
+             "data": {
+              "command": "modifyChannelNotifications",
+              "msteams": {
+               "type": "task/fetch"
+              },
+              "taskModuleRequestSource": "issueMECard",
+              "taskParams": {
+               "addNew": true,
+               "cloudId": "00000000-0000-0000-0000-000000000000",
+               "cloudName": "example",
+               "projectName": "Infrastructure",
+               "projectKey": "INFRA",
+               "issueKey": "INFRA-1"
+              }
+             },
+             "title": "🔔 Notify",
+             "type": "Action.Submit"
+            }
+           ],
+           "type": "ActionSet"
+          }
+         ],
+         "type": "Column"
+        }
+       ],
+       "type": "ColumnSet"
+      }
+     ],
+     "verticalContentAlignment": "center",
+     "spacing": "medium",
+     "height": "stretch",
+     "type": "Container"
+    }
+   ],
+   "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+   "version": "1.5",
+   "refresh": {
+    "action": {
+     "verb": "userRefresh",
+     "data": {
+      "adaptiveCardType": "issueCard",
+      "cardContext": "unfurl",
+      "cloudId": "00000000-0000-0000-0000-000000000000",
+      "issueId": "1"
+     },
+     "type": "Action.Execute"
+    }
+   },
+   "msTeams": {
+    "width": "full"
+   },
+   "metadata": {
+    "webUrl": "https://example.atlassian.net/browse/INFRA-1?atlOrigin=x"
+   }
+  },
+  "contentType": "application/vnd.microsoft.card.adaptive"
+ }
+]

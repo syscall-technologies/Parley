@@ -1,0 +1,33 @@
+{
+ "attachments": [
+  {
+   "content": {
+    "type": "AdaptiveCard",
+    "body": [
+     {
+      "size": "medium",
+      "text": "🎊 Happy Birthday Alex Example!",
+      "weight": "bolder",
+      "wrap": true,
+      "type": "TextBlock"
+     },
+     {
+      "text": "Hooray! It's Alex Example's birthday today! 🎂\r",
+      "wrap": true,
+      "type": "TextBlock"
+     }
+    ],
+    "actions": [
+     {
+      "url": "https://www.leapsome.com/app/#/profile/000000000000000000000000",
+      "title": "View user",
+      "type": "Action.OpenUrl"
+     }
+    ],
+    "$schema": "https://adaptivecards.io/schemas/adaptive-card.json",
+    "version": "1.5"
+   },
+   "contentType": "application/vnd.microsoft.card.adaptive"
+  }
+ ]
+}

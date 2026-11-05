@@ -1,0 +1,273 @@
+{
+ "attachments": [
+  {
+   "content": {
+    "type": "AdaptiveCard",
+    "body": [
+     {
+      "items": [
+       {
+        "columns": [
+         {
+          "width": "auto",
+          "items": [
+           {
+            "altText": "Alert",
+            "size": "small",
+            "url": "https://de-prod.asyncgw.teams.microsoft.com/urlp/v1/url/content?url=https%3a%2f%2fresources.opsgenie.com%2fresources%2fimages%2fchat%2fAlert.png",
+            "height": "auto",
+            "type": "Image"
+           }
+          ],
+          "type": "Column"
+         },
+         {
+          "width": "stretch",
+          "items": [
+           {
+            "text": "Created in **example.atlassian.net** ",
+            "wrap": true,
+            "type": "TextBlock"
+           }
+          ],
+          "type": "Column"
+         }
+        ],
+        "type": "ColumnSet"
+       }
+      ],
+      "type": "Container"
+     },
+     {
+      "size": "large",
+      "text": "[Alert #25633: ALARM: \"host-1-high-disk-usage\" in EU (Ireland)](https://j.opsg.in/a/example/00000000-0000-0000-0000-000000000000-1791969489051)",
+      "weight": "bolder",
+      "wrap": true,
+      "type": "TextBlock"
+     },
+     {
+      "facts": [
+       {
+        "title": "❗ Priority",
+        "value": "P3"
+       },
+       {
+        "title": "✅ Status",
+        "value": "Open"
+       },
+       {
+        "title": "🧯 Responders",
+        "value": "DevOps"
+       },
+       {
+        "title": "🏷️ Tags",
+        "value": "host-1-high-disk-usage, arn:aws:sns:eu-west-1:000000000000:ER-OpsGenie-Clo"
+       }
+      ],
+      "type": "FactSet"
+     },
+     {
+      "items": [
+       {
+        "text": "**Description**",
+        "wrap": true,
+        "type": "TextBlock"
+       },
+       {
+        "text": "Disk usage alarm, triggered once the usage is greater than or equal to 80% Threshold Crossed: 3 out of the last 3 datapoints [80.03330232280182 (14/10/26 09:15:00), 80.01658008590844 (14/10/26 09:12:00), 80.00462449031893 (14/10/26 09:09:00)] were greater than or equal to the threshold (80.0) (minimum 3 datapoints for OK -> ALARM transition).",
+        "wrap": true,
+        "spacing": "None",
+        "type": "TextBlock"
+       }
+      ],
+      "type": "Container"
+     }
+    ],
+    "actions": [
+     {
+      "data": {
+       "actionType": "buttonClick",
+       "providedId": "25633",
+       "actionId": "ack",
+       "connectionId": "00000000-0000-0000-0000-000000000000",
+       "messageId": "00000000-0000-0000-0000-000000000000",
+       "providedType": "jsm-msteams-alert-summary",
+       "activationId": "00000000-0000-0000-0000-000000000000"
+      },
+      "title": "Acknowledge",
+      "type": "Action.Submit"
+     },
+     {
+      "data": {
+       "actionType": "buttonClick",
+       "providedId": "25633",
+       "actionId": "close",
+       "connectionId": "00000000-0000-0000-0000-000000000000",
+       "messageId": "00000000-0000-0000-0000-000000000000",
+       "providedType": "jsm-msteams-alert-summary",
+       "activationId": "00000000-0000-0000-0000-000000000000"
+      },
+      "title": "Close",
+      "type": "Action.Submit"
+     },
+     {
+      "data": {
+       "actionType": "buttonClick",
+       "providedId": "25633",
+       "msteams": {
+        "type": "task/fetch"
+       },
+       "actionId": "assign-to-me-modal-open",
+       "connectionId": "00000000-0000-0000-0000-000000000000",
+       "messageId": "00000000-0000-0000-0000-000000000000",
+       "providedType": "jsm-msteams-alert-summary",
+       "currentAssignee": "Unassigned",
+       "activationId": "00000000-0000-0000-0000-000000000000"
+      },
+      "title": "Assign to me",
+      "type": "Action.Submit"
+     },
+     {
+      "card": {
+       "type": "AdaptiveCard",
+       "body": [
+        {
+         "placeholder": "Enter user email",
+         "isRequired": true,
+         "errorMessage": "Please choose user",
+         "label": "Select assignee",
+         "id": "assignee",
+         "type": "Input.Text"
+        }
+       ],
+       "actions": [
+        {
+         "data": {
+          "actionType": "buttonClick",
+          "providedId": "25633",
+          "actionId": "assign",
+          "connectionId": "00000000-0000-0000-0000-000000000000",
+          "messageId": "00000000-0000-0000-0000-000000000000",
+          "providedType": "jsm-msteams-alert-summary",
+          "activationId": "00000000-0000-0000-0000-000000000000"
+         },
+         "title": "Assign",
+         "type": "Action.Submit"
+        }
+       ],
+       "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+       "version": "1.5"
+      },
+      "title": "Assign",
+      "type": "Action.ShowCard"
+     },
+     {
+      "card": {
+       "type": "AdaptiveCard",
+       "body": [
+        {
+         "isMultiline": true,
+         "placeholder": "Write your note",
+         "id": "note",
+         "type": "Input.Text"
+        }
+       ],
+       "actions": [
+        {
+         "data": {
+          "actionType": "buttonClick",
+          "providedId": "25633",
+          "actionId": "note",
+          "connectionId": "00000000-0000-0000-0000-000000000000",
+          "messageId": "00000000-0000-0000-0000-000000000000",
+          "providedType": "jsm-msteams-alert-summary",
+          "activationId": "00000000-0000-0000-0000-000000000000"
+         },
+         "title": "Add",
+         "type": "Action.Submit"
+        }
+       ],
+       "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+       "version": "1.5"
+      },
+      "title": "Add note",
+      "type": "Action.ShowCard"
+     },
+     {
+      "card": {
+       "type": "AdaptiveCard",
+       "body": [
+        {
+         "columns": [
+          {
+           "width": "225px",
+           "items": [
+            {
+             "choices": [
+              {
+               "title": "P1 Critical",
+               "value": "P1"
+              },
+              {
+               "title": "P2 High",
+               "value": "P2"
+              },
+              {
+               "title": "P3 Moderate",
+               "value": "P3"
+              },
+              {
+               "title": "P4 Low",
+               "value": "P4"
+              },
+              {
+               "title": "P5 Informational",
+               "value": "P5"
+              }
+             ],
+             "placeholder": "Select priority",
+             "isRequired": true,
+             "errorMessage": "Please select priority",
+             "label": "Update priority",
+             "id": "priority",
+             "type": "Input.ChoiceSet"
+            }
+           ],
+           "type": "Column"
+          }
+         ],
+         "type": "ColumnSet"
+        }
+       ],
+       "actions": [
+        {
+         "data": {
+          "actionType": "buttonClick",
+          "providedId": "25633",
+          "actionId": "update priority",
+          "connectionId": "00000000-0000-0000-0000-000000000000",
+          "messageId": "00000000-0000-0000-0000-000000000000",
+          "providedType": "jsm-msteams-alert-summary",
+          "activationId": "00000000-0000-0000-0000-000000000000"
+         },
+         "title": "Update",
+         "type": "Action.Submit"
+        }
+       ],
+       "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+       "version": "1.5"
+      },
+      "title": "Update priority",
+      "type": "Action.ShowCard"
+     }
+    ],
+    "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+    "version": "1.5",
+    "msTeams": {
+     "width": "full"
+    }
+   },
+   "contentType": "application/vnd.microsoft.card.adaptive"
+  }
+ ]
+}

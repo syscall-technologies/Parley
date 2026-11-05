@@ -18,6 +18,7 @@ use teams_core::calling::Participant;
 use tokio::sync::mpsc;
 
 use crate::backend::{Backend, CallHandle, CallUpdate};
+use crate::prejoin::JoinOptions;
 use crate::self_view::CameraState;
 use crate::video_stage::VideoStage;
 use crate::video_tile::Person;
@@ -125,6 +126,8 @@ pub struct CallView {
     share_error: Option<String>,
     camera: CameraState,
     camera_error: Option<String>,
+    /// The pre-join screen's camera choice: turned on once connected.
+    camera_at_join: bool,
     /// Screen Recording is not granted: the status strip explains and links to Settings.
     share_permission_needed: bool,
     #[cfg(target_os = "macos")]
@@ -134,6 +137,13 @@ pub struct CallView {
     /// Which receive line shows which source, and the audio sources talking now.
     pub lines: HashMap<u32, String>,
     talking: Vec<u32>,
+    /// We wait in the meeting's lobby until someone lets us in (§20).
+    in_lobby: bool,
+    /// Organiser: how many waited in the lobby at the last roster (the sound plays when it
+    /// grows) and when View was pressed (the banner comes back when it grows past that).
+    lobby_count: usize,
+    lobby_viewed: usize,
+    admit_error: Option<String>,
     /// The tiles, redrawn on their own for each frame; the top bar and the participants list,
     /// cached between frames.
     stage: Entity<VideoStage>,
@@ -171,7 +181,7 @@ impl EventEmitter<CallClosed> for CallView {}
 impl EventEmitter<CallMinimized> for CallView {}
 
 impl CallView {
-    pub fn new(backend: Arc<Backend>, handle: CallHandle, mut updates: mpsc::UnboundedReceiver<CallUpdate>, title: SharedString, cx: &mut Context<Self>) -> Self {
+    pub fn new(backend: Arc<Backend>, handle: CallHandle, mut updates: mpsc::UnboundedReceiver<CallUpdate>, title: SharedString, join: JoinOptions, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
             while let Some(u) = updates.recv().await {
                 if this.update(cx, |view, cx| view.apply(u, cx)).is_err() {
@@ -217,12 +227,13 @@ impl CallView {
             title,
             phase: Phase::Connecting,
             roster: Vec::new(),
-            muted: false,
+            muted: join.muted,
             speaking: false,
             audio_error: None,
             share_error: None,
             camera: CameraState::Off,
             camera_error: None,
+            camera_at_join: join.camera,
             share_permission_needed: false,
             #[cfg(target_os = "macos")]
             picker: None,
@@ -230,6 +241,10 @@ impl CallView {
             sharing: None,
             lines: HashMap::new(),
             talking: Vec::new(),
+            in_lobby: false,
+            lobby_count: 0,
+            lobby_viewed: 0,
+            admit_error: None,
             stage,
             top,
             panel,
@@ -245,6 +260,9 @@ impl CallView {
 
     /// "12:34" since we connected, for the call bar outside this screen too.
     pub fn timer(&self) -> SharedString {
+        if self.in_lobby && !self.ended() {
+            return "Waiting in the lobby".into();
+        }
         match self.phase {
             Phase::InCall(at) => {
                 let s = at.elapsed().as_secs();
@@ -272,8 +290,8 @@ impl CallView {
             CallUpdate::Connected => {
                 if matches!(self.phase, Phase::Connecting) {
                     self.phase = Phase::InCall(Instant::now());
-                    // Dev aid for automated runs (CPU measurements): the camera on at once.
-                    if std::env::var_os("PARLEY_DEBUG_CAMERA_ON").is_some() {
+                    // The pre-join choice, or the dev aid for automated runs (CPU measurements).
+                    if self.camera_at_join || std::env::var_os("PARLEY_DEBUG_CAMERA_ON").is_some() {
                         self.toggle_camera(cx);
                     }
                 }
@@ -281,7 +299,21 @@ impl CallView {
             CallUpdate::Roster(r) => {
                 self.roster = r;
                 self.on_roster_hands();
+                let waiting = self.waiting().len();
+                if waiting > self.lobby_count {
+                    crate::platform::alert_sound();
+                }
+                self.lobby_count = waiting;
+                self.lobby_viewed = self.lobby_viewed.min(waiting);
             }
+            CallUpdate::Lobby(waiting) => {
+                // Teams' timer starts when we are let in.
+                if self.in_lobby && !waiting && matches!(self.phase, Phase::InCall(_)) {
+                    self.phase = Phase::InCall(Instant::now());
+                }
+                self.in_lobby = waiting;
+            }
+            CallUpdate::AdmitError(e) => self.admit_error = Some(e),
             CallUpdate::HandFailed => self.hands.mine.failed(),
             CallUpdate::Reaction(r) => return self.show_reaction(Some(r.mri), &r.name, cx),
             CallUpdate::Speaking(on) => self.speaking = on,
@@ -502,12 +534,144 @@ impl CallView {
         error.map(|e| strip().child(e).into_any_element())
     }
 
+    /// Others waiting in the lobby (our own devices wait as us).
+    fn waiting(&self) -> Vec<&Participant> {
+        teams_core::calling::lobby(&self.roster).into_iter().filter(|p| p.mri != self.me).collect()
+    }
+
+    fn admit(&mut self, who: Option<Vec<(String, String)>>, cx: &mut Context<Self>) {
+        self.admit_error = None;
+        self.handle.admit(who);
+        cx.notify();
+    }
+
+    /// Organiser: "N people waiting in the lobby" with View, until View is pressed (it comes
+    /// back when someone else arrives). An admit failure shows here too.
+    fn lobby_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(e) = &self.admit_error {
+            return Some(div().px_4().py_1().bg(rgb(ERROR_STRIP)).text_sm().child(format!("Couldn't admit: {e}")).into_any_element());
+        }
+        let waiting = self.waiting();
+        if self.in_lobby || waiting.is_empty() || waiting.len() <= self.lobby_viewed {
+            return None;
+        }
+        let text = match waiting.as_slice() {
+            [one] => format!("{} is waiting in the lobby", one.name),
+            many => format!("{} people waiting in the lobby", many.len()),
+        };
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .px_4()
+                .py_1p5()
+                .bg(rgb(TILE))
+                .text_sm()
+                .child(Icon::empty().path("icons/users.svg").small())
+                .child(text)
+                .child(
+                    div()
+                        .id("lobby-banner-view")
+                        .px_3()
+                        .py_0p5()
+                        .rounded(px(4.))
+                        .bg(rgb(TALKING))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(|d| d.opacity(0.9))
+                        .child("View")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.lobby_viewed = view.lobby_count;
+                            if view.side != Side::People {
+                                view.show_side(Side::People, cx);
+                            }
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Attendee: the stage while we wait in the lobby.
+    fn lobby_wait(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(crate::avatar::person(&self.backend, Some(&self.me), &self.backend.my_name))
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Waiting for someone to let you in"))
+            .child(div().text_sm().text_color(rgb(MUTED_TEXT)).child(format!("Hi, {}. Someone will let you in shortly.", self.backend.my_name)))
+            .child(
+                div()
+                    .id("lobby-leave")
+                    .mt_2()
+                    .px_4()
+                    .py_1p5()
+                    .rounded(px(4.))
+                    .bg(rgb(LEAVE))
+                    .hover(|d| d.opacity(0.9))
+                    .cursor_pointer()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Leave")
+                    .on_click(cx.listener(|view, _, _, cx| view.leave(cx))),
+            )
+            .into_any_element()
+    }
+
+    /// The People panel's lobby section: who waits, Admit each, Admit all.
+    fn lobby_section(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let waiting: Vec<(String, String)> = self.waiting().iter().map(|p| (p.mri.clone(), p.name.clone())).collect();
+        if waiting.is_empty() {
+            return None;
+        }
+        let link = |id: SharedString| div().id(id).px_2().py_0p5().rounded(px(4.)).text_xs().font_weight(FontWeight::SEMIBOLD).cursor_pointer().hover(|d| d.bg(rgb(TILE)));
+        let all = waiting.clone();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pb_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_xs().text_color(rgb(MUTED_TEXT)).child(format!("Waiting in lobby ({})", waiting.len())))
+                        .child(link("lobby-admit-all".into()).child("Admit all").on_click(cx.listener(move |view, _, _, cx| {
+                            // One person: the plain admit, as the web client does from its list.
+                            let who = (all.len() == 1).then(|| all.clone());
+                            view.admit(who, cx)
+                        }))),
+                )
+                .children(waiting.into_iter().map(|(mri, name)| {
+                    let who = vec![(mri.clone(), name.clone())];
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .py_1()
+                        .child(crate::avatar::person(&self.backend, Some(&mri), &name).small())
+                        .child(div().flex_1().min_w_0().text_sm().truncate().child(name))
+                        .child(link(format!("lobby-admit-{mri}").into()).bg(rgb(TALKING)).child("Admit").on_click(cx.listener(move |view, _, _, cx| view.admit(Some(who.clone()), cx))))
+                }))
+                .into_any_element(),
+        )
+    }
+
     /// Everyone in the call; ourselves first (we are listed before the roster has us). Our
     /// other devices in the call (other endpoints of our MRI) get their own tile.
     pub fn people(&self) -> Vec<Person> {
         let mut people = vec![Person { mri: self.me.clone(), name: format!("{} (You)", self.backend.my_name), muted: self.muted, talking: self.speaking && !self.muted, camera: None, me: true }];
         let talking = |e: &teams_core::calling::Endpoint| e.audio.is_some_and(|a| self.talking.contains(&a));
-        for p in &self.roster {
+        for p in self.roster.iter().filter(|p| p.endpoints.iter().any(|e| e.in_call)) {
             let name = if p.name.is_empty() && p.mri.starts_with("28:") { "Test call bot".to_string() } else { p.name.clone() };
             if p.mri == self.me {
                 for e in p.endpoints.iter().filter(|e| e.in_call && e.id != self.handle.endpoint_id) {
@@ -625,9 +789,10 @@ impl CallView {
     }
 
     /// The participants list (a cached `Part`).
-    fn render_panel(&mut self, _: &mut Window, _: &mut Context<Self>) -> AnyElement {
+    fn render_panel(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let people = self.people();
         let raised = self.raised_names();
+        let lobby = self.lobby_section(cx);
         div()
             .w(px(280.))
             .h_full()
@@ -642,6 +807,7 @@ impl CallView {
                 d.child(div().text_xs().text_color(rgb(MUTED_TEXT)).child(format!("Raised hands ({})", raised.len())))
                     .children(raised.iter().enumerate().map(|(i, name)| div().text_sm().truncate().child(format!("{}. ✋ {name}", i + 1))))
             })
+            .children(lobby)
             .child(div().text_xs().text_color(rgb(MUTED_TEXT)).child(format!("In this meeting ({})", people.len())))
             .children(people.iter().map(|person| {
                 let Person { mri, name, muted, talking, .. } = person;
@@ -682,7 +848,11 @@ impl Render for CallView {
             .children(status.map(|s| div().px_4().py_1().bg(rgb(ERROR_STRIP)).text_sm().child(s)))
             .children(self.share_status())
             .children(self.sharing_banner(cx))
-            .child(
+            .children(self.lobby_banner(cx));
+        let root = if self.in_lobby && !self.ended() {
+            root.child(self.lobby_wait(cx))
+        } else {
+            root.child(
                 div()
                     .flex_1()
                     .min_h_0()
@@ -691,7 +861,8 @@ impl Render for CallView {
                     .when(self.side == Side::People, |d| d.child(self.panel.clone().cached(StyleRefinement::default().w(px(280.)).h_full().flex_none())))
                     .children(self.chat_panel(cx)),
             )
-            .children(self.hands_banner(cx));
+        };
+        let root = root.children(self.hands_banner(cx));
         #[cfg(target_os = "macos")]
         let root = root.children(self.picker.clone());
         root

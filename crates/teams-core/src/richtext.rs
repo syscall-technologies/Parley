@@ -55,7 +55,8 @@ pub fn display(m: &Message) -> Display {
         "Event/Call" => Display::Notice(call_notice(&m.content)),
         "RichText/Media_CallRecording" => Display::Notice("Meeting recording available".into()),
         "RichText/Media_CallTranscript" => Display::Notice("Meeting transcript available".into()),
-        // Adaptive Cards (bots, connectors, polls) render natively in M7.
+        // The cards are the body (`crate::cards`); the notice is for cards we can't read.
+        "RichText/Media_Card" if !crate::cards::cards(m).is_empty() => Display::Html(String::new()),
         "RichText/Media_Card" => Display::Notice("Card message (cards are not displayed yet)".into()),
         "ThreadActivity/AddMember" | "ThreadActivity/MemberJoined" => Display::Notice("Someone was added to the chat".into()),
         "ThreadActivity/DeleteMember" | "ThreadActivity/MemberLeft" => Display::Notice("Someone left the chat".into()),
