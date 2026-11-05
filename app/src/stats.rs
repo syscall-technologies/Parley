@@ -12,9 +12,10 @@ pub struct ProcStats {
     pid: Pid,
     /// CPU usage since the previous refresh, in % of one core.
     pub cpu: f32,
-    /// Resident memory in bytes.
-    pub rss: u64,
-    pub peak_rss: u64,
+    /// Physical footprint in bytes (Activity Monitor's "Memory"); RSS where that isn't available.
+    /// RSS would count the shared framework pages a call maps in and that stay resident.
+    pub mem: u64,
+    pub peak_mem: u64,
 }
 
 impl ProcStats {
@@ -23,8 +24,8 @@ impl ProcStats {
             sys: System::new().ok()?,
             pid: sysinfo::get_current_pid().ok()?,
             cpu: 0.0,
-            rss: 0,
-            peak_rss: 0,
+            mem: 0,
+            peak_mem: 0,
         };
         stats.refresh();
         Some(stats)
@@ -38,8 +39,8 @@ impl ProcStats {
         );
         if let Some(p) = self.sys.process(self.pid) {
             self.cpu = p.cpu_usage();
-            self.rss = p.memory();
-            self.peak_rss = self.peak_rss.max(self.rss);
+            self.mem = phys_footprint().unwrap_or_else(|| p.memory());
+            self.peak_mem = self.peak_mem.max(self.mem);
         }
     }
 
@@ -48,10 +49,29 @@ impl ProcStats {
         format!(
             "CPU {:.1}%  ·  RAM {:.0} MB  ·  peak {:.0} MB",
             self.cpu,
-            self.rss as f64 / MB,
-            self.peak_rss as f64 / MB
+            self.mem as f64 / MB,
+            self.peak_mem as f64 / MB
         )
     }
+}
+
+/// This process's `phys_footprint`, from one `proc_pid_rusage` call.
+#[cfg(target_os = "macos")]
+fn phys_footprint() -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::uninit();
+    // SAFETY: the buffer is a `rusage_info_v2`, the size the V2 flavor writes.
+    let ok = unsafe {
+        libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V2, info.as_mut_ptr().cast()) == 0
+    };
+    // SAFETY: filled in on success.
+    ok.then(|| unsafe { info.assume_init() }.ri_phys_footprint)
+}
+
+// Elsewhere RSS for now; on Linux PSS or RssAnon from /proc/self/smaps_rollup would be the
+// honest number (M14).
+#[cfg(not(target_os = "macos"))]
+fn phys_footprint() -> Option<u64> {
+    None
 }
 
 /// Status-bar view; refreshes on its own so the rest of the window doesn't re-render.
@@ -83,5 +103,20 @@ impl StatsView {
 impl Render for StatsView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div().children(self.stats.as_ref().map(ProcStats::summary))
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::phys_footprint;
+
+    #[test]
+    fn footprint_counts_dirty_memory() {
+        const MB: u64 = 1024 * 1024;
+        let before = phys_footprint().unwrap();
+        let block = vec![1u8; 64 * MB as usize];
+        let during = phys_footprint().unwrap();
+        assert!(during >= before + 60 * MB, "{before} -> {during}");
+        drop(block);
     }
 }
