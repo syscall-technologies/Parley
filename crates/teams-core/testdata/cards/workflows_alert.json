@@ -1,0 +1,53 @@
+{
+ "attachments": [
+  {
+   "content": {
+    "type": "AdaptiveCard",
+    "body": [
+     {
+      "color": "good",
+      "size": "large",
+      "text": "[RESOLVED] LowMemory DB (infra qa db-1 critical)",
+      "weight": "bolder",
+      "wrap": true,
+      "type": "TextBlock"
+     },
+     {
+      "text": "**Resolved**\n\nValue: A=0, B=0\nLabels:\n - alertname = LowMemory\n - severity = critical\n\nSource: [https://grafana.example.com/alerting/view](https://grafana.example.com/alerting/view)",
+      "wrap": true,
+      "type": "TextBlock"
+     },
+     {
+      "actions": [
+       {
+        "url": "https://grafana.example.com/alerting/list",
+        "title": "View URL",
+        "type": "Action.OpenUrl"
+       }
+      ],
+      "type": "ActionSet"
+     },
+     {
+      "items": [
+       {
+        "size": "small",
+        "text": "A Person used a Workflow template to send this card. [Get template](https://teams.microsoft.com/l/task/00000000-0000-0000-0000-000000000000)",
+        "weight": "lighter",
+        "wrap": true,
+        "type": "TextBlock"
+       }
+      ],
+      "separator": true,
+      "type": "Container"
+     }
+    ],
+    "version": "1.2",
+    "msTeams": {
+     "width": "full"
+    }
+   },
+   "contentType": "application/vnd.microsoft.card.adaptive"
+  }
+ ],
+ "type": "message/card"
+}

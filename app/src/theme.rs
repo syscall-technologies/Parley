@@ -20,6 +20,10 @@ pub struct Palette {
     /// Channel thread cards (a post and its replies) and their border and dividers.
     pub card: Hsla,
     pub card_border: Hsla,
+    /// Adaptive Card text colours `good`, `warning` and `attention` (Teams' host config).
+    pub good: Hsla,
+    pub warning: Hsla,
+    pub attention: Hsla,
     /// Search-term `<mark>` background (a CSS colour for message HTML). The HTML
     /// view can't recolour marked text, so dark uses a muted amber under the light text.
     pub mark: &'static str,
@@ -38,6 +42,9 @@ pub fn palette(cx: &App) -> Palette {
             other_bubble: color(0x2d2d2d),
             card: color(0x292929),
             card_border: color(0x3d3d3d),
+            good: color(0x54b054),
+            warning: color(0xf2c661),
+            attention: color(0xf1707b),
             mark: "#8a6400",
         }
     } else {
@@ -48,6 +55,9 @@ pub fn palette(cx: &App) -> Palette {
             other_bubble: color(0xffffff),
             card: color(0xffffff),
             card_border: color(0xe0e0e0),
+            good: color(0x107c10),
+            warning: color(0x835c00),
+            attention: color(0xc4314b),
             mark: "#fef08a",
         }
     }

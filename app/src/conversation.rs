@@ -16,6 +16,7 @@ use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Icon, IconName, Sizable};
 use gpui_kit_assets::IconName as Lucide;
+use teams_core::cards::{self, Card};
 use teams_core::chat::{self, Horizon, Message, QUICK_REACTIONS, Reaction, reaction_emoji};
 use teams_core::mt::Profile;
 use teams_core::richtext::{self, Display, ImagePreview};
@@ -96,6 +97,8 @@ struct Row {
     reactions: Vec<Reaction>,
     /// Image attachments, shown as thumbnails under the body.
     images: Vec<ImagePreview>,
+    /// Bot, app and connector cards and link previews, under the body (`crate::cards`).
+    app_cards: Arc<[Card]>,
     /// Channel reply (indented under its post).
     thread_reply: bool,
     /// Channel post (the first message of its thread card).
@@ -119,23 +122,24 @@ struct CardPart {
 }
 
 /// Parsed message bodies by message id, so rebuilding rows after a push doesn't
-/// re-parse the whole window: (version, content, display, image attachments).
+/// re-parse the whole window: (version, content, display, image attachments, cards).
 #[derive(Default)]
-struct Displays(HashMap<String, (Option<String>, String, Display, Vec<ImagePreview>)>);
+struct Displays(HashMap<String, (Option<String>, String, Display, Vec<ImagePreview>, Arc<[Card]>)>);
 
 impl Displays {
-    fn get(&mut self, m: &Message) -> (Display, Vec<ImagePreview>) {
-        if let Some((version, content, display, images)) = self.0.get(&m.id)
+    fn get(&mut self, m: &Message) -> (Display, Vec<ImagePreview>, Arc<[Card]>) {
+        if let Some((version, content, display, images, cards)) = self.0.get(&m.id)
             && *version == m.version
             && *content == m.content
             && !m.is_deleted()
         {
-            return (display.clone(), images.clone());
+            return (display.clone(), images.clone(), cards.clone());
         }
         let display = richtext::display(m);
         let images: Vec<_> = richtext::attachments(m).into_iter().filter_map(|a| a.image).collect();
-        self.0.insert(m.id.clone(), (m.version.clone(), m.content.clone(), display.clone(), images.clone()));
-        (display, images)
+        let cards: Arc<[Card]> = cards::cards(m).into();
+        self.0.insert(m.id.clone(), (m.version.clone(), m.content.clone(), display.clone(), images.clone(), cards.clone()));
+        (display, images, cards)
     }
 }
 
@@ -789,7 +793,11 @@ impl ConversationView {
         let Some(message) = self.messages.get(row.msg) else { return div().into_any_element() };
         let id: SharedString = message.id.clone().into();
         let (view, mine, can_act) = (cx.entity().downgrade(), row.mine, !deleted && !matches!(row.display, Display::Notice(_)));
-        let plain = richtext::html_to_plain(&message.content);
+        // A card message's content is only "Card - access it on …": copy the card's text.
+        let plain = match row.app_cards.first() {
+            Some(card) if message.message_type == "RichText/Media_Card" => cards::plain_text(card),
+            _ => richtext::html_to_plain(&message.content),
+        };
         // The hover bar stays up while its picker or menu is open (the pointer is over those).
         let bar_open = self.emoji_picker.as_ref().is_some_and(|(m, _)| *m == message.id) || self.bar_menu.as_ref() == Some(&message.id);
         let toolbar = (can_act && (self.hovered == Some(ix) || bar_open))
@@ -876,6 +884,7 @@ impl ConversationView {
             .when(teams, |d| d.w_full().py(px(1.)))
             .child(body)
             .children(thumbnails)
+            .children(crate::cards::render(&message.id, &row.app_cards, &self.backend.images(), cx))
             .children(edited)
             .children(toolbar);
         let bubble = if !can_act {
@@ -1669,7 +1678,7 @@ fn find_message<'a>(messages: &'a [Message], id: &str) -> Option<&'a Message> {
 }
 
 fn row_for(m: &Message, msg: usize, me: &str, show_header: bool, displays: &mut Displays) -> Row {
-    let (display, images) = displays.get(m);
+    let (display, images, app_cards) = displays.get(m);
     Row {
         msg,
         sender: m.display_name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "Unknown".into()).into(),
@@ -1680,6 +1689,7 @@ fn row_for(m: &Message, msg: usize, me: &str, show_header: bool, displays: &mut 
         edited: m.is_edited() && !m.is_deleted(),
         reactions: if m.is_deleted() { Vec::new() } else { m.reactions(me) },
         images: if m.is_deleted() { Vec::new() } else { images },
+        app_cards: if m.is_deleted() { Arc::from([]) } else { app_cards },
         display,
         thread_reply: false,
         thread_root: false,
