@@ -122,6 +122,16 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-06: share takeover (one presenter at a time)
+
+**Why:** Boss: when his friend shared and he started sharing before the friend stopped, he saw a frozen image of the friend's share (Teams takes over: the other share stops, ours shows).
+
+**Found (live, two probes, dev meeting):** the MP flips the old presenter's share stream to `recvonly` in the roster (server-side, keeping its `mdRequestId`) and sends nothing else; the old presenter must notice and stop. We never did: A kept capturing and sending, still saying "You're sharing". The web client detects it from the roster (`checkOwnSharingStreamTakenOverViaRoster`, docs/calling.md §25).
+
+**Code:** `Endpoint::share_request` (`mdRequestId`), `Call::share_taken_over` (our stream echoes our last request without sending) → the backend stops the capture, sends the stop and shows "Sharing: someone else started presenting"; `calling::presenter` hides remote shares from our stage while we present; `VideoStage::frame` drops a frame whose CSRC is not the shown source (a presenter change on mid 11 no longer shows the previous sender's last frame); the call's end reason is logged. Tests `share_takeover_from_the_roster`, `presenter_on_the_stage`.
+
+**Verified:** live with private debug instances and probes in the dev meeting (shots and logs in `target/tmp/shots-takeover/`): app A taken over by probe B stops sharing and shows B's share; app B taking over from probe A shows no frame of A's. `cargo test --workspace` passes, `cargo build -p parley` no warnings. **Not verified:** the official client on either side (Boss's case had a friend on official Teams). Note: `PARLEY_DEBUG_OPEN=call:dev` leaves after 60 s by design. Another worker's endpoint was sharing in the dev meeting during runs 3–5, so our runs briefly took over its share.
+
 ## 2026-11-06: no audio packets while muted
 - Boss: "don't send audio packets while we are muted to save CPU and bandwith". Muted, the call no longer denoises, Opus-encodes or sends mic frames; the RTP timestamp keeps following the 20 ms clock, the sequence number only counts sent packets, and the first packet after unmute has the marker bit (`AudioRtp`). `probe call meetnow … --mute-for N` mutes for N s. Details: docs/calling.md §24.
 - Verified: unit tests (`audio_rtp_after_a_mute_gap`, `tone_is_encoded_and_mute_sends_nothing`); live in the dev meeting, two probe endpoints: muted 90 s = 0 audio packets/s (was 50) and 0.7 % CPU (was 4.0 %), the call stayed up, B heard A's tone again at -22 dBFS right after unmute. Not verified: an official client hearing us after unmute, the app's own mute button (same `set_muted` path).

@@ -696,12 +696,13 @@ impl CallView {
 
     /// Someone else's share: who, and its `sourceId`.
     pub fn remote_share(&self, people: &[Person]) -> Option<(String, u32)> {
-        let mine = &self.handle.endpoint_id;
-        self.roster.iter().find_map(|p| {
-            let e = p.endpoints.iter().find(|e| e.in_call && &e.id != mine && e.share.is_some())?;
-            let name = if p.mri == self.me { people.iter().find(|q| q.mri == p.mri && !q.me).map_or(p.name.clone(), |q| q.name.clone()) } else { p.name.clone() };
-            Some((name, e.share?))
-        })
+        #[cfg(target_os = "macos")]
+        let we_share = self.sharing.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let we_share = false;
+        let (p, share) = teams_core::calling::presenter(&self.roster, &self.handle.endpoint_id, we_share)?;
+        let name = if p.mri == self.me { people.iter().find(|q| q.mri == p.mri && !q.me).map_or(p.name.clone(), |q| q.name.clone()) } else { p.name.clone() };
+        Some((name, share))
     }
 
     fn bar_button(id: &'static str, icon: &'static str, label: &'static str, active: bool) -> gpui::Stateful<gpui::Div> {

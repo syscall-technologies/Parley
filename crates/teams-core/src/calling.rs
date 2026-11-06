@@ -563,6 +563,9 @@ pub struct Endpoint {
     /// what a source request asks the MP for (docs/calling.md §16).
     pub video: Option<u32>,
     pub share: Option<u32>,
+    /// The share stream's `mdRequestId`: the `updateMediaDescriptions` request the roster
+    /// reflects, whatever its direction (takeover detection, [`Call::share_taken_over`]).
+    pub share_request: Option<u64>,
     /// The audio stream's `sourceId`: the CSRC the MP's audio carries while it talks.
     pub audio: Option<u32>,
 }
@@ -596,6 +599,9 @@ pub fn parse_roster(v: &Value) -> Vec<Participant> {
                             sharing: sending_source(e, "applicationsharing-video").is_some(),
                             video: sending_source(e, "video"),
                             share: sending_source(e, "applicationsharing-video"),
+                            share_request: e.pointer("/call/mediaStreams").and_then(Value::as_array).and_then(|ms| {
+                                ms.iter().find(|s| s.get("type").and_then(Value::as_str) == Some("applicationsharing-video"))?.get("mdRequestId")?.as_u64()
+                            }),
                             audio: sending_source(e, "audio"),
                         })
                         .collect()
@@ -672,6 +678,17 @@ pub fn control_video_streaming(v: &Value) -> Vec<(u64, Vec<String>)> {
 /// Who waits in the lobby: participants with a `lobby` endpoint and none in the call.
 pub fn lobby(roster: &[Participant]) -> Vec<&Participant> {
     roster.iter().filter(|p| p.endpoints.iter().any(|e| e.in_lobby) && !p.endpoints.iter().any(|e| e.in_call)).collect()
+}
+
+/// The share for the stage: the first other endpoint in the call that shares, as
+/// (participant, share `sourceId`). None while we present ourselves: Teams has one
+/// presenter, and the one we took over may still look like it shares until its client stops
+/// (§25), its last frame frozen.
+pub fn presenter<'a>(roster: &'a [Participant], endpoint_id: &str, we_share: bool) -> Option<(&'a Participant, u32)> {
+    if we_share {
+        return None;
+    }
+    roster.iter().find_map(|p| Some((p, p.endpoints.iter().find_map(|e| e.share.filter(|_| e.in_call && e.id != endpoint_id))?)))
 }
 
 /// Our own endpoint in the roster: `Some(true)` while it waits in the lobby, `Some(false)` once
@@ -889,6 +906,15 @@ impl Call {
     pub async fn stop_sharing(&mut self, session: &Session) -> Result<()> {
         self.sharing = false;
         self.update_media_descriptions(session, "ss", self.shares.max(1)).await
+    }
+
+    /// Someone else took the presenter role (docs/calling.md §25): while we share, the roster
+    /// echoes our last `updateMediaDescriptions` on our own share stream without it sending.
+    /// The request id tells this from a roster that predates our share (the web client's
+    /// `checkOwnSharingStreamTakenOverViaRoster`); every request while sharing sends mid 11.
+    pub fn share_taken_over(&self, roster: &[Participant]) -> bool {
+        self.sharing
+            && roster.iter().flat_map(|p| &p.endpoints).any(|e| e.id == self.me.endpoint_id && e.share.is_none() && e.share_request == Some(self.md_request as u64))
     }
 
     /// Camera on (capture a, §5f): our send capabilities for mid 1, then mid 1 `sendrecv`
@@ -1491,7 +1517,7 @@ mod tests {
         p.sort_by(|a, b| a.mri.cmp(&b.mri));
         assert_eq!(p.len(), 2);
         assert_eq!(p[0].name, "Test User");
-        assert_eq!(p[0].endpoints[0], Endpoint { id: "e1".into(), participant_id: "p1".into(), in_call: true, in_lobby: false, muted: Some(true), sharing: true, video: None, share: Some(212), audio: Some(201) });
+        assert_eq!(p[0].endpoints[0], Endpoint { id: "e1".into(), participant_id: "p1".into(), in_call: true, in_lobby: false, muted: Some(true), sharing: true, video: None, share: Some(212), share_request: None, audio: Some(201) });
         assert!(p[0].present());
         assert!(!p[1].present());
         assert!(parse_roster(&json!({})).is_empty());
@@ -1545,7 +1571,7 @@ mod tests {
             mri: mri.into(),
             name: mri.to_uppercase(),
             state: "active".into(),
-            endpoints: vec![Endpoint { id: "e".into(), participant_id: "p".into(), in_call, in_lobby: false, muted, sharing: false, video: None, share: None, audio: None }],
+            endpoints: vec![Endpoint { id: "e".into(), participant_id: "p".into(), in_call, in_lobby: false, muted, sharing: false, video: None, share: None, share_request: None, audio: None }],
             hand: None,
         };
         let mut roster = vec![];
@@ -1569,6 +1595,32 @@ mod tests {
         assert_eq!(evt, 115);
         assert_eq!(payload["correlationId"], "chain");
         assert!(parse_root_event(&json!({"resourceType": "NewMessage"})).is_none());
+    }
+
+    #[test]
+    fn share_takeover_from_the_roster() {
+        // Our endpoint's share stream, as A saw it in the live takeover run (§25).
+        let roster = |direction: &str, md: u64| {
+            parse_roster(&json!({"participants": {"8:orgid:a": {"endpoints": {"00000000-0000-0000-0000-0000000000e1": {"call": {"mediaStreams": [
+                {"type": "applicationsharing-video", "sourceId": 212, "direction": direction, "mdRequestId": md}]}}}}}}))
+        };
+        let mut call = Call::new(me(), SURL);
+        assert!(!call.share_taken_over(&roster("recvonly", 1)), "not sharing");
+        (call.sharing, call.md_request) = (true, 2);
+        assert!(!call.share_taken_over(&roster("recvonly", 1)), "the roster from before our share");
+        assert!(!call.share_taken_over(&roster("sendonly", 2)), "our share confirmed");
+        assert!(call.share_taken_over(&roster("recvonly", 2)), "the MP flipped our share: taken over");
+        assert!(!call.share_taken_over(&[]), "we are not in this delta");
+    }
+
+    #[test]
+    fn presenter_on_the_stage() {
+        let ep = |id: &str, share: Option<u32>| Endpoint { id: id.into(), participant_id: String::new(), in_call: true, in_lobby: false, muted: None, sharing: share.is_some(), video: None, share, share_request: None, audio: None };
+        let p = |mri: &str, eps: Vec<Endpoint>| Participant { mri: mri.into(), name: String::new(), state: String::new(), endpoints: eps, hand: None };
+        let roster = vec![p("a", vec![ep("a1", None)]), p("b", vec![ep("b1", None), ep("b2", Some(425))]), p("me", vec![ep("mine", Some(212))])];
+        assert_eq!(presenter(&roster, "mine", false).map(|(p, s)| (p.mri.as_str(), s)), Some(("b", 425)), "another endpoint of b shares");
+        assert!(presenter(&roster, "mine", true).is_none(), "we present: their (stale) share leaves the stage");
+        assert!(presenter(&roster[2..], "mine", false).is_none(), "our own share is never on our stage");
     }
 
     #[test]
