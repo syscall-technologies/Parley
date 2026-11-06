@@ -29,7 +29,7 @@ use crate::share_picker::{ShareCancelled, SharePicked, SharePicker};
 #[cfg(target_os = "macos")]
 use teams_media::screen::{self, Source};
 
-/// The one dev test meeting (Boss's rule for M11: the only meeting we join in the app):
+/// The dev test meeting (the only one joined while testing, Boss's rule):
 /// `calling::dev_meeting_file()` (`PARLEY_DEV_MEETING`, else the shared file written by
 /// `probe call dev-meeting-restore`).
 pub fn dev_meeting(backend: &Backend) -> Option<teams_core::calling::MeetingRef> {
@@ -48,25 +48,31 @@ pub fn dev_meeting(backend: &Backend) -> Option<teams_core::calling::MeetingRef>
 /// The dev meeting chat's topic (the dev meeting file has no title).
 pub const DEV_MEETING_TITLE: &str = "msteams-rework dev meeting";
 
-/// What a meeting chat's Join button does.
+/// What a meeting's Join button does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MeetingJoin {
-    /// Join in the app (only the dev meeting for now).
-    InApp,
-    /// Open the meeting's join link in the browser.
+    /// Join in the app (pre-join screen first); the join link, if any, for "Join in browser".
+    InApp(teams_core::calling::MeetingRef, Option<String>),
+    /// No meeting we can build from the join link: open it in the browser.
     Browser(String),
 }
 
-/// Join for a conversation: only meeting chats (`19:meeting_…`) have one; the dev meeting
-/// joins in the app, every other meeting with a join link opens the browser.
-pub fn meeting_join(conv: &str, join_url: Option<&str>, dev_thread: Option<&str>) -> Option<MeetingJoin> {
+/// Join for a conversation: only meeting chats (`19:meeting_…`) have one. The dev meeting and
+/// every meeting whose join link gives a `MeetingRef` join in the app; any other join link opens
+/// the browser. `tenant`: ours, for a link without one.
+pub fn meeting_join(conv: &str, join_url: Option<&str>, dev: Option<teams_core::calling::MeetingRef>, tenant: &str) -> Option<MeetingJoin> {
     if !conv.starts_with("19:meeting_") {
         return None;
     }
-    if dev_thread == Some(conv) {
-        return Some(MeetingJoin::InApp);
+    let url = join_url.filter(|u| teams_core::richtext::is_safe_link(u)).map(str::to_string);
+    if let Some(m) = dev.filter(|m| m.thread_id == conv) {
+        return Some(MeetingJoin::InApp(m, url));
     }
-    join_url.filter(|u| teams_core::richtext::is_safe_link(u)).map(|u| MeetingJoin::Browser(u.to_string()))
+    let url = url?;
+    Some(match teams_core::calling::meeting_from_join_url(&url, tenant) {
+        Some(m) => MeetingJoin::InApp(m, Some(url)),
+        None => MeetingJoin::Browser(url),
+    })
 }
 
 /// How a Join button was pressed, for the join log; `None` for a press we don't take: a mouse
@@ -874,17 +880,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn join_in_app_only_for_the_dev_meeting() {
-        let dev = Some("19:meeting_dev@thread.v2");
-        assert_eq!(meeting_join("19:meeting_dev@thread.v2", None, dev), Some(MeetingJoin::InApp));
+    fn meeting_join_routes() {
+        use teams_core::calling::MeetingRef;
+        let r = |thread: &str, tenant: &str, organizer: &str| MeetingRef {
+            thread_id: thread.into(),
+            tenant_id: tenant.into(),
+            organizer_id: organizer.into(),
+            meeting_code: None,
+            passcode: None,
+        };
+        let dev = || Some(r("19:meeting_dev@thread.v2", "me-t", "me"));
+        assert_eq!(meeting_join("19:meeting_dev@thread.v2", None, dev(), "me-t"), Some(MeetingJoin::InApp(dev().unwrap(), None)));
+        let link = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_other%40thread.v2/0?context=%7b%22Tid%22%3a%22t%22%2c%22Oid%22%3a%22o%22%7d";
         assert_eq!(
-            meeting_join("19:meeting_other@thread.v2", Some("https://teams.microsoft.com/l/meetup-join/x"), dev),
-            Some(MeetingJoin::Browser("https://teams.microsoft.com/l/meetup-join/x".into()))
+            meeting_join("19:meeting_other@thread.v2", Some(link), dev(), "me-t"),
+            Some(MeetingJoin::InApp(r("19:meeting_other@thread.v2", "t", "o"), Some(link.into())))
         );
-        assert_eq!(meeting_join("19:meeting_other@thread.v2", Some(""), dev), None, "no join link");
-        assert_eq!(meeting_join("19:meeting_other@thread.v2", Some("file:///System/Applications/Calculator.app"), dev), None, "unsafe scheme");
-        assert_eq!(meeting_join("19:meeting_other@thread.v2", None, None), None);
-        assert_eq!(meeting_join("19:abc@thread.v2", Some("https://x"), dev), None, "group chat");
+        assert_eq!(
+            meeting_join("19:meeting_other@thread.v2", Some("https://teams.microsoft.com/l/meetup-join/x"), dev(), "me-t"),
+            Some(MeetingJoin::Browser("https://teams.microsoft.com/l/meetup-join/x".into())),
+            "no MeetingRef: browser"
+        );
+        assert_eq!(meeting_join("19:meeting_other@thread.v2", Some(""), dev(), "me-t"), None, "no join link");
+        assert_eq!(meeting_join("19:meeting_other@thread.v2", Some("file:///System/Applications/Calculator.app"), dev(), "me-t"), None, "unsafe scheme");
+        assert_eq!(meeting_join("19:meeting_other@thread.v2", None, None, "me-t"), None);
+        assert_eq!(meeting_join("19:abc@thread.v2", Some(link), dev(), "me-t"), None, "group chat");
     }
 
     #[test]

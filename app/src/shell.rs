@@ -431,10 +431,18 @@ impl Shell {
         cx.notify();
     }
 
+    /// The dev meeting (`PARLEY_DEBUG_OPEN=call:dev` / `prejoin:dev`) through [`Self::join_meeting`].
+    fn join_dev_meeting(&mut self, title: SharedString, source: &str, prejoin: bool, cx: &mut Context<Self>) {
+        match self.backend().and_then(|b| crate::call::dev_meeting(&b)) {
+            Some(m) => self.join_meeting(m, title, source, prejoin, cx),
+            None => self.notify_error("No dev test meeting (run probe call dev-meeting-restore)", cx),
+        }
+    }
+
     /// Every in-app join goes through here and logs what asked for it (`source`), with our own
     /// frames of the call stack in debug builds. `prejoin`: the pre-join screen first (Join
-    /// buttons); without it the call starts at once, unmuted with the camera off (`call:dev`).
-    fn join_dev_meeting(&mut self, title: SharedString, source: &str, prejoin: bool, cx: &mut Context<Self>) {
+    /// buttons, meeting links); without it the call starts at once, unmuted with the camera off (`call:dev`).
+    fn join_meeting(&mut self, m: teams_core::calling::MeetingRef, title: SharedString, source: &str, prejoin: bool, cx: &mut Context<Self>) {
         log::info!("call: join requested by {source}");
         #[cfg(debug_assertions)]
         {
@@ -442,10 +450,10 @@ impl Shell {
             let frames: Vec<&str> = trace.lines().map(str::trim).filter(|l| l.contains("parley::")).take(8).collect();
             log::info!("call: join stack: {}", frames.join(" < "));
         }
-        match self.backend().and_then(|b| crate::call::dev_meeting(&b)) {
-            Some(m) if prejoin && self.call.is_none() => self.open_prejoin(m, title, cx),
-            Some(m) => self.start_call(CallTarget::Meeting(m), title, JoinOptions::default(), cx),
-            None => self.notify_error("No dev test meeting (run probe call dev-meeting-restore)", cx),
+        if prejoin && self.call.is_none() {
+            self.open_prejoin(m, title, cx);
+        } else {
+            self.start_call(CallTarget::Meeting(m), title, JoinOptions::default(), cx);
         }
     }
 
@@ -1480,7 +1488,7 @@ impl Shell {
                 shell.open(e.id.clone(), e.title.clone(), cx);
             })
             .detach();
-            cx.subscribe(&view, |shell, _, e: &JoinMeeting, cx| shell.join_dev_meeting(e.title.clone(), &e.source, true, cx)).detach();
+            cx.subscribe(&view, |shell, _, e: &JoinMeeting, cx| shell.join_meeting(e.meeting.clone(), e.title.clone(), &e.source, true, cx)).detach();
             self.calendar = Some(view);
         }
         self.calendar.clone()
@@ -2389,15 +2397,14 @@ impl Shell {
         let join_url = self.data.as_ref().and_then(|d| d.sidebar.chats.iter().find(|c| c.id == conv)).and_then(|c| {
             c.meeting_information.as_ref().and_then(|m| m.meeting_join_url.clone())
         });
-        let dev = crate::call::dev_meeting(&backend).map(|m| m.thread_id);
-        let join = crate::call::meeting_join(&conv, join_url.as_deref(), dev.as_deref());
+        let join = crate::call::meeting_join(&conv, join_url.as_deref(), crate::call::dev_meeting(&backend), &backend.tenant);
         let view = cx.new(|cx| {
             let mut view = ConversationView::new(backend, conv, title, members, is_channel, active, cx);
             view.set_join(join);
             view
         });
         cx.subscribe(&view, |shell, _, event: &OpenChatWith, cx| shell.open_chat_with(&event.0, cx)).detach();
-        cx.subscribe(&view, |shell, _, e: &JoinMeeting, cx| shell.join_dev_meeting(e.title.clone(), &e.source, true, cx)).detach();
+        cx.subscribe(&view, |shell, _, e: &JoinMeeting, cx| shell.join_meeting(e.meeting.clone(), e.title.clone(), &e.source, true, cx)).detach();
         cx.subscribe(&view, |shell, _, _: &JumpMissed, cx| {
             shell.notify_info("Couldn't find that message in the history; showing the latest messages.", cx)
         })

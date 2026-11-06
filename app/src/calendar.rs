@@ -18,8 +18,9 @@ const GUTTER: f32 = 56.;
 /// Scroll to this hour when a week is shown.
 const FIRST_VISIBLE_HOUR: f32 = 7.;
 
-/// Asks the shell to join the dev test meeting in the app (`call::dev_meeting`).
+/// Asks the shell to join a meeting in the app (the pre-join screen first).
 pub struct JoinMeeting {
+    pub meeting: teams_core::calling::MeetingRef,
     pub title: SharedString,
     /// What pressed Join (logged with every join).
     pub source: String,
@@ -321,8 +322,11 @@ impl CalendarView {
         };
         let chat = e.meeting_chat().map(|c| (c.to_string(), SharedString::from(e.subject.clone())));
         let join = e.skype_teams_meeting_url.clone().filter(|u| teams_core::richtext::is_safe_link(u));
-        // In-app join only for the dev test meeting for now; every other one opens the browser.
-        let join_here = e.meeting_chat().is_some_and(|c| crate::call::dev_meeting(&self.backend).is_some_and(|m| m.thread_id == c));
+        // In-app join: the dev meeting, or any meeting whose join link gives a `MeetingRef`.
+        let join_here = crate::call::dev_meeting(&self.backend)
+            .filter(|m| e.meeting_chat() == Some(m.thread_id.as_str()))
+            .or_else(|| join.as_deref().and_then(|u| teams_core::calling::meeting_from_join_url(u, &self.backend.tenant)));
+        let in_app = join_here.is_some();
         let button = |id: &'static str, text: &'static str, primary: bool| {
             div()
                 .id(id)
@@ -365,18 +369,22 @@ impl CalendarView {
                         .pt_2()
                         .flex()
                         .gap_2()
-                        .when(join_here, |d| {
+                        .children(join_here.map(|meeting| {
                             let title = SharedString::from(e.subject.clone());
                             let hover = cx.listener(|view, h: &bool, _, _| view.join_hovered = *h);
-                            d.child(button("cal-join-here", "Join", true).on_hover(hover).on_click(cx.listener(
+                            button("cal-join-here", "Join", true).on_hover(hover).on_click(cx.listener(
                                 move |view, event, _, cx| match crate::call::join_activation(event, view.join_hovered) {
-                                    Some(how) => cx.emit(JoinMeeting { title: title.clone(), source: format!("calendar Join, {how}") }),
+                                    Some(how) => cx.emit(JoinMeeting {
+                                        meeting: meeting.clone(),
+                                        title: title.clone(),
+                                        source: format!("calendar Join, {how}"),
+                                    }),
                                     None => log::warn!("call: calendar Join ignored: a click without the pointer over the button"),
                                 },
-                            )))
-                        })
-                        .children(join.filter(|_| !join_here).map(|url| {
-                            button("cal-join", "Join (browser)", true).on_click(move |_, _, cx| {
+                            ))
+                        }))
+                        .children(join.map(|url| {
+                            button("cal-join", "Join in browser", !in_app).on_click(move |_, _, cx| {
                                 if teams_core::richtext::is_safe_link(&url) {
                                     cx.open_url(&url);
                                 }

@@ -198,13 +198,44 @@ pub fn dev_meeting_from_thread(thread: &Value) -> Result<Value> {
 }
 
 /// A meeting to join. `organizer_id` and `tenant_id` are bare GUIDs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MeetingRef {
     pub thread_id: String,
     pub tenant_id: String,
     pub organizer_id: String,
     pub meeting_code: Option<String>,
     pub passcode: Option<String>,
+}
+
+/// A meeting from its join link, `https://teams.microsoft.com/l/meetup-join/<thread>/0?context={"Tid":…,"Oid":…}`,
+/// percent-encoded (calendar, CSA `meetingJoinUrl`) or plain (pasted in messages). `tenant` is used
+/// when the context has no `Tid`. `None` when it is not one or has no organizer (`Oid`).
+/// shortcut: channel meetings (message id not `0`) are refused, `groupChat.messageId` is always `"0"`;
+/// carry the message id in `MeetingRef` once one is tested.
+pub fn meeting_from_join_url(link: &str, tenant: &str) -> Option<MeetingRef> {
+    let url = url::Url::parse(link).ok()?;
+    if url.scheme() != "https" || url.host_str() != Some("teams.microsoft.com") {
+        return None;
+    }
+    let decode = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8().ok().map(|s| s.into_owned());
+    let mut path = url.path_segments()?;
+    if (path.next(), path.next()) != (Some("l"), Some("meetup-join")) {
+        return None;
+    }
+    let thread = decode(path.next()?).filter(|t| t.starts_with("19:") && t.ends_with("@thread.v2"))?;
+    if path.next() != Some("0") {
+        return None;
+    }
+    let context = url.query_pairs().find(|(k, _)| k == "context")?.1;
+    let context: Value = serde_json::from_str(&context).ok()?;
+    let id = |k: &str| context.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+    Some(MeetingRef {
+        thread_id: thread,
+        tenant_id: id("Tid").unwrap_or_else(|| tenant.to_string()),
+        organizer_id: id("Oid")?,
+        meeting_code: None,
+        passcode: None,
+    })
 }
 
 // ---- Request bodies ----
@@ -1247,6 +1278,38 @@ mod tests {
         assert_eq!(m.passcode, "Pq9xYz12");
         assert!(m.join_url.contains("meetup-join"));
         assert!(parse_meet_now(&json!({"value": {}})).is_err());
+    }
+
+    #[test]
+    fn meeting_from_join_links() {
+        let (tid, oid) = ("11111111-2222-3333-4444-555555555555", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+        // The calendar / CSA shape (teams4.har), lowercase percent-encoding.
+        let encoded = format!(
+            "https://teams.microsoft.com/l/meetup-join/19%3ameeting_NjE2ZTk0YjMt%40thread.v2/0?context=%7b%22Tid%22%3a%22{tid}%22%2c%22Oid%22%3a%22{oid}%22%7d"
+        );
+        // Pasted in a message.
+        let plain = format!("https://teams.microsoft.com/l/meetup-join/19:meeting_NjE2ZTk0YjMt@thread.v2/0?context={{\"Tid\":\"{tid}\",\"Oid\":\"{oid}\"}}");
+        for link in [&encoded, &plain] {
+            let m = meeting_from_join_url(link, "fallback").unwrap_or_else(|| panic!("{link}"));
+            assert_eq!(m.thread_id, "19:meeting_NjE2ZTk0YjMt@thread.v2");
+            assert_eq!((m.tenant_id.as_str(), m.organizer_id.as_str()), (tid, oid));
+            assert_eq!((m.meeting_code, m.passcode), (None, None));
+        }
+        let no_tid = format!("https://teams.microsoft.com/l/meetup-join/19%3ameeting_X%40thread.v2/0?context=%7b%22Oid%22%3a%22{oid}%22%7d");
+        assert_eq!(meeting_from_join_url(&no_tid, "fallback").unwrap().tenant_id, "fallback");
+        let refused = [
+            format!("https://teams.microsoft.com/l/meetup-join/19%3ameeting_X%40thread.v2/0?context=%7b%22Tid%22%3a%22{tid}%22%7d"),
+            "https://teams.microsoft.com/l/meetup-join/19%3ameeting_X%40thread.v2/0".into(),
+            format!("https://teams.microsoft.com/l/meetup-join/19%3axyz%40thread.tacv2/1730000000000?context=%7b%22Tid%22%3a%22{tid}%22%2c%22Oid%22%3a%22{oid}%22%7d"),
+            format!("https://evil.example/l/meetup-join/19%3ameeting_X%40thread.v2/0?context=%7b%22Oid%22%3a%22{oid}%22%7d"),
+            format!("http://teams.microsoft.com/l/meetup-join/19%3ameeting_X%40thread.v2/0?context=%7b%22Oid%22%3a%22{oid}%22%7d"),
+            format!("https://teams.microsoft.com/l/chat/19%3ameeting_X%40thread.v2/0?context=%7b%22Oid%22%3a%22{oid}%22%7d"),
+            "https://teams.microsoft.com/meet/3149000000000000?p=Ab12".into(),
+            "not a url".into(),
+        ];
+        for link in &refused {
+            assert!(meeting_from_join_url(link, "t").is_none(), "{link}");
+        }
     }
 
     #[test]
