@@ -417,9 +417,10 @@ impl Pipeline {
         self.jitter.push(seq, payload.to_vec());
     }
 
-    /// Our next 20 ms packet, and whether we are talking (unmuted and above the
-    /// threshold, held for 300 ms).
-    pub fn next_packet(&mut self) -> (Vec<u8>, bool) {
+    /// Our next 20 ms packet (none while muted: nothing is encoded or sent), and whether we
+    /// are talking (unmuted and above the threshold, held for 300 ms).
+    pub fn next_packet(&mut self) -> (Option<Vec<u8>>, bool) {
+        let muted = self.controls.muted.load(Ordering::Relaxed);
         let mut frame = vec![0.0f32; FRAME_SAMPLES];
         match &self.source {
             Source::Mic(_) => {
@@ -435,7 +436,9 @@ impl Pipeline {
                 // Keep at most 60 ms queued if the mic runs faster than our timer.
                 let excess = self.mic.len().saturating_sub(3 * FRAME_SAMPLES);
                 self.mic.drain(..excess);
-                if self.controls.noise_suppression.load(Ordering::Relaxed) {
+                if muted {
+                    // The mic is still drained (no stale audio on unmute), not denoised.
+                } else if self.controls.noise_suppression.load(Ordering::Relaxed) {
                     self.denoiser.get_or_insert_with(Denoiser::new).process(&mut frame);
                 } else {
                     self.denoiser = None;
@@ -449,18 +452,21 @@ impl Pipeline {
             }
             Source::Silence => {}
         }
-        if self.controls.muted.load(Ordering::Relaxed) {
+        if muted {
             frame.fill(0.0);
         }
         let level = rms(&frame);
         self.stats.mic_peak = self.stats.mic_peak.max(level);
         self.mic_energy = (self.mic_energy.0 + (level * level) as f64, self.mic_energy.1 + 1);
         self.talk_hold = if level > TALK_LEVEL { TALK_HOLD_FRAMES } else { self.talk_hold.saturating_sub(1) };
+        if muted {
+            return (None, false);
+        }
         let packet = self.enc.encode(&frame).unwrap_or_else(|e| {
             log::warn!("{e}");
             crate::OPUS_SILENCE.to_vec()
         });
-        (packet, self.talk_hold > 0)
+        (Some(packet), self.talk_hold > 0)
     }
 
     /// Plays out 20 ms: decodes (or conceals) from the jitter buffer and queues it for
@@ -667,18 +673,17 @@ mod tests {
     }
 
     #[test]
-    fn tone_is_encoded_and_mute_silences_it() {
+    fn tone_is_encoded_and_mute_sends_nothing() {
         let controls = Arc::new(Controls::default());
         let config = AudioConfig { source: Source::Tone, sink: Sink::Discard, ..Default::default() };
         let (mut p, errors) = Pipeline::new(&config, controls.clone()).unwrap();
         assert!(errors.is_empty());
         let (packet, talking) = p.next_packet();
-        assert!(talking && packet.len() > 3);
+        assert!(talking && packet.unwrap().len() > 3);
         controls.muted.store(true, Ordering::Relaxed);
-        for _ in 0..TALK_HOLD_FRAMES {
-            p.next_packet();
-        }
-        assert!(!p.next_packet().1);
+        assert_eq!(p.next_packet(), (None, false));
+        controls.muted.store(false, Ordering::Relaxed);
+        assert!(p.next_packet().0.is_some());
         assert!((p.take_stats().mic_peak - 0.1 / 2f32.sqrt()).abs() < 0.01);
     }
 

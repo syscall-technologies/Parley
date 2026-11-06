@@ -122,6 +122,10 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-06: no audio packets while muted
+- Boss: "don't send audio packets while we are muted to save CPU and bandwith". Muted, the call no longer denoises, Opus-encodes or sends mic frames; the RTP timestamp keeps following the 20 ms clock, the sequence number only counts sent packets, and the first packet after unmute has the marker bit (`AudioRtp`). `probe call meetnow … --mute-for N` mutes for N s. Details: docs/calling.md §24.
+- Verified: unit tests (`audio_rtp_after_a_mute_gap`, `tone_is_encoded_and_mute_sends_nothing`); live in the dev meeting, two probe endpoints: muted 90 s = 0 audio packets/s (was 50) and 0.7 % CPU (was 4.0 %), the call stayed up, B heard A's tone again at -22 dBFS right after unmute. Not verified: an official client hearing us after unmute, the app's own mute button (same `set_muted` path).
+
 ## 2026-11-06: join any meeting in the app (calendar, meeting chat, meeting links)
 - Boss: "I can't join a meeting in the app fix that". In-app join was gated to the dev meeting. Now `calling::meeting_from_join_url` builds the `MeetingRef` from the meetup-join link (thread from the path, `Tid`/`Oid` from `context`, our tenant when `Tid` is missing), and calendar Join, the meeting chat header Join and meetup-join links in messages open the pre-join screen for it (`Shell::join_meeting`). "Join in browser" stays as a secondary button (calendar) / globe button (chat header), and is the only option when no `MeetingRef` can be built (no `Oid`, other hosts, channel meetings). The "In-app join for other meetings comes with video in" tooltip is gone. Details: docs/calling.md §23.
 - Verified: unit tests (`meeting_from_join_links`, `meeting_join_routes`); private debug instance: a real past calendar meeting's Join opened the pre-join screen, cancelled; its chat header shows Join + globe; `call:dev` joined the dev meeting alone and left after 60 s. Screenshots in `target/tmp/shots-joinany/` of the joinany worktree.
