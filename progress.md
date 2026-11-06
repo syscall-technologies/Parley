@@ -36,8 +36,8 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - The top search bar (⌘E) shows suggestions (floating above everything) and opens a results page with All, Messages, Files and People tabs.
   - Clicking a message hit or an Activity item opens the conversation at that exact message (paging older history if needed), tinted briefly, with the search terms marked.
 - **Activity:** feed with filters (Unread, @Mentions, Tag mentions), a text filter, Mark all as read, type badges, and opening the source chat or channel. Read state is stored on the server like Teams (per-item `isread` plus the mark-all bookmark), so it survives restarts.
-- **Calendar:** Day, Work week and Week grids; event details; Open meeting chat; Join (browser for now).
-- **Meeting chats:** a Join in the header (2026-11-04): in the app for the dev meeting (which is also listed on top of Chats), in the browser for other meetings.
+- **Calendar:** Day, Work week and Week grids; event details; Open meeting chat; Join in the app (pre-join first) or in the browser.
+- **Meeting chats:** a Join in the header: in the app for any meeting whose join link gives a `MeetingRef` (2026-11-06; the dev meeting is also listed on top of Chats), with a globe button to join in the browser; meetup-join links in messages open the pre-join screen.
 - **Calls (history only):** Calls rail item with a missed-calls badge; History with All / Missed / Incoming / Outgoing, direction and duration, hover Chat. Placing calls comes with M9.
 - **Presence and notifications:** status menu, auto-Away after 5 minutes idle, native macOS notifications (needs the `.app` bundle), notification settings.
 - **Startup:** a pulsing splash until the first chat list is ready (with a timeout fallback).
@@ -121,6 +121,11 @@ These are listed in `plan.md` under "Deferred checks":
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-06: join any meeting in the app (calendar, meeting chat, meeting links)
+- Boss: "I can't join a meeting in the app fix that". In-app join was gated to the dev meeting. Now `calling::meeting_from_join_url` builds the `MeetingRef` from the meetup-join link (thread from the path, `Tid`/`Oid` from `context`, our tenant when `Tid` is missing), and calendar Join, the meeting chat header Join and meetup-join links in messages open the pre-join screen for it (`Shell::join_meeting`). "Join in browser" stays as a secondary button (calendar) / globe button (chat header), and is the only option when no `MeetingRef` can be built (no `Oid`, other hosts, channel meetings). The "In-app join for other meetings comes with video in" tooltip is gone. Details: docs/calling.md §23.
+- Verified: unit tests (`meeting_from_join_links`, `meeting_join_routes`); private debug instance: a real past calendar meeting's Join opened the pre-join screen, cancelled; its chat header shows Join + globe; `call:dev` joined the dev meeting alone and left after 60 s. Screenshots in `target/tmp/shots-joinany/` of the joinany worktree.
+- Not verified: a real join of a non-dev meeting (by rule), whether scheduled meetings need `meetingData`, clicking a meetup-join link in a message. In the in-call chat panel a meetup-join link does nothing (nobody listens for its join event there).
 
 ## 2026-11-05: Parley app icon, logo and menu bar icon
 

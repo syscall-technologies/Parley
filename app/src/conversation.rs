@@ -838,6 +838,7 @@ impl ConversationView {
             Display::Html(html) if html.is_empty() => div().into_any_element(),
             Display::Html(html) => {
                 let images = self.backend.images();
+                let (view, tenant) = (cx.entity().downgrade(), self.backend.tenant.clone());
                 let (id, html) = match &self.marked {
                     Some((id, query)) if *id == message.id => (format!("{id}-marked"), crate::search::mark_terms(html, query, palette.mark)),
                     _ => (message.id.clone(), html.clone()),
@@ -847,8 +848,12 @@ impl ConversationView {
                     .style(TextViewStyle { paragraph_gap: gpui::rems(0.25), ..Default::default() })
                     .selectable(true)
                     .image_source(move |uri| images.resolve(uri))
-                    .on_link_click(|url, _, _, cx| {
-                        if richtext::is_safe_link(url) {
+                    .on_link_click(move |url, _, _, cx| {
+                        // A Teams meeting link opens the pre-join screen, anything else the browser.
+                        if let Some(meeting) = teams_core::calling::meeting_from_join_url(url, &tenant) {
+                            let source = "meeting link in a message".to_string();
+                            view.update(cx, |_, cx| cx.emit(JoinMeeting { meeting, title: "Teams meeting".into(), source })).ok();
+                        } else if richtext::is_safe_link(url) {
                             cx.open_url(url);
                         }
                     })
@@ -1844,25 +1849,38 @@ impl Render for ConversationView {
             .children(self.join.clone().map(|join| {
                 // Teams' purple Join with a camera icon, at the right of a meeting chat's header.
                 let button = Button::new("conv-join").primary().small().icon(Icon::empty().path("icons/video.svg")).label("Join");
-                let button = match join {
-                    MeetingJoin::InApp => {
+                let (button, browser) = match join {
+                    MeetingJoin::InApp(meeting, url) => {
                         let title = self.title.clone();
-                        button.on_hover(cx.listener(|view, h: &bool, _, _| view.join_hovered = *h)).on_click(cx.listener(
+                        let button = button.on_hover(cx.listener(|view, h: &bool, _, _| view.join_hovered = *h)).on_click(cx.listener(
                             move |view, event, _, cx| match crate::call::join_activation(event, view.join_hovered) {
-                                Some(how) => cx.emit(JoinMeeting { title: title.clone(), source: format!("meeting chat Join, {how}") }),
+                                Some(how) => cx.emit(JoinMeeting {
+                                    meeting: meeting.clone(),
+                                    title: title.clone(),
+                                    source: format!("meeting chat Join, {how}"),
+                                }),
                                 None => log::warn!("call: meeting chat Join ignored: a click without the pointer over the button"),
                             },
-                        ))
+                        ));
+                        let browser = url.map(|url| {
+                            Button::new("conv-join-browser").ghost().small().icon(Lucide::Globe).tooltip("Join in browser").on_click(move |_, _, cx| {
+                                if richtext::is_safe_link(&url) {
+                                    cx.open_url(&url);
+                                }
+                            })
+                        });
+                        (button, browser)
                     }
-                    MeetingJoin::Browser(url) => button
-                        .tooltip("In-app join for other meetings comes with video in")
-                        .on_click(move |_, _, cx| {
+                    MeetingJoin::Browser(url) => {
+                        let button = button.tooltip("Join in browser").on_click(move |_, _, cx| {
                             if richtext::is_safe_link(&url) {
                                 cx.open_url(&url);
                             }
-                        }),
+                        });
+                        (button, None)
+                    }
                 };
-                div().ml_auto().flex_none().child(button)
+                div().ml_auto().flex_none().flex().items_center().gap_1().child(button).children(browser)
             }));
         let error = self.error.clone().map(|e| div().px_6().py_1().text_xs().text_color(theme.danger).child(e));
         let notice = self.notice.clone().map(|n| div().px_6().py_1().text_xs().text_color(theme.muted_foreground).child(n));
