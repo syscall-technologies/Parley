@@ -387,6 +387,25 @@ mod tests {
     }
 
     #[test]
+    fn a_reshare_resumes_the_last_request() {
+        // Live (2026-11-06): after a stop, the MP asked for no re-share while its viewer stayed
+        // subscribed; each re-share sat unasked at 100 kbit/s and the viewer kept the old frame.
+        // The media thread hands the call's last request (max-br, max-fps) to the next share.
+        let t = Instant::now();
+        let mut first = Adapter::new(MAX_BITRATE, MAX_FPS);
+        first.on_twcc(100_000_000);
+        first.on_request(Some(1_200_000), Some(15), false);
+        let mut next = Adapter::new(MAX_BITRATE, MAX_FPS);
+        next.on_twcc(100_000_000);
+        assert!(!next.asked());
+        next.on_request(Some(1_200_000), Some(15), true);
+        assert!(next.asked(), "sent at once");
+        assert!(next.take_keyframe(t), "starting with a keyframe");
+        assert_eq!(next.target(), first.target(), "at the last request's caps");
+        assert_eq!(next.target(), Target { bitrate: 1_200_000, fps: 7 });
+    }
+
+    #[test]
     fn fps_ladder() {
         assert_eq!([100_000, 299_999, 300_000, 1_000_000, 2_000_000, 3_000_000].map(fps_for), [5, 5, 10, 15, 24, 30]);
     }

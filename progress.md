@@ -122,6 +122,12 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-06: frozen screen share after a re-share
+- Boss: his friend (official client) saw the shared screen frozen on a 10:33 menu-bar clock while it was 11:04. Cause, from macOS's unified log of that call (replayd and VideoToolbox lines for our process): share 1 captured and encoded normally until Parley's own Stop sharing at 10:33:56; the three re-shares after it (10:52, 10:52, 11:03) all ran at exactly 100 kbit/s and 5 fps, the target before the MP's first request. The MP never asked for them, so all their frames were dropped and the viewer kept share 1's last frame. The earlier "transparent Ghostty" share fits the same pattern. Details: docs/calling.md §15 "Frozen share after a re-share".
+- Fix: the media thread keeps the MP's last share request for the whole call and starts each new share with it (sent at once, keyframe first; a new request still replaces it). Every share stop and error path now logs at warn (SCK stop, `updateConfiguration`, encode and encoder-output errors, `VTSessionSetProperty`, a share still unasked after 50 frames). `probe share-bench` now stops and prints when SCK stops. `PROBE_KEEP_SHARE=1` makes a `--watch` probe stay subscribed to its first share through stops. `tools/share-test-window.swift --clock` draws the time, titled "Parley share test (clock)".
+- Verified: unit test `a_reshare_resumes_the_last_request`. Local 300 s `share-bench` of the clock window: the decoded clock advances throughout, 0 encoder errors. Ruled out from the logs: SCK stopping, display sleep or lock, encoder errors, bandwidth, a full channel. Live in the dev meeting, with two probes and the viewer kept subscribed: before the fix, a re-share the MP did not ask for sent 0 frames (target 100 kbit/s, while the MP sent 10 PLI/FIR for it). After the fix, re-shares the MP did not ask for reached the viewer: its decoded clock moved 11:47:16 → 11:47:32 → 11:47:41. Every probe left. Evidence: `target/tmp/shots-frozenshare/` (gitignored).
+- Not verified: the official client as the viewer, and why its share stage did not close at the 10:33:56 stop. The dev meeting was busy with other workers' shares, so some runs were confounded.
+
 ## 2026-11-06: share takeover (one presenter at a time)
 
 **Why:** Boss: when his friend shared and he started sharing before the friend stopped, he saw a frozen image of the friend's share (Teams takes over: the other share stops, ours shows).

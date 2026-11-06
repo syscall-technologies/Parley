@@ -34,7 +34,8 @@
 //!                                 pattern (never the real camera), N on → off cycles (default 1)
 //!     probe call meetnow [secs] --watch        also receive video (§16): subscribe to every other endpoint's
 //!                                 camera and share, print decode counters; PROBE_VIDEO_DUMP=<dir> saves the
-//!                                 last frame of each line as a luma PGM every 10 s and at the end (combine with --share)
+//!                                 last frame of each line as a luma PGM every 10 s and at the end (combine with --share);
+//!                                 PROBE_KEEP_SHARE=1 stays subscribed to a share that stops (a viewer that missed the stop)
 //!     probe call meetnow [secs] --hand-react   also raise hand (4 s), react like (7 s) and heart (9 s), lower
 //!                                 hand (14 s): a second endpoint for the app's hands and reactions
 //!     probe call meetnow [secs] --mute-for N   mute the media (nothing sent) and the endpoint 5 s after
@@ -1042,6 +1043,8 @@ struct Watch {
     stream_ids: std::collections::HashMap<String, u32>,
     /// MCP failed: requests go over HTTP.
     http: bool,
+    /// The last share subscribed (`PROBE_KEEP_SHARE`).
+    kept_share: Option<teams_core::video::Want>,
 }
 
 impl Watch {
@@ -1054,7 +1057,13 @@ impl Watch {
         }
         let others = || self.roster.iter().flat_map(|p| &p.endpoints).filter(|e| e.in_call && e.id != call.me.endpoint_id);
         let cameras: Vec<Want> = others().filter_map(|e| Some(Want { source: e.video?, max_fs: FS_720P })).collect();
-        let share = others().find_map(|e| Some(Want { source: e.share?, max_fs: FS_1080P }));
+        let mut share = others().find_map(|e| Some(Want { source: e.share?, max_fs: FS_1080P }));
+        // PROBE_KEEP_SHARE=1: stay on the first share, subscribed even while it is stopped (a
+        // viewer that missed the stop; other endpoints' shares are ignored).
+        if std::env::var_os("PROBE_KEEP_SHARE").is_some() && self.kept_share.is_some() {
+            share = self.kept_share;
+        }
+        self.kept_share = share;
         let requests = self.subs.update(&cameras, share);
         self.send(session, call, media, requests, log).await;
         if let Some(f) = &self.frames {
@@ -1247,6 +1256,10 @@ fn share_bench(target: &str, secs: u64, bitrate: Option<u32>, quality: teams_med
         if ramp && start.elapsed().as_secs() >= 3 {
             controls.bitrate.store(bitrate, Ordering::Relaxed);
             controls.fps.store(fps(bitrate), Ordering::Relaxed);
+        }
+        if let Some(why) = capture.stopped() {
+            println!("share-bench: ScreenCaptureKit stopped: {why}");
+            break;
         }
         if let Ok(f) = rx.recv_timeout(std::time::Duration::from_millis(100)) {
             packets += h264::packetize(&h264::avcc_nalus(&f.data), 1000).len() as u64;

@@ -338,6 +338,10 @@ impl Media {
     ) -> Stats {
         let mut stats = Stats::default();
         let mut sharing: Option<Sharing> = None;
+        // The MP's last request for our share (max-br, max-fps). It stands for the next share
+        // in the call: the MP may not ask again when its viewers stayed subscribed (seen live
+        // with the official client: every re-share stayed unasked, the viewer on a frozen frame).
+        let mut share_request: Option<(Option<u32>, Option<u32>)> = None;
         let mut cam: Option<Camera> = None;
         let mut pipeline = match audio::Pipeline::new(&config, controls) {
             Ok((p, errors)) => {
@@ -477,8 +481,11 @@ impl Media {
             let now = Instant::now();
             let video_was = (sharing.is_some(), cam.is_some());
             match share_cmds.try_recv() {
-                Ok(ShareCmd::Start(sh)) => {
+                Ok(ShareCmd::Start(mut sh)) => {
                     stats.share = ShareStats { active: true, ..Default::default() };
+                    if let Some((max_br, max_fps)) = share_request {
+                        sh.adapter.on_request(max_br, max_fps, true);
+                    }
                     sharing = Some(*sh);
                 }
                 Ok(ShareCmd::Stop) => {
@@ -486,8 +493,9 @@ impl Media {
                     stats.share.active = false;
                 }
                 Ok(ShareCmd::Request(layers)) => {
+                    let top = |f: fn(&camera::Layer) -> Option<u32>| layers.iter().filter_map(f).max();
+                    share_request = Some((top(|l| l.max_br), top(|l| l.max_fps)));
                     if let Some(sh) = &mut sharing {
-                        let top = |f: fn(&camera::Layer) -> Option<u32>| layers.iter().filter_map(f).max();
                         sh.adapter.on_request(top(|l| l.max_br), top(|l| l.max_fps), layers.iter().any(|l| l.keyframe));
                         let t = sh.adapter.target();
                         log::info!("media: share request: max-fs {:?}, now {} kbit/s at {} fps", top(|l| l.max_fs), t.bitrate / 1000, t.fps);
@@ -552,6 +560,7 @@ impl Media {
                 }
                 (stats.share.target_bps, stats.share.target_fps) = (target.bitrate, target.fps);
                 if let Some(why) = sh.capture_stopped() {
+                    log::warn!("media: the share's capture stopped: {why}");
                     on_event(MediaEvent::ShareStopped(why));
                     sharing = None;
                     stats.share.active = false;
@@ -562,6 +571,10 @@ impl Media {
                 if let Ok(frame) = sh.frames.try_recv() {
                     if !sh.adapter.asked() {
                         stats.share.unasked += 1;
+                        // About 10 s at the unasked 5 fps: nothing reaches the viewers.
+                        if stats.share.unasked == 50 {
+                            log::warn!("media: the MP has not asked for our share yet, its frames are dropped");
+                        }
                         continue;
                     }
                     let n = sh.send(&mut self.rtc, self.share_ssrc.0, &mut share_rtp, &frame, now);
