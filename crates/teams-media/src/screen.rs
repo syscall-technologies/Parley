@@ -341,6 +341,7 @@ define_class!(
     unsafe impl SCStreamDelegate for Output {
         #[unsafe(method(stream:didStopWithError:))]
         fn did_stop(&self, _stream: &SCStream, error: &NSError) {
+            log::warn!("share: ScreenCaptureKit stopped: {} (code {})", error.localizedDescription(), error.code());
             *self.ivars().stopped.lock().unwrap() = Some(error.localizedDescription().to_string());
         }
     }
@@ -463,8 +464,11 @@ impl Shared {
             session.encode_frame(&buffer, pts, kCMTimeInvalid, props.as_deref().map(|d| d.as_opaque()), force as usize as *mut c_void, null_mut())
         };
         if status != 0 {
-            self.stats.encode_errors.fetch_add(1, Ordering::Relaxed);
-            log::debug!("share: encode_frame {status}");
+            let n = self.stats.encode_errors.fetch_add(1, Ordering::Relaxed) + 1;
+            // 1, 2, 4, 8…: a broken session fails every frame.
+            if n.is_power_of_two() {
+                log::warn!("share: encode_frame {status} ({n} errors)");
+            }
         }
         st.last_encode = Some(now);
         st.dirty = false;
@@ -484,7 +488,12 @@ impl Shared {
             unsafe {
                 st.config.setMinimumFrameInterval(CMTime::new(1, fps as i32));
                 if let Some(stream) = &st.stream {
-                    stream.updateConfiguration_completionHandler(&st.config, None);
+                    let done = RcBlock::new(|error: *mut NSError| {
+                        if let Some(e) = error.as_ref() {
+                            log::warn!("share: updateConfiguration: {}", e.localizedDescription());
+                        }
+                    });
+                    stream.updateConfiguration_completionHandler(&st.config, Some(&done));
                 }
             }
         }
@@ -560,7 +569,7 @@ pub(crate) fn set_property(session: &VTCompressionSession, key: &CFString, value
     let session = unsafe { &*(session as *const VTCompressionSession as *const VTSession) };
     let status = unsafe { VTSessionSetProperty(session, key, Some(value)) };
     if status != 0 {
-        log::debug!("share: VTSessionSetProperty {key}: {status}");
+        log::warn!("share: VTSessionSetProperty {key}: {status}");
     }
 }
 
@@ -580,8 +589,10 @@ unsafe extern "C-unwind" fn encoded(refcon: *mut c_void, forced: *mut c_void, st
         if status == 0 {
             shared.stats.dropped.fetch_add(1, Ordering::Relaxed);
         } else {
-            shared.stats.encode_errors.fetch_add(1, Ordering::Relaxed);
-            log::debug!("share: encoder output {status}");
+            let n = shared.stats.encode_errors.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                log::warn!("share: encoder output {status} ({n} errors)");
+            }
         }
         return;
     };
