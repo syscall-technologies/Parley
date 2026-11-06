@@ -102,7 +102,8 @@ pub struct Layer {
 impl Layer {
     /// `max-fs=3600;max-mbps=108000;max-fps=3000;max-br=2000;ssrc=1001;KeyFrame=1`.
     pub fn parse(params: &str) -> Self {
-        let mut l = Layer::default();
+        // No `KeyFrame` asks for a keyframe too (see [`wants_keyframe`]).
+        let mut l = Layer { keyframe: true, ..Layer::default() };
         for (k, v) in params.split(';').filter_map(|kv| kv.trim().split_once('=')) {
             // The MP writes some as decimals (`max-fps=3000.000000`).
             let n = v.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0).map(|n| n as u64);
@@ -112,12 +113,21 @@ impl Layer {
                 "max-br" => l.max_br = n.map(|n| (n * 1200).min(u32::MAX as u64) as u32),
                 "ssrc" => l.ssrc = n.map(|n| n as u32),
                 "rid" => l.rid = Some(v.trim().to_string()),
-                "KeyFrame" => l.keyframe = n == Some(1),
+                "KeyFrame" => l.keyframe = n.is_some_and(|n| n != 0),
                 _ => {}
             }
         }
         l
     }
+}
+
+/// Whether the MP's request asks for a keyframe: a changed request (not a repeat of `prev`)
+/// with a layer that has `KeyFrame=1` or no `KeyFrame`. The web client's Chromium senders do
+/// this (`webrtcAllowRestoreKeyframe`, `generateKeyFrameIfNeeded`), and the MP relies on it: a
+/// late subscriber gets nothing until the sender's next keyframe, which only this request
+/// brings (its PLI/FIR are not forwarded before that; the MP never sends `KeyFrame=1`).
+pub fn wants_keyframe(prev: Option<&[Layer]>, layers: &[Layer]) -> bool {
+    prev != Some(layers) && layers.iter().any(|l| l.keyframe)
 }
 
 /// On the media thread: the share's estimate and keyframe logic, with the camera's ceiling,
@@ -129,6 +139,8 @@ pub struct Adapter {
     max_bitrate: u32,
     /// The requested frame size; 0 before any request.
     max_fs: u32,
+    /// The MP's last request (for [`wants_keyframe`]).
+    last: Option<Vec<Layer>>,
 }
 
 impl Default for Adapter {
@@ -137,7 +149,7 @@ impl Default for Adapter {
         // so none of the share's.
         let mut inner = share::Adapter::new(MAX_BITRATE, MAX_FPS);
         inner.on_request(None, None, false);
-        Self { inner, max_fps: MAX_FPS, max_bitrate: MAX_BITRATE, max_fs: 0 }
+        Self { inner, max_fps: MAX_FPS, max_bitrate: MAX_BITRATE, max_fs: 0, last: None }
     }
 }
 
@@ -160,15 +172,16 @@ impl Adapter {
 
     /// The MP's request for our camera: the highest layer's size, frame rate and bitrate cap
     /// ours (we send one layer), the bitrate also by the size's [`bitrate_ceiling`] like the
-    /// web client, and `KeyFrame=1` asks for a keyframe.
+    /// web client, and a changed request asks for a keyframe ([`wants_keyframe`]).
     pub fn on_request(&mut self, layers: &[Layer]) {
         let top = |f: fn(&Layer) -> Option<u32>| layers.iter().filter_map(f).max();
         self.max_fs = top(|l| l.max_fs).unwrap_or(macroblocks(SIZE.0, SIZE.1));
         self.max_fps = top(|l| l.max_fps).unwrap_or(MAX_FPS).clamp(share::MIN_FPS, MAX_FPS);
         self.max_bitrate = top(|l| l.max_br).unwrap_or(MAX_BITRATE).min(bitrate_ceiling(self.max_fs)).clamp(MIN_BITRATE, MAX_BITRATE);
-        if layers.iter().any(|l| l.keyframe) {
+        if wants_keyframe(self.last.as_deref(), layers) {
             self.inner.request_keyframe();
         }
+        self.last = Some(layers.to_vec());
     }
 
     /// The largest frame to encode, in macroblocks; 0 = nobody asked yet, send nothing.
@@ -272,14 +285,25 @@ mod tests {
         let l = Layer::parse("max-fs=3600;max-mbps=108000;max-fps=3000;max-br=2000;ssrc=1001;KeyFrame=1");
         assert_eq!(l, Layer { max_fs: Some(3600), max_fps: Some(30), max_br: Some(2_400_000), ssrc: Some(1001), rid: None, keyframe: true });
         let l = Layer::parse("rid=2;max-fs=920;max-fps=1500");
-        assert_eq!((l.rid.as_deref(), l.max_fs, l.max_fps, l.keyframe), (Some("2"), Some(920), Some(15), false));
+        assert_eq!((l.rid.as_deref(), l.max_fs, l.max_fps, l.keyframe), (Some("2"), Some(920), Some(15), true));
         // Live (2026-11-04), a viewer with two tiles, then with a share on the stage.
         let l = Layer::parse("KeyFrame=1;max-br=397;max-fps=3000.000000;max-fs=920;max-mbps=27600;rid=1;sequence-number=0;ssrc=765418620;profile-level-id=42C02A;packetization-mode=1");
         assert_eq!(l, Layer { max_fs: Some(920), max_fps: Some(30), max_br: Some(476_400), ssrc: Some(765_418_620), rid: Some("1".into()), keyframe: true });
         let l = Layer::parse("KeyFrame=0;max-br=33;max-fps=750.000000;max-fs=240;rid=1");
         assert_eq!((l.max_fs, l.max_fps, l.max_br, l.keyframe), (Some(240), Some(7), Some(39_600), false));
-        assert_eq!(Layer::parse(""), Layer::default());
+        assert_eq!(Layer::parse(""), Layer { keyframe: true, ..Layer::default() });
         assert_eq!(Layer::parse("max-fs=x;junk").max_fs, None);
+    }
+
+    #[test]
+    fn a_changed_request_asks_for_a_keyframe() {
+        // Live (2026-11-06): the MP's request to our sharer when a late viewer subscribed.
+        let before = [Layer::parse("max-mbps=135000;max-br=3236;max-fs=8160;max-fps=1500")];
+        let late = [Layer::parse("max-mbps=135000;max-br=378;max-fs=8160;max-fps=1500")];
+        assert!(wants_keyframe(None, &before), "the first request");
+        assert!(wants_keyframe(Some(&before), &late), "changed, no KeyFrame: a keyframe");
+        assert!(!wants_keyframe(Some(&late), &late), "a repeat: none");
+        assert!(!wants_keyframe(Some(&before), &[Layer::parse("max-br=378;KeyFrame=0")]));
     }
 
     #[test]

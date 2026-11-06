@@ -342,6 +342,7 @@ impl Media {
         // in the call: the MP may not ask again when its viewers stayed subscribed (seen live
         // with the official client: every re-share stayed unasked, the viewer on a frozen frame).
         let mut share_request: Option<(Option<u32>, Option<u32>)> = None;
+        let mut share_layers: Option<Vec<camera::Layer>> = None;
         let mut cam: Option<Camera> = None;
         let mut pipeline = match audio::Pipeline::new(&config, controls) {
             Ok((p, errors)) => {
@@ -495,11 +496,13 @@ impl Media {
                 Ok(ShareCmd::Request(layers)) => {
                     let top = |f: fn(&camera::Layer) -> Option<u32>| layers.iter().filter_map(f).max();
                     share_request = Some((top(|l| l.max_br), top(|l| l.max_fps)));
+                    let keyframe = camera::wants_keyframe(share_layers.as_deref(), &layers);
                     if let Some(sh) = &mut sharing {
-                        sh.adapter.on_request(top(|l| l.max_br), top(|l| l.max_fps), layers.iter().any(|l| l.keyframe));
+                        sh.adapter.on_request(top(|l| l.max_br), top(|l| l.max_fps), keyframe);
                         let t = sh.adapter.target();
                         log::info!("media: share request: max-fs {:?}, now {} kbit/s at {} fps", top(|l| l.max_fs), t.bitrate / 1000, t.fps);
                     }
+                    share_layers = Some(layers);
                 }
                 Err(_) => {}
             }
