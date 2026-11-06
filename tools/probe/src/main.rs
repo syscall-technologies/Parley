@@ -37,6 +37,8 @@
 //!                                 last frame of each line as a luma PGM every 10 s and at the end (combine with --share)
 //!     probe call meetnow [secs] --hand-react   also raise hand (4 s), react like (7 s) and heart (9 s), lower
 //!                                 hand (14 s): a second endpoint for the app's hands and reactions
+//!     probe call meetnow [secs] --mute-for N   mute the media (nothing sent) and the endpoint 5 s after
+//!                                 acceptance, unmute N s later (with --tone: a muted-gap test)
 //!     probe call echo [secs] [--audio|--tone]      echo test call, hang up after secs (default 30, max 120)
 //!     probe share-bench <display|title> [secs] [--bitrate bps] [--ramp] [--dump file.h264] [--res ..] [--fps ..]
 //!                                 capture + encode + packetize locally, no network (M12 CPU/energy
@@ -226,6 +228,8 @@ fn main() {
             let camera = args.iter().position(|a| a == "--camera").map(|i| args.get(i + 1).and_then(|n| n.parse().ok()).unwrap_or(1u64).clamp(1, 5));
             WATCH.store(args.iter().any(|a| a == "--watch"), std::sync::atomic::Ordering::Relaxed);
             HAND_REACT.store(args.iter().any(|a| a == "--hand-react"), std::sync::atomic::Ordering::Relaxed);
+            let mute_for = args.iter().position(|a| a == "--mute-for").and_then(|i| args.get(i + 1)?.parse().ok());
+            MUTE_FOR.store(mute_for.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
             rt.block_on(call(&args[1], secs, audio, share.map(|s| (s, share_quality(&args), share_count(&args))), camera.unwrap_or(0)))
         }
         Some("call") if args.get(1).is_some_and(|a| a == "dev-meeting-restore") => {
@@ -623,6 +627,8 @@ async fn presence_cmd(set: Option<&str>) -> Result<()> {
 static WATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `call … --hand-react`: raise hand, two reactions, lower hand.
 static HAND_REACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `call … --mute-for N`: mute the media and the endpoint 5 s after acceptance, unmute N s later.
+static MUTE_FOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 async fn call(kind: &str, secs: u64, audio: teams_media::audio::AudioConfig, share: Option<(String, teams_media::share::Quality, u64)>, camera: u64) -> Result<()> {
     use std::sync::Arc;
@@ -978,6 +984,15 @@ async fn in_call(
                             }
                         }
                         _ => {}
+                    }
+                }
+                let mute_for = MUTE_FOR.load(std::sync::atomic::Ordering::Relaxed);
+                if let (true, Some(m)) = (mute_for > 0 && (after == 5 || after == 5 + mute_for), running.as_ref()) {
+                    let muted = after == 5;
+                    m.set_muted(muted);
+                    match call.update_endpoint_state(session, Some(muted)).await {
+                        Ok(()) => log(format!("media muted {muted}; POST updateEndpointState -> ok")),
+                        Err(e) => log(format!("POST updateEndpointState ({muted}) failed: {e}")),
                     }
                 }
                 // Post-join state, mute, unmute, one keepalive: like the web client, compressed.

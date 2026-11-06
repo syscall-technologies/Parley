@@ -360,7 +360,7 @@ impl Media {
         let mut next_frame = Instant::now();
         let mut next_stats = Instant::now() + STATS_EVERY;
         let mut remote = None;
-        let (mut seq, mut ts) = (rand::random::<u16>() as u64, rand::random::<u32>());
+        let mut audio_rtp = AudioRtp::new(rand::random(), rand::random());
         // Mid 11's numbering outlives each share (one SSRC and SRTP context for the call).
         let mut share_rtp = share::RtpClock::new(rand::random(), rand::random(), Instant::now());
         // The same for mid 1 across camera-ons.
@@ -629,14 +629,16 @@ impl Media {
                         }
                         packet
                     }
-                    None => OPUS_SILENCE.to_vec(),
+                    None => Some(OPUS_SILENCE.to_vec()),
                 };
-                if let Some(tx) = self.rtc.direct_api().stream_tx(&Ssrc::from(self.audio_ssrc)) {
-                    tx.write_rtp(RtpWrite::new(OPUS_PT.into(), seq.into(), ts, now, packet));
-                    stats.audio_out += 1;
+                if let Some(packet) = packet {
+                    let (seq, ts, marker) = audio_rtp.send();
+                    if let Some(tx) = self.rtc.direct_api().stream_tx(&Ssrc::from(self.audio_ssrc)) {
+                            tx.write_rtp(RtpWrite::new(OPUS_PT.into(), seq.into(), ts, now, packet).marker(marker));
+                        stats.audio_out += 1;
+                    }
                 }
-                seq += 1;
-                ts = ts.wrapping_add(960);
+                audio_rtp.tick();
                 continue;
             }
             let mut wake = timeout.min(next_stats);
@@ -778,6 +780,34 @@ fn recv(socket: &UdpSocket, buf: &mut [u8], wait: Duration) -> std::io::Result<(
 }
 
 /// Packetizes one H.264 access unit onto our stream `ssrc` (PT 107); returns the packet count.
+/// Our Opus numbering: the timestamp follows the 20 ms clock whether a frame is sent or
+/// not (muted frames are not), the sequence number only counts sent packets, and the first
+/// packet after a gap carries the marker bit (start of a talkspurt, RFC 3551 §4.1).
+struct AudioRtp {
+    seq: u64,
+    ts: u32,
+    last_sent: Option<u32>,
+}
+
+impl AudioRtp {
+    fn new(seq: u16, ts: u32) -> Self {
+        Self { seq: seq as u64, ts, last_sent: None }
+    }
+
+    /// (sequence number, timestamp, marker) for this frame's packet.
+    fn send(&mut self) -> (u64, u32, bool) {
+        let marker = self.last_sent.is_some_and(|t| t.wrapping_add(960) != self.ts);
+        self.last_sent = Some(self.ts);
+        self.seq += 1;
+        (self.seq - 1, self.ts, marker)
+    }
+
+    /// The end of a 20 ms frame, sent or not.
+    fn tick(&mut self) {
+        self.ts = self.ts.wrapping_add(960);
+    }
+}
+
 fn send_h264(rtc: &mut Rtc, ssrc: u32, rtp: &mut share::RtpClock, frame: &share::Encoded, now: Instant) -> usize {
     let nalus = h264::avcc_nalus(&frame.data);
     let payloads = h264::packetize(&nalus, VIDEO_MTU);
@@ -894,7 +924,7 @@ impl Running {
         let _ = self.mcp.send(message);
     }
 
-    /// Muted, we send silence (the server learns it from `updateEndpointState`).
+    /// Muted, we send no audio packets (the server learns it from `updateEndpointState`).
     pub fn set_muted(&self, muted: bool) {
         self.controls.muted.store(muted, Ordering::Relaxed);
     }
@@ -919,6 +949,22 @@ impl Drop for Running {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_rtp_after_a_mute_gap() {
+        let mut rtp = AudioRtp::new(u16::MAX, u32::MAX - 959);
+        assert_eq!(rtp.send(), (65_535, u32::MAX - 959, false));
+        rtp.tick();
+        assert_eq!(rtp.send(), (65_536, 0, false));
+        rtp.tick();
+        // 50 frames muted (1 s): nothing sent, the timestamp keeps up with the clock.
+        for _ in 0..50 {
+            rtp.tick();
+        }
+        assert_eq!(rtp.send(), (65_537, 51 * 960, true));
+        rtp.tick();
+        assert!(!rtp.send().2);
+    }
 
     #[test]
     fn an_encoded_frame_wakes_the_wait() {
