@@ -643,6 +643,9 @@ impl Backend {
             let _done = done_tx;
             let r = run_call(session, me, target, audio, muted, quality, frames, webcam, cmd_rx, &updates).await;
             *active.lock().unwrap() = None;
+            if let Err(e) = &r {
+                log::info!("call: ended: {e}");
+            }
             let _ = updates.send(CallUpdate::Ended(r.err()));
         });
         CallHandle { cmd: cmd_tx, done: done_rx, video, endpoint_id, preview }
@@ -1220,6 +1223,18 @@ async fn call_loop(
                     }
                     Some(CallEvent::Roster(delta)) => {
                         calling::merge_roster(&mut roster, delta);
+                        // Someone else started presenting: the MP already stopped forwarding ours.
+                        if c.share_taken_over(&roster) {
+                            log::info!("call: sharing taken over by another presenter");
+                            #[cfg(target_os = "macos")]
+                            running.as_ref().inspect(|m| m.stop_share());
+                            if let Err(e) = c.stop_sharing(session).await {
+                                log::warn!("call: stop sharing: {e}");
+                            }
+                            #[cfg(target_os = "macos")]
+                            let _ = updates.send(CallUpdate::Sharing(None));
+                            let _ = updates.send(CallUpdate::ShareError("someone else started presenting".into()));
+                        }
                         let _ = updates.send(CallUpdate::Roster(roster.clone()));
                         if let Some(lobby) = calling::self_in_lobby(&roster, &c.me.mri, &c.me.endpoint_id).filter(|l| *l != in_lobby) {
                             log::info!("call: {}", if lobby { "waiting in the lobby" } else { "admitted from the lobby" });

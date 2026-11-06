@@ -90,7 +90,9 @@ impl VideoStage {
 
     /// The decoded picture of `source`, when its line has one.
     fn frame(&self, lines: &HashMap<u32, String>, source: Option<u32>) -> Option<video_tile::Frame> {
-        let slot = self.frames.get(lines.get(&source?)?)?;
+        // A line handed to another source (a new presenter on mid 11) still holds the previous
+        // sender's last picture until the new one's first frame: the CSRC tells them apart.
+        let slot = self.frames.get(lines.get(&source?)?).filter(|s| s.csrc.is_none_or(|c| Some(c) == source))?;
         #[cfg(target_os = "macos")]
         return Some(slot.frame.clone());
         #[cfg(not(target_os = "macos"))]
