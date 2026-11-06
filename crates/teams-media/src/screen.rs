@@ -315,6 +315,9 @@ struct Shared {
     controls: Arc<Controls>,
     out: share::FrameTx,
     start: Instant,
+    /// `PARLEY_DEBUG_SHARE_NO_REFRESH`: no quality refreshes, so keyframes come only at the
+    /// start and on PLI/FIR (like the official client as a sender; a late-join test aid).
+    no_refresh: bool,
     stats: Arc<CaptureStats>,
     /// Why SCK stopped on its own (window closed, permission revoked, user stopped it).
     stopped: Mutex<Option<String>>,
@@ -438,6 +441,7 @@ impl Shared {
         let fps = self.controls.fps.load(Ordering::Relaxed).min(share::motion_cap(changed_per_sec, st.fps.max(share::MIN_FPS)));
         let still_for = st.changes.back().map_or(MOTION_WINDOW, |t| now - *t);
         let refresh = !st.dirty
+            && !self.no_refresh
             && st.last_keyframe.is_some_and(|t| {
                 let (bitrate, bytes) = (self.controls.bitrate.load(Ordering::Relaxed), self.stats.keyframe_bytes.load(Ordering::Relaxed));
                 share::refresh_due(still_for, now - t, st.changed_since_keyframe, st.keyframe_bitrate, bitrate, bytes)
@@ -756,6 +760,7 @@ impl Capture {
             controls,
             out,
             start: Instant::now(),
+            no_refresh: std::env::var_os("PARLEY_DEBUG_SHARE_NO_REFRESH").is_some(),
             stats: Arc::default(),
             stopped: Mutex::new(None),
         });
