@@ -1,6 +1,7 @@
 //! Main window: sign-in gate, left rail, list pane and conversation pane.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1495,18 +1496,7 @@ impl Shell {
     }
 
     fn row_avatar(&self, row: &ChatRow) -> Avatar {
-        let Some(backend) = self.backend() else { return Avatar::new().name(avatar_name(&row.name)) };
-        let image = match &row.picture {
-            _ if row.partner.is_some() => return self.avatar_for(row.partner.as_deref(), &row.name),
-            RowPicture::Group(members) => backend.group_avatar(&row.id, members.clone()),
-            RowPicture::Team(group) => backend.team_avatar(group, &row.name),
-            RowPicture::Initials => None,
-        };
-        let avatar = Avatar::new().name(avatar_name(&row.name));
-        match image {
-            Some(img) => avatar.src(gpui::ImageSource::Image(img)),
-            None => avatar,
-        }
+        picture_avatar(self.backend().as_deref(), &row.id, &row.name, row.partner.as_deref(), &row.picture)
     }
 
     fn avatar_for(&self, mri: Option<&str>, name: &str) -> Avatar {
@@ -1945,18 +1935,30 @@ impl Shell {
         self.chats.iter().filter(|r| r.unread && !r.muted).count()
     }
 
-    /// 1:1 chats show the other person's status under the title.
+    /// The header's avatar (with the presence dot in 1:1 chats, like Teams) and the other person's status after the title.
     fn update_conversation_subtitle(&self, cx: &mut Context<Self>) {
         let Some(view) = &self.conversation else { return };
         let conv = view.read(cx).conv().to_string();
-        let subtitle = self
-            .chats
-            .iter()
-            .find(|r| r.id == conv)
-            .and_then(|r| r.partner.as_ref())
-            .and_then(|p| self.presence.get(p))
-            .map(|(a, activity)| status_text(*a, activity));
-        view.update(cx, |view, cx| view.set_subtitle(subtitle.map(Into::into), cx));
+        let row = self.chats.iter().find(|r| r.id == conv);
+        let presence = row.and_then(|r| r.partner.as_ref()).and_then(|p| self.presence.get(p)).cloned();
+        let subtitle = presence.as_ref().map(|(a, activity)| status_text(*a, activity));
+        // Channels outside the chat list sections have no row: their team's picture.
+        let source = row.map(|r| (r.name.clone(), r.partner.clone(), r.picture.clone())).or_else(|| {
+            let (team, _) = self.data.as_ref()?.sidebar.channel(&conv)?;
+            Some((team.display_name.clone().into(), None, RowPicture::Team(team.group_id()?.to_string())))
+        });
+        let avatar = source.map(|(name, partner, picture)| {
+            let backend = self.backend();
+            Rc::new(move || {
+                let avatar = picture_avatar(backend.as_deref(), &conv, &name, partner.as_deref(), &picture).with_size(px(32.));
+                let dot = presence.as_ref().map(|(a, activity)| presence_dot(*a, activity).absolute().bottom_0().right_0());
+                div().relative().flex_none().child(avatar).children(dot).into_any_element()
+            }) as Rc<dyn Fn() -> AnyElement>
+        });
+        view.update(cx, |view, cx| {
+            view.set_avatar(avatar);
+            view.set_subtitle(subtitle.map(Into::into), cx)
+        });
     }
 
     pub fn set_status(&mut self, status: Option<Availability>, cx: &mut Context<Self>) {
@@ -2919,6 +2921,7 @@ impl Shell {
         let Some((team, channel)) = found else { return div().into_any_element() };
         let (id, title) = (channel.id.clone(), SharedString::from(format!("{} › {}", team.display_name, channel.display_name)));
         let is_selected = selected == Some(channel.id.as_str());
+        let unread = self.chats.iter().any(|r| r.id == channel.id && r.unread);
         let row = div()
             .id(SharedString::from(format!("channel-{}", channel.id)))
             .h(px(32.))
@@ -2929,9 +2932,11 @@ impl Shell {
             .items_center()
             .text_sm()
             .cursor_pointer()
+            .when(unread && !is_selected, |d| d.bg(unread_tint(theme)))
             .when(is_selected, |d| d.bg(theme.list_active))
             .hover(|d| d.bg(theme.list_hover))
-            .child(div().truncate().child(channel.display_name.clone()))
+            .child(div().flex_1().min_w_0().truncate().when(unread, |d| d.font_weight(FontWeight::BOLD)).child(channel.display_name.clone()))
+            .when(unread, |d| d.child(unread_dot(theme)))
             .on_click(cx.listener({
                 let (id, title) = (id.clone(), title.clone());
                 move |shell, _, _, cx| shell.open(id.clone(), title.clone(), cx)
@@ -2958,6 +2963,7 @@ impl Shell {
             .items_center()
             .gap_3()
             .cursor_pointer()
+            .when(row.unread && !is_selected, |d| d.bg(unread_tint(theme)))
             .when(is_selected, |d| d.bg(theme.list_active))
             .hover(|d| d.bg(theme.list_hover))
             .child(
@@ -2986,7 +2992,8 @@ impl Shell {
                                     .when(row.unread, |d| d.font_weight(FontWeight::BOLD))
                                     .child(row.name.clone()),
                             )
-                            .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(row.time.clone())),
+                            .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(row.time.clone()))
+                            .when(row.unread, |d| d.items_center().child(unread_dot(theme))),
                     )
                     .child(
                         div()
@@ -3144,6 +3151,32 @@ fn presence_color(a: Availability, activity: &str) -> Hsla {
         }
     };
     rgb(hex).into()
+}
+
+/// The avatar a chat list row (and the conversation header) shows.
+fn picture_avatar(backend: Option<&Backend>, conv: &str, name: &str, partner: Option<&str>, picture: &RowPicture) -> Avatar {
+    let Some(backend) = backend else { return Avatar::new().name(avatar_name(name)) };
+    let image = match picture {
+        _ if partner.is_some() => return crate::avatar::person(backend, partner, name),
+        RowPicture::Group(members) => backend.group_avatar(conv, members.clone()),
+        RowPicture::Team(group) => backend.team_avatar(group, name),
+        RowPicture::Initials => None,
+    };
+    let avatar = Avatar::new().name(avatar_name(name));
+    match image {
+        Some(img) => avatar.src(gpui::ImageSource::Image(img)),
+        None => avatar,
+    }
+}
+
+/// Unread rows: a faint accent wash, under the hover and selected colours.
+fn unread_tint(theme: &gpui_component::Theme) -> Hsla {
+    theme.primary.opacity(0.08)
+}
+
+/// Unread rows: an accent dot at the right edge, beside the time.
+fn unread_dot(theme: &gpui_component::Theme) -> Div {
+    div().flex_none().size(px(8.)).rounded_full().bg(theme.primary)
 }
 
 fn presence_dot(a: Availability, activity: &str) -> Div {
