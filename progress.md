@@ -122,6 +122,13 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-19: chat list unread marker, conversation header avatar
+
+Boss: bold alone didn't show unread rows well enough, and the header had no picture.
+- Unread rows (chats, meetings, channels in Favorites and custom sections, and the Teams tree's channel rows) now get a faint accent tint (`primary` at 8 %, under the hover and selected colours, so selection still wins) and an 8 pt accent dot at the right edge beside the time. Bold kept; the Teams tree's channel rows are now bold when unread too.
+- The conversation header shows a 32 pt avatar left of the title, reusing the chat list's avatar logic (`picture_avatar`, pulled out of `row_avatar`): the photo with presence dot for 1:1, the composite for group chats, the team picture for channels (channels outside the list sections fall back to their team via the sidebar). Built in `update_conversation_subtitle`, so presence changes refresh the dot.
+- Verified: private-instance screenshots in `target/tmp/shots-listunread/` (unread filter light and dark, 1:1 light, group dark, channel light). Not verified: a 1:1 header with a real photo (the captured 1:1 partner has none), and the tint next to a selected unread row (opening a row clears its unread, so they rarely meet). The Teams tree only knows unread for channels that are also in a list section (unchanged limit).
+
 ## 2026-11-06: late join to a running share (keyframe on a changed MP request)
 - Boss: joining a real call while a friend shared from the official client, the stage stayed on "Loading <friend>'s screen…"; the camera worked; a share started after the join worked. Unified log of the three joins: one VideoToolbox decoder per call (the camera), never one for the share.
 - Found (live, dev meeting, probes): on a late subscription the MP sends the sharer a new `controlVideoStreaming` without `KeyFrame` and forwards nothing until the sharer's next keyframe; the late viewer's PLI/FIR are ignored until then (tried every 1 s, PLI and FIR: 0 reached the sharer, so that change was dropped). The web client's Chromium senders keyframe on every changed request unless `KeyFrame=0`; ours only on `KeyFrame=1`. Details: docs/calling.md §26, docs/protocol.md.

@@ -1,6 +1,7 @@
 //! Conversation pane: message history of one chat or channel, plus the composer.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -165,6 +166,8 @@ pub struct ConversationView {
     composer: Option<Entity<Composer>>,
     /// e.g. the other person's status in a 1:1 chat.
     subtitle: Option<SharedString>,
+    /// The header's avatar, built by the shell from the chat list row.
+    avatar: Option<Rc<dyn Fn() -> AnyElement>>,
     /// Meeting chats: the header's Join.
     join: Option<MeetingJoin>,
     /// The pointer is over that Join (gpui's hover state, for `call::join_activation`). Kept here
@@ -251,6 +254,7 @@ impl ConversationView {
             typing: None,
             composer: None,
             subtitle: None,
+            avatar: None,
             join: None,
             join_hovered: false,
             last_read: None,
@@ -398,6 +402,10 @@ impl ConversationView {
 
     pub fn set_join(&mut self, join: Option<MeetingJoin>) {
         self.join = join;
+    }
+
+    pub fn set_avatar(&mut self, avatar: Option<Rc<dyn Fn() -> AnyElement>>) {
+        self.avatar = avatar;
     }
 
     pub fn set_subtitle(&mut self, subtitle: Option<SharedString>, cx: &mut Context<Self>) {
@@ -1841,6 +1849,7 @@ impl Render for ConversationView {
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.background)
+            .children(self.avatar.as_ref().map(|a| a()))
             .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
             .children(self.subtitle.clone().map(|s| div().flex_none().text_xs().text_color(theme.muted_foreground).child(s)))
             .children(self.typing.as_ref().map(|(t, _)| {
