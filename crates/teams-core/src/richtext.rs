@@ -26,6 +26,8 @@ re!(TARGET, r#"<target>([^<]*)</target>"#);
 re!(AMS_IMG, r#"<img\b[^>]*schema\.skype\.com/AMSImage"[^>]*>"#);
 re!(IMG_SIZE, r#"\b(width|height)="(\d+)""#);
 re!(SRC, r#"\bsrc="(https://[^"]*)""#);
+re!(AMS_VIDEO, r#"(?s)<video\b[^>]*schema\.skype\.com/AMSVideo"[^>]*>.*?</video>"#);
+re!(DURATION, r#"\bdata-duration="([^"]*)""#);
 re!(EDGE_BLANK_PARAS, r#"^(?:\s*<p>(?:&nbsp;|\s|<br\s*/?>)*</p>)+|(?:<p>(?:&nbsp;|\s|<br\s*/?>)*</p>\s*)+$"#);
 
 /// What the conversation view should show for a message.
@@ -102,6 +104,7 @@ pub fn to_display_html(html: &str) -> String {
     let html = MENTION_ID_FIRST.replace_all(&html, mention);
     let html = CODE_EDITOR_MARKER.replace_all(&html, "");
     let html = AMS_IMG.replace_all(&html, |c: &regex::Captures| inline_image(&c[0]));
+    let html = AMS_VIDEO.replace_all(&html, |c: &regex::Captures| video_tile(&c[0]));
     EDGE_BLANK_PARAS.replace_all(html.trim(), "").trim().to_string()
 }
 
@@ -127,6 +130,22 @@ fn inline_image(tag: &str) -> String {
         Some(src) => format!(r#"<a href="image:{src}">{tag}</a>"#),
         None => tag,
     }
+}
+
+/// A short video (`AMSVideo`): its AMS thumbnail, fitted like an image, and a "▶ Video 0:09"
+/// line; both link to the video, which a click opens in the browser.
+fn video_tile(tag: &str) -> String {
+    let Some(src) = SRC.captures(tag).map(|c| c[1].to_string()) else { return "<p>▶ Video</p>".into() };
+    let duration = DURATION.captures(tag).and_then(|c| duration_secs(&c[1])).map(|s| format!(" {}:{:02}", s / 60, s % 60)).unwrap_or_default();
+    let thumb = match src.strip_suffix("/views/video") {
+        Some(object) if crate::ams::is_ams_url(&src) => {
+            let size = |name: &str| IMG_SIZE.captures_iter(tag).find(|c| &c[1] == name).and_then(|c| c[2].parse::<u32>().ok()).filter(|&v| v > 0);
+            let (w, h) = fit_image(size("width").unwrap_or(400), size("height").unwrap_or(300));
+            format!(r#"<a href="{src}"><img src="{object}/views/thumbnail" width="{w}" height="{h}" alt="Video"></a><br>"#)
+        }
+        _ => String::new(),
+    };
+    format!(r#"{thumb}<a href="{src}">▶ Video{duration}</a>"#)
 }
 
 /// An inline emoji `<img>` as text: its `alt`, or the emoji for its `itemid` when `alt` is missing.
@@ -324,9 +343,7 @@ pub enum Block {
 pub fn blocks(html: &str) -> Vec<Block> {
     fn push_html(out: &mut Vec<Block>, s: &str) {
         let s = EDGE_BLANK_PARAS.replace_all(s.trim(), "");
-        if !s.trim().is_empty() {
-            out.push(Block::Html(s.trim().to_string()));
-        }
+        out.extend(flow_chunks(s.trim()).into_iter().filter(|c| !c.trim().is_empty()).map(Block::Html));
     }
     let mut out = Vec::new();
     let mut last = 0;
@@ -341,6 +358,72 @@ pub fn blocks(html: &str) -> Vec<Block> {
     }
     push_html(&mut out, &html[last..]);
     out
+}
+
+re!(TAG, r#"<(/?)([a-zA-Z][\w-]*)[^>]*>"#);
+
+/// `html` cut so no piece holds two "flow" paragraphs (inline code, or an image beside text).
+/// The HTML view gives every such paragraph of one document the same element id (it has no
+/// source spans), so they share layout state: one drew empty and leaked its bold into the
+/// next. Each piece becomes its own view; plain paragraphs stay together.
+fn flow_chunks(html: &str) -> Vec<String> {
+    let mut chunks = vec![String::new()];
+    let mut has_flow = false;
+    for part in top_level(html).into_iter().flat_map(split_list) {
+        let flow = is_flow(&part);
+        if flow && has_flow {
+            chunks.push(String::new());
+            has_flow = false;
+        }
+        chunks.last_mut().unwrap().push_str(&part);
+        has_flow |= flow;
+    }
+    chunks
+}
+
+fn is_flow(html: &str) -> bool {
+    html.contains("<code") || (html.contains("<img") && !html_to_plain(html).is_empty())
+}
+
+/// Top-level elements of `html`, each with the text before it; the rest goes in a last piece.
+fn top_level(html: &str) -> Vec<&str> {
+    const VOID: [&str; 6] = ["br", "img", "hr", "input", "meta", "wbr"];
+    let (mut out, mut start, mut depth) = (Vec::new(), 0, 0usize);
+    for t in TAG.captures_iter(html) {
+        if VOID.contains(&t[2].to_ascii_lowercase().as_str()) || t[0].ends_with("/>") {
+            continue;
+        }
+        if t[1].is_empty() {
+            depth += 1;
+        } else if depth > 0 {
+            depth -= 1;
+            if depth == 0 {
+                let end = t.get(0).unwrap().end();
+                out.push(&html[start..end]);
+                start = end;
+            }
+        }
+    }
+    if start < html.len() {
+        out.push(&html[start..]);
+    }
+    out
+}
+
+/// A list with inline code in several items, as lists that each hold one such item.
+// shortcut: a split `<ol>` restarts its numbers (the view ignores `start`); upgrade if one shows up.
+fn split_list(html: &str) -> Vec<String> {
+    let open_end = html.find('>').map_or(0, |i| i + 1);
+    let tag = &html[..open_end];
+    let name = if tag.starts_with("<ul") { "ul" } else if tag.starts_with("<ol") { "ol" } else { "" };
+    let close = format!("</{name}>");
+    let inner = html.get(open_end..html.len().saturating_sub(close.len()));
+    match inner {
+        Some(inner) if !name.is_empty() && html.ends_with(&close) && top_level(inner).iter().filter(|i| is_flow(i)).count() > 1 => {
+            flow_chunks(inner).into_iter().map(|items| format!("{tag}{items}{close}")).collect()
+        }
+        _ => vec![html.to_string()],
+    }
 }
 
 fn quote_block(html: &str) -> Block {
@@ -418,7 +501,16 @@ fn xml_value(xml: &str, tag: &str) -> Option<String> {
 
 /// Call durations come as seconds (possibly fractional) or ISO-8601 `PT1H2M3S`.
 fn format_duration(d: &str) -> String {
-    let secs = d.parse::<f64>().map(|s| s as u64).ok().or_else(|| {
+    match duration_secs(d) {
+        Some(s) if s >= 3600 => format!("{}h {}m", s / 3600, s % 3600 / 60),
+        Some(s) if s >= 60 => format!("{}m {}s", s / 60, s % 60),
+        Some(s) => format!("{s}s"),
+        None => d.to_string(),
+    }
+}
+
+fn duration_secs(d: &str) -> Option<u64> {
+    d.parse::<f64>().map(|s| s as u64).ok().or_else(|| {
         let rest = d.strip_prefix("PT")?;
         let (mut total, mut num) = (0u64, String::new());
         for ch in rest.chars() {
@@ -434,13 +526,7 @@ fn format_duration(d: &str) -> String {
             num.clear();
         }
         Some(total)
-    });
-    match secs {
-        Some(s) if s >= 3600 => format!("{}h {}m", s / 3600, s % 3600 / 60),
-        Some(s) if s >= 60 => format!("{}m {}s", s / 60, s % 60),
-        Some(s) => format!("{s}s"),
-        None => d.to_string(),
-    }
+    })
 }
 
 pub fn escape(s: &str) -> String {
@@ -517,6 +603,66 @@ mod tests {
         );
         assert_eq!(code_language_label("scss"), "SCSS");
         assert_eq!(code_language_label("markdown"), "Markdown");
+    }
+
+    /// Live shape (2026-11-19, a group chat), anonymised: the bold + inline code paragraph drew
+    /// empty and the list items below it bold, all in one HTML view.
+    #[test]
+    fn inline_code_paragraphs_get_their_own_views() {
+        let html = to_display_html(
+            r#"<p>Hey&nbsp;<span itemtype="http://schema.skype.com/Mention" itemscope="" itemid="0">Ann</span>. I looked at the disk use.&nbsp;</p>
+<p><strong>TL;DR</strong> lots of files in <code>/tmp</code> we don't need (it dies anyway).</p>
+<p>&nbsp;</p>
+<ul>
+<li>Short term : restart it and <code>docker system prune</code> so it shrinks.</li><li>Long term : ask them to delete the files in /tmp</li></ul>
+<p>&nbsp;</p>
+<p>more here : <a href="https://example.com/x" rel="noreferrer noopener" target="_blank">Alarms</a></p>"#,
+        );
+        let chunks: Vec<String> = blocks(&html).into_iter().map(|b| match b {
+            Block::Html(h) => h,
+            b => panic!("{b:?}"),
+        }).collect();
+        assert_eq!(chunks.len(), 2, "{chunks:#?}");
+        assert!(chunks[0].contains("<strong>TL;DR</strong>") && chunks[0].ends_with("<p>&nbsp;</p>"), "{}", chunks[0]);
+        assert!(chunks[1].trim_start().starts_with("<ul>") && !chunks[1].contains("<strong>"), "{}", chunks[1]);
+        // Nothing dropped: the pieces are the whole message, in order.
+        assert_eq!(chunks.concat(), html);
+    }
+
+    #[test]
+    fn list_with_code_in_several_items_is_split() {
+        let html = "<p>see <code>a</code></p><ul><li><code>b</code> one</li><li>two</li><li><code>c</code> three</li></ul><p>end</p>";
+        let chunks: Vec<_> = blocks(html).into_iter().map(|b| if let Block::Html(h) = b { h } else { panic!() }).collect();
+        assert_eq!(
+            chunks,
+            [
+                "<p>see <code>a</code></p>",
+                "<ul><li><code>b</code> one</li><li>two</li></ul>",
+                "<ul><li><code>c</code> three</li></ul><p>end</p>"
+            ]
+        );
+        // Plain paragraphs and image-only paragraphs stay in one view.
+        let plain = r#"<p>a</p><p><a href="image:x"><img src="x"></a></p><p><b>b</b></p>"#;
+        assert_eq!(blocks(plain), [Block::Html(plain.into())]);
+    }
+
+    #[test]
+    fn ams_video_becomes_a_tile() {
+        let obj = "https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-wcde-d3-abc";
+        // Live shape (2026-11-19), anonymised.
+        let html = format!(
+            "<p>\n <video src=\"{obj}/views/video\" itemscope=\"\" itemtype=\"http://schema.skype.com/AMSVideo\" width=\"720\" height=\"1280\" data-duration=\"PT9S\" alt=\"Media\">\n</video> </p>"
+        );
+        assert_eq!(
+            to_display_html(&html),
+            format!(
+                r#"<p>
+ <a href="{obj}/views/video"><img src="{obj}/views/thumbnail" width="169" height="300" alt="Video"></a><br><a href="{obj}/views/video">▶ Video 0:09</a> </p>"#
+            )
+        );
+        // Off AMS: no thumbnail is fetched, the link stays.
+        let other = r#"<video src="https://evil.example/v/views/video" itemtype="http://schema.skype.com/AMSVideo"></video>"#;
+        assert_eq!(to_display_html(other), r#"<a href="https://evil.example/v/views/video">▶ Video</a>"#);
     }
 
     #[test]

@@ -87,6 +87,12 @@ The response is `201 {"OriginalArrivalTime":<ms>}`. **That timestamp is the mess
 - "Open in browser" and "Copy link" use `fileInfo.shareUrl` (a OneDrive sharing link, `https://{tenant}-my.sharepoint.com/:i:/g/personal/…`), falling back to `objectUrl`.
 - **Not captured yet:** forwarding/sharing a message or file ("Share"), and "Favorite" on a file. `teams2`–`teams5.har` only have chat-list favorites (`conversationFolders` `AddItem`/`RemoveItem` on the `~Favorites` folder), no message forward and no OneDrive/SharePoint favorite or follow call. Both menu items are disabled.
 
+## Short videos in messages (AMSVideo, verified 2026-11-19, read-only)
+- A recorded or pasted clip arrives as `<p><video src="https://{region}-prod.asyncgw.teams.microsoft.com/v1/objects/0-wcde-d3-{hex}/views/video" itemscope="" itemtype="http://schema.skype.com/AMSVideo" width="720" height="1280" data-duration="PT9S" alt="Media"></video></p>`; `properties` has no `files`.
+- `GET …/v1/objects/{id}` (skype token) lists its views: `original`, `video` (~2.1 MB MP4 for 9 s), `video_360p_…`/`video_480p_…`, `audio_…`, `thumbnail` / `thumbnail_fullsize` (~230 KB JPEG), `thumbnail_resized` (~14 KB), `transcript`. `GET …/views/thumbnail` returns the JPEG; `imgo` is 400 for a video.
+- `views/video` without auth is 401, so the browser can play it only with a Teams web session (the AMS cookie from `POST …/v1/skypetokenauth`); not checked.
+- The app draws a tile: the `thumbnail` view fitted to 400×300, then "▶ Video 0:09", both linking to `views/video` (`richtext::to_display_html`).
+
 ## Cards in messages (verified from the cache 2026-11-05)
 No new endpoint: cards arrive in ordinary messages (history and Trouter). Two shapes in Boss's cache (668 messages):
 - **`messagetype: RichText/Media_Card`** (bots, Workflows, connectors; 650 messages from Workflows, Leapsome and Atlassian ChatOps/Opsgenie). `content` is `<URIObject type="SWIFT.1" url_thumbnail="…">Card - access it on <a href="https://go.skype.com/cards.unsupported">…</a>. <Title>Card</Title><Swift b64="…"/></URIObject>`. The `b64` attribute is standard base64 of a Bot Framework activity: `{type:"message/card", attachments:[{contentType, content}], channelData, properties, …}`. All 650 were `application/vnd.microsoft.card.adaptive` (versions 1.0, 1.2 and 1.5). Workflows cards carry `msTeams.width: "full"`.

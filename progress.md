@@ -123,6 +123,17 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-19: message text no longer lost, spacing like Teams, "Edited" in the header, video tiles
+
+- Boss: "the messages are not spaced correctly on parley compared to teams it does not make reading easy." Group chat, Tristan 12:19: the second paragraph ("**TL;DR** … `/tmp` …") drew as an empty grey bar, the two bullets below it were all bold, gaps were uneven and "Edited" floated between paragraphs and reactions.
+- Cause (cached message, same content as the GET): our HTML was complete. gpui-base's HTML view gives every "inline flow" paragraph (inline code, or an image beside text) the same element id `"p"` (HTML has no source spans), so two such paragraphs in one view share layout state: one drew empty (only its code background) and leaked its bold into the other.
+- Fix (no change to the crate): `richtext::blocks` cuts the HTML at top-level elements so no piece holds two flow paragraphs, and splits a list whose items have inline code in several places. Each piece is its own `TextView`, drawn with no gap between them. Plain paragraphs stay in one view, so selection across them still works; across pieces it doesn't. Known limit: a split `<ol>` restarts its numbering (`shortcut:` comment).
+- Spacing: paragraph gap 0 (Teams' `<p>` has no margin; its blank `<p>&nbsp;</p>` lines make the gaps), line height 1.43 (Teams' 20/14), 6 px only around quotes and code blocks. "Edited" sits next to the time in the header; a message without a header (same sender) shows it above its text, like Teams.
+- Video (Muhammad Khan 09:06): `<video itemtype=".../AMSVideo">` was dropped by the HTML view. It's now a tile: the AMS `views/thumbnail` JPEG fitted to 400×300, then "▶ Video 0:09", both linking to `views/video` (opened in the browser via `is_safe_link`). See protocol.md "Short videos in messages".
+- Tests: `inline_code_paragraphs_get_their_own_views` (the live shape, anonymised: nothing dropped, the bold paragraph and the list in separate views), `list_with_code_in_several_items_is_split`, `ams_video_becomes_a_tile`.
+- Verified (private debug instance, `target/tmp/shots-msgspacing/chat-{before,after}-{light,dark}.png`; Tristan's 6-block message is the multi-paragraph case. `PARLEY_DEBUG_OPEN=jump:Atlantis` didn't navigate, so the `long-*` shots show the same chat): the TL;DR line and `/tmp` are drawn, the bullets are normal weight, the list sits one blank line from the text like Teams, "Edited" is in the header, the video shows its thumbnail. Read-only; nothing was posted.
+- Not verified: whether `views/video` plays in the browser (it's 401 without the AMS cookie; Teams web sets it with `POST /v1/skypetokenauth`). No play-button overlay on the thumbnail (the HTML view can't stack them).
+
 ## 2026-11-19: Teams message links open in the app
 
 - Clicking a Teams deep link in a message (`/l/message`, `/l/chat`, `/l/channel`, `/l/team` on `teams.microsoft.com` or `teams.cloud.microsoft`) now opens that chat or channel in Parley and jumps to the message (the existing search/Activity jump: expands a reply's thread, pages older history, highlights). Links to conversations we don't have, and anything else, still go to the browser; meeting links keep the join flow. In the call's meeting chat panel they go to the browser (opening a chat would hide the call).
