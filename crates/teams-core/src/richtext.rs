@@ -790,6 +790,19 @@ mod tests {
         Message { message_type: t.into(), content: content.into(), ..Default::default() }
     }
 
+    /// A meeting chat agenda (2026-11-19, anonymised, as the chat service returns it): plain
+    /// paragraphs and nested lists come out unstyled. The yellow seen on "Rough Agenda" was
+    /// the search-hit marking (opened via `jump:`), not the message.
+    #[test]
+    fn agenda_has_no_highlight() {
+        let content = "<p>Hey team,&nbsp;</p>\n<p>&nbsp;</p>\n<p>Rough Agenda:&nbsp;</p>\n<ul>\n<li>Item one</li><li>Still outstanding:&nbsp;\n<ul>\n<li>Nested item&nbsp;</li></ul>\n</li></ul>";
+        let Display::Html(html) = display(&msg("RichText/Html", content), &|_| None) else { panic!("not html") };
+        assert!(html.contains("Rough Agenda:"));
+        for styled in ["<mark", "background", "style="] {
+            assert!(!html.contains(styled), "{styled} in {html}");
+        }
+    }
+
     #[test]
     fn notices() {
         let call = "<partlist alt=\"\"></partlist><ended/><duration>754.2</duration>";

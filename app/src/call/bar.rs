@@ -369,7 +369,7 @@ impl CallView {
             .items_center()
             .justify_between()
             .px_4()
-            .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(title))
             .child(
                 div()
                     .id(SharedString::from(format!("call-close-{title}")))
@@ -380,7 +380,7 @@ impl CallView {
                     .justify_center()
                     .cursor_pointer()
                     .hover(move |d| d.bg(hover))
-                    .child(Icon::empty().path("icons/x.svg").size(px(20.)))
+                    .child(Icon::empty().path("icons/x.svg").size(gpui::rems(crate::theme::ICON_TOOLBAR)))
                     .on_click(cx.listener(move |view, _, _, cx| view.show_side(side, cx))),
             )
             .into_any_element()
