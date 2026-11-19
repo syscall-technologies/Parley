@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Context, Div, Entity, FontWeight, Hsla, ListAlignment, ListState,
-    PromptLevel, SharedString, SystemNotification, Window, deferred, div, list, prelude::*, pulsating_between, px, rgb,
+    PromptLevel, SharedString, SystemNotification, Window, deferred, div, list, prelude::*, pulsating_between, px, rems, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::menu::DropdownMenu;
@@ -38,11 +38,12 @@ use crate::conversation::{ConversationView, JumpMissed, OpenChatWith, format_tim
 use crate::platform;
 use crate::prejoin::{JoinNow, JoinOptions, PreJoinCancelled, PreJoinSettings, PreJoinView};
 use crate::settings::{MessageLayout, Settings, ShareFrameRate, ShareResolution, ThemePref};
-use crate::theme;
+use crate::theme::{self, Zoom};
 use crate::stats::StatsView;
 use teams_media::audio::{AudioConfig, DeviceInfo, Sink, Source};
 
-const CHAT_ROW_HEIGHT: f32 = 64.;
+/// In rems, so rows grow with the zoom (64 px at 100 %).
+const CHAT_ROW_HEIGHT: f32 = 4.;
 /// Like Teams: no input for this long reports you as Away.
 const IDLE_AFTER_SECS: f64 = 5. * 60.;
 const IDLE_CHECK_EVERY: Duration = Duration::from_secs(30);
@@ -337,6 +338,24 @@ impl Shell {
                 });
             }
         });
+        // ⌘= / ⌘- / ⌘0 (main.rs) set the global zoom; keep it in the settings. A `PARLEY_DEBUG_ZOOM` run never saves it.
+        cx.observe_global::<Zoom>(|shell, cx| {
+            // Row heights were measured at the old size.
+            shell.chat_list.remeasure();
+            shell.activity_list.remeasure();
+            if let Some(c) = &shell.conversation {
+                c.read(cx).remeasure();
+            }
+            let zoom = Zoom::current(cx).0;
+            if zoom == shell.settings.zoom || std::env::var_os("PARLEY_DEBUG_ZOOM").is_some() {
+                return;
+            }
+            shell.settings.zoom = zoom;
+            if let Some(backend) = shell.backend() {
+                backend.save_settings(&shell.settings);
+            }
+        })
+        .detach();
         // Dev aid for screenshots: the welcome screen, without reading or touching the session.
         if std::env::var_os("PARLEY_DEBUG_SIGNED_OUT").is_some() {
             return shell;
@@ -531,6 +550,9 @@ impl Shell {
         })
         .detach();
         self.settings = backend.settings();
+        // `PARLEY_DEBUG_ZOOM=<percent>` overrides the saved zoom (screenshots).
+        let zoom = std::env::var("PARLEY_DEBUG_ZOOM").ok().and_then(|z| z.parse().ok()).unwrap_or(self.settings.zoom);
+        Zoom(zoom).apply(cx);
         theme::apply(self.settings.theme, None, cx);
         self.settings.message_layout.apply(cx);
         if !self.settings.show_resource_bar {
@@ -1393,7 +1415,7 @@ impl Shell {
             .with_priority(1)
         });
         div()
-            .h(px(48.))
+            .h(rems(3.))
             .flex_none()
             .flex()
             .items_center()
@@ -1404,7 +1426,7 @@ impl Shell {
             .child(
                 div()
                     .relative()
-                    .w(px(560.))
+                    .w(rems(35.))
                     .on_key_down(cx.listener(|shell, ev: &gpui::KeyDownEvent, window, cx| {
                         if ev.keystroke.key == "escape" {
                             shell.suggestions_open = false;
@@ -1953,11 +1975,11 @@ impl Shell {
         });
         let avatar = source.map(|(name, partner, picture)| {
             let backend = self.backend();
-            Rc::new(move || {
-                let avatar = picture_avatar(backend.as_deref(), &conv, &name, partner.as_deref(), &picture).with_size(px(32.));
+            Rc::new(move |window: &Window| {
+                let avatar = picture_avatar(backend.as_deref(), &conv, &name, partner.as_deref(), &picture).with_size(window.rem_size() * 2.);
                 let dot = presence.as_ref().map(|(a, activity)| presence_dot(*a, activity).absolute().bottom_0().right_0());
                 div().relative().flex_none().child(avatar).children(dot).into_any_element()
-            }) as Rc<dyn Fn() -> AnyElement>
+            }) as Rc<dyn Fn(&Window) -> AnyElement>
         });
         view.update(cx, |view, cx| {
             view.set_avatar(avatar);
@@ -2544,7 +2566,7 @@ impl Shell {
                 cx.notify();
             }));
         div()
-            .w(px(68.))
+            .w(rems(4.25))
             .flex_none()
             .h_full()
             .pt_3()
@@ -2597,7 +2619,7 @@ impl Shell {
             Tab::Calls => "Calls",
         };
         let header = div()
-            .h(px(56.))
+            .h(rems(3.5))
             .flex_none()
             .px_4()
             .flex()
@@ -2658,7 +2680,7 @@ impl Shell {
                     }),
             );
         div()
-            .w(px(320.))
+            .w(rems(20.))
             .flex_none()
             .h_full()
             .flex()
@@ -2899,7 +2921,7 @@ impl Shell {
             .child(
                 div()
                     .id(("team", t))
-                    .h(px(36.))
+                    .h(rems(2.25))
                     .px_2()
                     .rounded(px(6.))
                     .flex()
@@ -2928,7 +2950,7 @@ impl Shell {
         let unread = self.chats.iter().any(|r| r.id == channel.id && r.unread);
         let row = div()
             .id(SharedString::from(format!("channel-{}", channel.id)))
-            .h(px(32.))
+            .h(rems(2.))
             .pl(px(44.))
             .pr_2()
             .rounded(px(6.))
@@ -3027,7 +3049,7 @@ impl Shell {
                 shell.drop_row(dragged, target_section.clone(), Some(target.clone()), cx)
             }))
             .context_menu(menu);
-        div().w_full().h(px(CHAT_ROW_HEIGHT)).px_2().child(item).into_any_element()
+        div().w_full().h(rems(CHAT_ROW_HEIGHT)).px_2().child(item).into_any_element()
     }
 
     fn render_status_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {

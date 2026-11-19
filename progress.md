@@ -42,6 +42,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
 - **Presence and notifications:** status menu, auto-Away after 5 minutes idle, native macOS notifications (needs the `.app` bundle), notification settings.
 - **Startup:** a pulsing splash until the first chat list is ready (with a timeout fallback).
 - **Security and robustness:** auth tokens only go to real AMS hosts over https; message links open only http/https/mailto; token expiry survives sleep; a revoked sign-in shows the login screen; HTTP and websocket timeouts.
+- **Zoom:** ⌘= / ⌘- / ⌘0 and View menu, 80–200 %, saved (2026-11-19).
 - **Settings:** Show hidden chats, Desktop notifications, Mentions/1:1 only, Resource bar, Theme (System, Light, Dark).
 - **Resources:** about 90–130 MB RAM (footprint, which the status bar shows since 2026-11-05) and about 2–3 % idle CPU (release), against about 1.6 GB and 50 %+ for official Teams on the same Mac. A proper benchmark is still to do (M7).
 
@@ -121,6 +122,14 @@ These are listed in `plan.md` under "Deferred checks":
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-19: zoom in and out (⌘= / ⌘+ / ⌘- / ⌘0)
+- Zoom like a browser's, 80–200 % in 10 % steps: `theme::Zoom` (a global) scales gpui-component's `Theme.font_size` (16 px) and `mono_font_size` (13 px); its `Root` makes that the window's rem size every frame, so everything in rems (all `text_sm`/`text_xs`, spacing like `px_2`/`gap_1`, inputs, buttons) follows. Actions `ZoomIn`/`ZoomOut`/`ZoomReset` in `main.rs`, bound to cmd-=, cmd-shift-= and cmd-+ (AZERTY), cmd--, cmd-0, plus a View menu (Zoom In, Zoom Out, Actual Size). The level is saved in the settings (`zoom`) by `Shell`'s observer and applied at start; `theme::apply` keeps it across theme changes. The observer also re-measures the chat, Activity and message lists (gpui's `ListState` caches row heights).
+- Converted from px to rems so the layout follows: message text (Teams layout, 15 px), reaction pills, Adaptive Card text sizes, chat list rows (64 px), team and channel rows, list pane (320 px) and rail (68 px) widths, top bar and its search box, list and conversation header heights, the conversation header avatar.
+- Still fixed px (readable at 80–200 %): avatars in the list and messages, icons, image and card sizes, max widths of messages and search pages, the hover reaction bar, badges (10 px), borders and radii, the call screens.
+- Dev aid: `PARLEY_DEBUG_ZOOM=<percent>` overrides the saved zoom and never saves one.
+- Verified: unit test `zoom_steps_and_clamps`; `cargo test --workspace` and `cargo build -p parley` clean. Private instance screenshots in `target/tmp/shots-zoom/`: `zoom-80.png`, `zoom-100.png`, `zoom-150.png` (Notes to self), and `keys-130.png` from real key events through `PARLEY_DEBUG_CLICKS` (cmd-= ×4, cmd-shift-= ×1, cmd-- ×2 from 100 %: 130 %, rows re-measured, no overlap).
+- Not verified: an AZERTY keyboard for real (both bindings are in place), the View menu by mouse, Calendar/Activity/Settings pages at 200 %.
 
 ## 2026-11-19: chat list previews, sync gap after outages, date dividers
 - Previews: the CSA `lastMessage` of meeting chats is often a system event or recording, which the list stripped to raw text (Boss saw "1793696778387 8:orgid:…" for an `AddMember`). `shell::message_preview` now goes through `richtext::display` like the conversation: notices as their text ("Tyron … added … to the chat.", "Meeting recording available"), cards as their text, HTML stripped. Live pushes use it too (system events now update the preview; notifications are still only for real messages).

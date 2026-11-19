@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Datelike, Local};
 use gpui::{
     Anchor, AnyElement, App, Context, ElementId, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, ListAlignment,
-    ListOffset, ListState, SharedString, Hsla, WeakEntity, Window, div, img, list, prelude::*, px, relative, rgb,
+    ListOffset, ListState, SharedString, Hsla, WeakEntity, Window, div, img, list, prelude::*, px, relative, rems, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
@@ -38,8 +38,8 @@ const TYPING_TIMEOUT: Duration = Duration::from_secs(6);
 const REPLY_INDENT: f32 = 40.;
 /// Inner side padding of a channel thread card.
 const CARD_PADDING: f32 = 16.;
-/// Chat message text size in the Teams layout (bubbles use the default).
-const TEAMS_TEXT_SIZE: f32 = 15.;
+/// Chat message text size in the Teams layout, in rems (15 px at 100 %; bubbles use the default).
+const TEAMS_TEXT_SIZE: f32 = 15. / 16.;
 /// Width of the accent bar marking our messages in the Teams layout.
 const ACCENT_BAR: f32 = 3.;
 
@@ -171,7 +171,7 @@ pub struct ConversationView {
     /// e.g. the other person's status in a 1:1 chat.
     subtitle: Option<SharedString>,
     /// The header's avatar, built by the shell from the chat list row.
-    avatar: Option<Rc<dyn Fn() -> AnyElement>>,
+    avatar: Option<Rc<dyn Fn(&Window) -> AnyElement>>,
     /// Meeting chats: the header's Join.
     join: Option<MeetingJoin>,
     /// The pointer is over that Join (gpui's hover state, for `call::join_activation`). Kept here
@@ -408,7 +408,7 @@ impl ConversationView {
         self.join = join;
     }
 
-    pub fn set_avatar(&mut self, avatar: Option<Rc<dyn Fn() -> AnyElement>>) {
+    pub fn set_avatar(&mut self, avatar: Option<Rc<dyn Fn(&Window) -> AnyElement>>) {
         self.avatar = avatar;
     }
 
@@ -420,6 +420,11 @@ impl ConversationView {
     }
 
     /// Called when content changed height (e.g. an image finished loading).
+    /// Row heights changed with the zoom.
+    pub fn remeasure(&self) {
+        self.list.remeasure();
+    }
+
     pub fn content_resized(&mut self, cx: &mut Context<Self>) {
         cx.notify();
     }
@@ -907,7 +912,7 @@ impl ConversationView {
                 let text_view = |key: String, html: String| {
                     let (images, view, tenant) = (images.clone(), view.clone(), tenant.clone());
                     TextView::html(ElementId::Name(key.into()), html)
-                        .when(teams, |t| t.text_size(px(TEAMS_TEXT_SIZE)))
+                        .when(teams, |t| t.text_size(rems(TEAMS_TEXT_SIZE)))
                         .style(TextViewStyle { paragraph_gap: gpui::rems(0.25), ..Default::default() })
                         .selectable(true)
                         .image_source(move |uri| images.resolve(uri))
@@ -994,11 +999,11 @@ impl ConversationView {
                         .when(!teams, |d| d.text_xs().child(format!("{emoji} {}", r.count)))
                         // Like Teams: bigger pills, the count only when someone else joined in.
                         .when(teams, |d| {
-                            d.h(px(28.))
+                            d.h(rems(1.75))
                                 .flex()
                                 .items_center()
                                 .rounded(px(14.))
-                                .text_size(px(16.))
+                                .text_size(rems(1.))
                                 .when(r.mine, |d| d.bg(theme.primary.opacity(0.12)))
                                 .child(if r.count > 1 { format!("{emoji} {}", r.count) } else { emoji })
                         })
@@ -2051,7 +2056,7 @@ impl Render for ConversationView {
         let profile_card = self.render_profile_card(cx);
         let theme = cx.theme();
         let header = div()
-            .h(px(56.))
+            .h(rems(3.5))
             .flex_none()
             .px_6()
             .flex()
@@ -2060,7 +2065,7 @@ impl Render for ConversationView {
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.background)
-            .children(self.avatar.as_ref().map(|a| a()))
+            .children(self.avatar.as_ref().map(|a| a(window)))
             .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
             .children(self.subtitle.clone().map(|s| div().flex_none().text_xs().text_color(theme.muted_foreground).child(s)))
             .children(self.typing.as_ref().map(|(t, _)| {
