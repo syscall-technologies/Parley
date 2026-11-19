@@ -2,6 +2,7 @@
 //! `@` mentions (people, and the team, channels, tags or Everyone), pasted images, emoji,
 //! GIF and sticker pickers, edit mode, typing notifications.
 
+use crate::theme::{SPACE_1, SPACE_2, SPACE_3, SPACE_4};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -415,12 +416,12 @@ impl Render for Composer {
 
         div()
             .flex_none()
-            .px_6()
-            .pb_4()
-            .pt_2()
+            .px(theme::PANE_KEYLINE)
+            .pb(SPACE_4)
+            .pt(SPACE_2)
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(SPACE_1)
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" && (this.editing.is_some() || this.reply_to.is_some() || this.quote.is_some()) {
                     this.cancel(window, cx);
@@ -435,15 +436,15 @@ impl Render for Composer {
                         .border_1()
                         .border_color(theme.border)
                         .bg(theme.background)
-                        .py_1()
+                        .py(SPACE_1)
                         .children(suggestions.into_iter().enumerate().map(|(i, mention)| {
                             let kind = group_label(&mention.mention_type);
                             div()
                                 .id(("mention", i))
-                                .px_3()
-                                .py_1()
+                                .px(SPACE_3)
+                                .py(SPACE_1)
                                 .flex()
-                                .gap_2()
+                                .gap(SPACE_2)
                                 .text_sm()
                                 .cursor_pointer()
                                 .hover(|d| d.bg(theme.list_hover))
@@ -455,7 +456,7 @@ impl Render for Composer {
             })
             .children(banner.map(|b| div().text_xs().text_color(theme.primary).child(b)))
             .when(!self.images.is_empty(), |d| {
-                d.child(div().flex().gap_2().children(self.images.iter().enumerate().map(|(i, (_, image))| {
+                d.child(div().flex().gap(SPACE_2).children(self.images.iter().enumerate().map(|(i, (_, image))| {
                     div()
                         .id(("pasted", i))
                         .relative()
@@ -466,7 +467,7 @@ impl Render for Composer {
                                 .absolute()
                                 .top_0()
                                 .right_0()
-                                .px_1()
+                                .px(SPACE_1)
                                 .text_xs()
                                 .bg(theme.background)
                                 .cursor_pointer()
@@ -480,16 +481,16 @@ impl Render for Composer {
                         )
                 })))
             })
-            // Like Teams: the actions sit inside the box, at its right, so nothing clips when narrow.
+            // A rounded field (Messages): the actions sit inside it, at its right, so nothing clips when narrow.
             .child(
                 div()
                     .flex()
                     .items_end()
-                    .rounded(px(6.))
+                    .pl(SPACE_1)
+                    .rounded(px(18.))
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(theme.input)
                     .bg(theme.background)
-                    .border_b_2()
                     .when(self.editing.is_some() || self.reply_to.is_some() || self.quote.is_some(), |d| d.border_color(theme.primary))
                     .child(div().flex_1().min_w_0().child(Textarea::new(&self.input).appearance(false).on_paste(move |item, _window, cx| {
                         paste_target.upgrade().is_some_and(|c| c.update(cx, |c, cx| c.paste(item, cx)))
@@ -499,14 +500,15 @@ impl Render for Composer {
                             .flex_none()
                             .flex()
                             .items_center()
-                            .gap_1()
-                            .p_1()
+                            .gap(SPACE_1)
+                            .p(SPACE_1)
                             .child(emoji)
                             .children(gifs)
-                            .child(div().w(px(1.)).h(rems(theme::ICON_TOOLBAR)).mx_1().bg(theme.border))
                             .child(
+                                // Send in the accent: the one primary action here.
                                 Button::new("compose-send")
-                                    .ghost()
+                                    .primary()
+                                    .rounded(px(16.))
                                     .with_size(theme::toolbar_button(cx))
                                     .icon(Lucide::SendHorizontal)
                                     .tooltip("Send (Enter) · Shift+Enter for a new line")

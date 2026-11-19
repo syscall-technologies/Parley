@@ -1,6 +1,7 @@
 //! Calls tab: call history from `48:calllogs`, like Teams' Calls → History.
 //! Read-only: no calls can be placed yet (M9), and the history is never written.
 
+use crate::theme::{SPACE_HALF, SPACE_1, SPACE_2, SPACE_3, SPACE_4};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -194,7 +195,7 @@ impl CallsView {
         let hovered = self.hovered == Some(ix);
         let actions = div()
             .flex()
-            .gap_1()
+            .gap(SPACE_1)
             .when(!hovered, |d| d.invisible())
             .when(can_chat, |d| {
                 d.child(
@@ -216,13 +217,13 @@ impl CallsView {
             );
         div()
             .id(("call", ix))
-            .mx_2()
-            .px_3()
-            .py_2()
+            .mx(SPACE_2)
+            .px(SPACE_3)
+            .py(SPACE_2)
             .rounded(px(6.))
             .flex()
             .items_center()
-            .gap_3()
+            .gap(SPACE_3)
             .hover(|d| d.bg(theme.list_hover))
             .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                 if *hovered {
@@ -239,7 +240,7 @@ impl CallsView {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(SPACE_HALF)
                     .child(
                         div()
                             .truncate()
@@ -252,7 +253,7 @@ impl CallsView {
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap(SPACE_1)
                             .text_xs()
                             .text_color(if missed { theme.danger } else { muted })
                             .child(Icon::empty().path(icon).size_3())
@@ -282,15 +283,15 @@ fn when_ms(ms: i64) -> String {
 
 impl Render for CallsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let chips = div().px_4().pb_2().flex().gap_1().children(
+        let chips = div().px(SPACE_4).pb(SPACE_2).flex().gap(SPACE_1).children(
             [(Filter::All, "All"), (Filter::Missed, "Missed"), (Filter::Incoming, "Incoming"), (Filter::Outgoing, "Outgoing")].into_iter().map(
                 |(f, label)| {
                     let theme = cx.theme();
                     let active = self.filter == f;
                     div()
                         .id(label)
-                        .px_2()
-                        .py(px(2.))
+                        .px(SPACE_2)
+                        .py(SPACE_HALF)
                         .rounded_full()
                         .border_1()
                         .border_color(if active { theme.primary } else { theme.border })
@@ -308,7 +309,7 @@ impl Render for CallsView {
         );
         let rows: Vec<AnyElement> = self.visible().map(|(ix, log)| self.render_row(ix, log, cx)).collect();
         let theme = cx.theme();
-        let empty = rows.is_empty().then(|| div().px_4().py_3().text_sm().text_color(theme.muted_foreground).child("No calls."));
+        let empty = rows.is_empty().then(|| div().px(SPACE_4).py(SPACE_3).text_sm().text_color(theme.muted_foreground).child("No calls."));
         div()
             .size_full()
             .flex()
@@ -317,7 +318,7 @@ impl Render for CallsView {
                 div()
                     .h(px(56.))
                     .flex_none()
-                    .px_4()
+                    .px(SPACE_4)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -333,7 +334,7 @@ impl Render for CallsView {
             )
             .child(chips)
             .children(empty)
-            .child(div().id("call-history").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).pb_2().children(rows))
+            .child(div().id("call-history").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).pb(SPACE_2).children(rows))
     }
 }
 

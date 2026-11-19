@@ -3,6 +3,7 @@
 //! notify only this view; the rest of the call screen is cached (`call::Part`), so a frame
 //! redraws the tiles, not the top bar and the participants list.
 
+use crate::theme::{SPACE_HALF, SPACE_2};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -216,8 +217,8 @@ impl Render for VideoStage {
                                     .absolute()
                                     .left_2()
                                     .top_2()
-                                    .px_2()
-                                    .py_0p5()
+                                    .px(SPACE_2)
+                                    .py(SPACE_HALF)
                                     .rounded(px(4.))
                                     .bg(gpui::black().opacity(0.6))
                                     .text_xs()

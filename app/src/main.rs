@@ -16,6 +16,7 @@ mod saved;
 mod search;
 mod self_view;
 mod settings;
+mod settings_window;
 #[cfg(target_os = "macos")]
 mod share_picker;
 mod conversation;
@@ -28,15 +29,24 @@ mod tray;
 mod video_stage;
 mod video_tile;
 
-use gpui::{App, AppContext, Bounds, KeyBinding, Menu, MenuItem, PromptLevel, WindowBounds, WindowOptions, actions, px, size};
+use gpui::{App, AppContext, Bounds, KeyBinding, Menu, MenuItem, OsAction, PromptLevel, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, point, px, size};
 use gpui_component::Root;
+use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use teams_core::auth::{self, Pkce, Redirect};
 use teams_core::session::{Session, http_client};
 
 /// The app's name as macOS shows it (app identity, menu bar, tray).
 const APP_NAME: &str = "Parley";
 
-actions!(parley, [About, Quit, Hide, HideOthers, ShowAll, ZoomIn, ZoomOut, ZoomReset]);
+actions!(parley, [About, Quit, Hide, HideOthers, ShowAll, ZoomIn, ZoomOut, ZoomReset, OpenSettings, CloseWindow, Minimize, ZoomWindow, BringAllToFront]);
+// The shell's menu commands (handled on its root, so they reach it from any focus in the main window).
+actions!(parley, [ShowActivity, ShowChat, ShowCalendar, ShowCalls, FocusSearch, NewSection]);
+
+/// The main window's toolbar row (52 pt): the traffic lights sit centred in it.
+pub const TOOLBAR_H: f32 = 52.;
+/// The close button's origin: x on the sidebar's keyline (its items' icons start there), centred
+/// in the toolbar row.
+pub const TRAFFIC_LIGHTS: gpui::Point<f32> = gpui::Point { x: theme::SIDEBAR_KEYLINE_PX, y: 18. };
 
 fn main() {
     env_logger::init();
@@ -84,7 +94,7 @@ fn main() {
 /// Brings the main window to the front, opening it if it was closed (menu bar icon, Dock).
 fn show_main_window(cx: &mut App) {
     cx.activate(true);
-    if let Some(window) = cx.windows().into_iter().next() {
+    if let Some(window) = main_window(cx) {
         let _ = window.update(cx, |_, window, _| window.activate_window());
         return;
     }
@@ -92,16 +102,29 @@ fn show_main_window(cx: &mut App) {
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            // A unified toolbar: no title bar, the traffic lights inline in the app's toolbar row.
+            titlebar: Some(TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(point(px(TRAFFIC_LIGHTS.x), px(TRAFFIC_LIGHTS.y))) }),
+            app_owns_titlebar_drag: true,
+            // The sidebar shows the desktop through (unless Reduce Transparency is on).
+            window_background: if theme::vibrant() { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Opaque },
+            window_min_size: Some(size(px(760.), px(480.))),
             ..Default::default()
         },
         |window, cx| {
             let shell = cx.new(shell::Shell::new);
             shell.update(cx, |shell, cx| shell.watch_window(window, cx));
+            cx.default_global::<settings_window::Handles>().shell = Some(shell.downgrade());
             tray::attach(&shell, cx);
             cx.new(|cx| Root::new(shell, window, cx))
         },
     )
     .expect("open window");
+}
+
+/// The main window: any open window but the settings one.
+pub fn main_window(cx: &App) -> Option<gpui::AnyWindowHandle> {
+    let settings = settings_window::handle(cx);
+    cx.windows().into_iter().find(|w| Some(*w) != settings)
 }
 
 /// The application menu. Quit goes through `cx.quit()`, whose quit hook leaves a running
@@ -115,7 +138,33 @@ fn app_menu(cx: &mut App) {
     cx.on_action(|_: &ZoomIn, cx| theme::Zoom::current(cx).step(true).apply(cx));
     cx.on_action(|_: &ZoomOut, cx| theme::Zoom::current(cx).step(false).apply(cx));
     cx.on_action(|_: &ZoomReset, cx| theme::Zoom::DEFAULT.apply(cx));
-    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("cmd-h", Hide, None), KeyBinding::new("alt-cmd-h", HideOthers, None)]);
+    cx.on_action(|_: &OpenSettings, cx| cx.defer(settings_window::open));
+    cx.on_action(|_: &BringAllToFront, cx| cx.activate(true));
+    // Window commands act on the key window (deferred: a menu action runs inside its update).
+    let on_key_window = |cx: &mut App, f: fn(&mut gpui::Window)| {
+        cx.defer(move |cx| {
+            if let Some(w) = cx.active_window() {
+                let _ = w.update(cx, |_, window, _| f(window));
+            }
+        })
+    };
+    cx.on_action(move |_: &CloseWindow, cx| on_key_window(cx, |w| w.remove_window()));
+    cx.on_action(move |_: &Minimize, cx| on_key_window(cx, |w| w.minimize_window()));
+    cx.on_action(move |_: &ZoomWindow, cx| on_key_window(cx, |w| w.zoom_window()));
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("alt-cmd-h", HideOthers, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("cmd-1", ShowActivity, None),
+        KeyBinding::new("cmd-2", ShowChat, None),
+        KeyBinding::new("cmd-3", ShowCalendar, None),
+        KeyBinding::new("cmd-4", ShowCalls, None),
+        KeyBinding::new("cmd-f", FocusSearch, None),
+        KeyBinding::new("cmd-e", FocusSearch, None),
+    ]);
     // Cmd++ arrives as cmd-= on US layouts and as cmd-shift-= or cmd-+ on others (AZERTY).
     cx.bind_keys([
         KeyBinding::new("cmd-=", ZoomIn, None),
@@ -124,20 +173,49 @@ fn app_menu(cx: &mut App) {
         KeyBinding::new("cmd--", ZoomOut, None),
         KeyBinding::new("cmd-0", ZoomReset, None),
     ]);
-    cx.set_menus([Menu::new(APP_NAME).items([
-        MenuItem::action(format!("About {APP_NAME}"), About),
-        MenuItem::separator(),
-        MenuItem::action(format!("Hide {APP_NAME}"), Hide),
-        MenuItem::action("Hide Others", HideOthers),
-        MenuItem::action("Show All", ShowAll),
-        MenuItem::separator(),
-        MenuItem::action(format!("Quit {APP_NAME}"), Quit),
-    ]),
-    Menu::new("View").items([
-        MenuItem::action("Zoom In", ZoomIn),
-        MenuItem::action("Zoom Out", ZoomOut),
-        MenuItem::action("Actual Size", ZoomReset),
-    ])]);
+    cx.set_menus([
+        Menu::new(APP_NAME).items([
+            MenuItem::action(format!("About {APP_NAME}"), About),
+            MenuItem::separator(),
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action(format!("Hide {APP_NAME}"), Hide),
+            MenuItem::action("Hide Others", HideOthers),
+            MenuItem::action("Show All", ShowAll),
+            MenuItem::separator(),
+            MenuItem::action(format!("Quit {APP_NAME}"), Quit),
+        ]),
+        Menu::new("File").items([MenuItem::action("New Section", NewSection), MenuItem::separator(), MenuItem::action("Close Window", CloseWindow)]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+            MenuItem::separator(),
+            MenuItem::action("Find…", FocusSearch),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("Activity", ShowActivity),
+            MenuItem::action("Chat", ShowChat),
+            MenuItem::action("Calendar", ShowCalendar),
+            MenuItem::action("Calls", ShowCalls),
+            MenuItem::separator(),
+            MenuItem::action("Search", FocusSearch),
+            MenuItem::separator(),
+            MenuItem::action("Zoom In", ZoomIn),
+            MenuItem::action("Zoom Out", ZoomOut),
+            MenuItem::action("Actual Size", ZoomReset),
+        ]),
+        Menu::new("Window").items([
+            MenuItem::action("Minimize", Minimize),
+            MenuItem::action("Zoom", ZoomWindow),
+            MenuItem::separator(),
+            MenuItem::action("Bring All to Front", BringAllToFront),
+        ]),
+    ]);
 }
 
 /// About Parley: name, version, tagline and the Microsoft disclaimer, as a native alert on the main window.
@@ -149,7 +227,7 @@ fn about(cx: &mut App) {
 
 fn show_about(cx: &mut App) {
     show_main_window(cx);
-    let Some(window) = cx.windows().into_iter().next() else { return };
+    let Some(window) = main_window(cx) else { return };
     let detail = concat!(
         "Version ",
         env!("CARGO_PKG_VERSION"),

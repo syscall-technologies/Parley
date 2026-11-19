@@ -1,8 +1,10 @@
-//! The call bar, laid out like Teams': the timer on the left; Mic and Camera (each with a
-//! device menu under its chevron) and Share, a separator, Chat, People, Raise, React and More in
-//! the middle; Leave on the right. Buttons are an icon over a label, all one width; an open
-//! panel's button is tinted and underlined.
+//! The call bar: a dark capsule floating over the stage's bottom edge (FaceTime), with Teams'
+//! controls in Teams' order: the timer; Mic and Camera (each with a device menu over its chevron)
+//! and Share, a separator, Chat, People, Raise, React and More; Leave as a red pill. Buttons are
+//! an outline icon over a small label, all one width; an open panel's button is accent-tinted and
+//! underlined. Menus open upward.
 
+use crate::theme::{SPACE_HALF, SPACE_1, SPACE_2, SPACE_3, SPACE_4};
 use std::time::{Duration, Instant};
 
 use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px, rgb};
@@ -10,11 +12,15 @@ use gpui_component::Icon;
 use gpui_component::switch::Switch;
 use teams_media::audio::DeviceInfo;
 
-use super::{CallMinimized, CallView, LEAVE, MUTED_TEXT, Side, TALKING, TEXT, TILE};
+use super::{CallMinimized, CallView, LEAVE, MUTED_TEXT, Side, TALKING, TEXT};
 use crate::settings::Settings;
 
+/// The capsule's height, and its gap to the stage's bottom edge.
 pub const BAR_H: f32 = 64.;
-const BUTTON_W: f32 = 64.;
+pub const BAR_GAP: f32 = 20.;
+const BUTTON_W: f32 = 58.;
+/// The capsule: #2A2A2C at 92 % (white text 14.3:1, labels #AEAEB2 6.5:1) with a faint rim.
+const CAPSULE: u32 = 0x2a2a2c;
 const ICON: f32 = 22.;
 const MENU_BG: u32 = 0x292929;
 const SEPARATOR: u32 = 0x3d3d3d;
@@ -51,7 +57,7 @@ fn cameras() -> Vec<DeviceInfo> {
 impl CallView {
     /// A bar button: the icon over its label, hover-lit. `enabled` greys it out (not connected yet).
     pub(super) fn bar_button(id: &'static str, icon: &'static str, label: &'static str, enabled: bool) -> gpui::Stateful<gpui::Div> {
-        Self::bar_button_unhovered(id, icon, label, enabled).hover(|d| d.bg(rgb(TILE)))
+        Self::bar_button_unhovered(id, icon, label, enabled).hover(|d| d.bg(gpui::white().opacity(0.12)))
     }
 
     /// Without the hover style, for a button with its own (gpui allows one: a second one
@@ -71,10 +77,10 @@ impl CallView {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap_1()
-            .rounded(px(6.))
+            .gap(SPACE_1)
+            .rounded(px(12.))
             .cursor_pointer()
-            .text_size(px(13.))
+            .text_size(px(11.))
             .text_color(rgb(if enabled { TEXT } else { MUTED_TEXT }))
             .child(top)
             .child(label)
@@ -148,8 +154,8 @@ impl CallView {
                     .rounded(px(4.))
                     .cursor_pointer()
                     .text_color(rgb(MUTED_TEXT))
-                    .hover(|d| d.bg(rgb(TILE)))
-                    .when(open, |d| d.bg(rgb(TILE)))
+                    .hover(|d| d.bg(gpui::white().opacity(0.12)))
+                    .when(open, |d| d.bg(gpui::white().opacity(0.12)))
                     .child(Icon::empty().path("icons/chevron-down.svg").size(px(14.)))
                     .on_click(cx.listener(move |view, _, _, cx| view.toggle_menu(menu, cx))),
             )
@@ -157,17 +163,17 @@ impl CallView {
             .into_any_element()
     }
 
-    /// A menu under the button it belongs to (whose element must be `relative`).
+    /// A menu over the button it belongs to (whose element must be `relative`).
     fn popover(&self, width: f32, items: Vec<AnyElement>, cx: &mut Context<Self>) -> AnyElement {
-        div().absolute().top_full().left_0().child(gpui::deferred(
-            gpui::anchored().snap_to_window_with_margin(px(8.)).child(
+        div().absolute().top_0().left_0().child(gpui::deferred(
+            gpui::anchored().anchor(gpui::Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(
                 div()
                     .id("call-menu")
                     .occlude()
-                    .mt_1()
+                    .mb(SPACE_2)
                     .w(px(width))
-                    .py_2()
-                    .rounded(px(8.))
+                    .py(SPACE_2)
+                    .rounded(px(12.))
                     .border_1()
                     .border_color(rgb(SEPARATOR))
                     .bg(rgb(MENU_BG))
@@ -185,11 +191,11 @@ impl CallView {
     }
 
     fn heading(text: &'static str) -> AnyElement {
-        div().px_4().pt_2().pb_1().text_size(px(13.)).text_color(rgb(MUTED_TEXT)).child(text).into_any_element()
+        div().px(SPACE_4).pt(SPACE_2).pb(SPACE_1).text_size(px(13.)).text_color(rgb(MUTED_TEXT)).child(text).into_any_element()
     }
 
     fn rule() -> AnyElement {
-        div().my_2().mx_4().h(px(1.)).bg(rgb(SEPARATOR)).into_any_element()
+        div().my(SPACE_2).mx(SPACE_4).h(px(1.)).bg(rgb(SEPARATOR)).into_any_element()
     }
 
     /// "System default" and each device as radio rows; `pick` saves the choice.
@@ -207,11 +213,11 @@ impl CallView {
                     .id(SharedString::from(format!("{id}-{i}")))
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .px_4()
-                    .py_1p5()
+                    .gap(SPACE_3)
+                    .px(SPACE_4)
+                    .py(SPACE_2)
                     .cursor_pointer()
-                    .hover(|d| d.bg(rgb(TILE)))
+                    .hover(|d| d.bg(gpui::white().opacity(0.12)))
                     .child(
                         div()
                             .flex_none()
@@ -239,8 +245,8 @@ impl CallView {
             .flex()
             .items_center()
             .justify_between()
-            .px_4()
-            .py_1p5()
+            .px(SPACE_4)
+            .py(SPACE_2)
             .child(label)
             .child(Switch::new(id).checked(on).on_change(cx.listener(move |view, v: &bool, _, cx| view.change_settings(|s| set(s, *v), cx))))
             .into_any_element()
@@ -273,11 +279,11 @@ impl CallView {
                 .id("call-minimize")
                 .flex()
                 .items_center()
-                .gap_3()
-                .px_4()
-                .py_2()
+                .gap(SPACE_3)
+                .px(SPACE_4)
+                .py(SPACE_2)
                 .cursor_pointer()
-                .hover(|d| d.bg(rgb(TILE)))
+                .hover(|d| d.bg(gpui::white().opacity(0.12)))
                 .child(Icon::empty().path("icons/minimize-2.svg").size(px(18.)))
                 .child("Back to chats")
                 .on_click(cx.listener(|view, _, _, cx| {
@@ -297,8 +303,8 @@ impl CallView {
     /// People with the count next to its icon.
     fn people_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let count = self.people().len();
-        let top = div().flex().items_center().gap_1().child(Icon::empty().path("icons/users.svg").size(px(ICON))).child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(count.to_string()));
-        Self::selected(Self::bar_item("call-people", top, "People", true).hover(|d| d.bg(rgb(TILE))), self.side == Side::People)
+        let top = div().flex().items_center().gap(SPACE_1).child(Icon::empty().path("icons/users.svg").size(px(ICON))).child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(count.to_string()));
+        Self::selected(Self::bar_item("call-people", top, "People", true).hover(|d| d.bg(gpui::white().opacity(0.12))), self.side == Side::People)
             .on_click(cx.listener(|view, _, _, cx| view.show_side(Side::People, cx)))
             .into_any_element()
     }
@@ -308,54 +314,59 @@ impl CallView {
         self.split_button(button, "call-mic-menu", Menu::Mic, Self::mic_menu, cx)
     }
 
-    /// The top bar (a cached `Part`).
+    /// The floating capsule (a cached `Part`, laid over the stage's bottom edge).
     pub(super) fn render_top(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> AnyElement {
-        let separator = div().flex_none().w(px(1.)).h(px(36.)).mx_2().bg(rgb(SEPARATOR));
+        let separator = || div().flex_none().w(px(1.)).h(px(32.)).mx(SPACE_1).bg(rgb(SEPARATOR));
         let camera = self.camera_button(cx);
         let camera = self.split_button(div().id("call-camera-wrap").child(camera), "call-camera-menu", Menu::Camera, Self::camera_menu, cx);
-        div()
-            .flex()
-            .items_center()
-            .size_full()
-            .px_4()
-            .bg(rgb(super::BAR))
-            .child(div().flex_1().text_size(px(16.)).child(self.timer()))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(self.mic_button(cx))
-                    .child(camera)
-                    .child(self.share_button(cx))
-                    .child(separator)
-                    .children(self.chat_button(cx))
-                    .child(self.people_button(cx))
-                    .child(self.hand_button(cx))
-                    .child(self.react_button(cx))
-                    .child(self.more_button(cx)),
-            )
-            .child(
-                div().flex_1().flex().justify_end().child(
+        div().size_full().flex().justify_center().child(
+            div()
+                .id("call-capsule")
+                .occlude()
+                .flex()
+                .items_center()
+                .gap(SPACE_HALF)
+                .h_full()
+                .pl(SPACE_4)
+                .pr(SPACE_2)
+                .rounded_full()
+                .bg(rgb(CAPSULE).opacity(0.92))
+                .border_1()
+                .border_color(gpui::white().opacity(0.08))
+                .shadow_lg()
+                .child(div().w(px(52.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(self.timer()))
+                .child(separator())
+                .child(self.mic_button(cx))
+                .child(camera)
+                .child(self.share_button(cx))
+                .child(separator())
+                .children(self.chat_button(cx))
+                .child(self.people_button(cx))
+                .child(self.hand_button(cx))
+                .child(self.react_button(cx))
+                .child(self.more_button(cx))
+                .child(separator())
+                .child(
                     div()
                         .id("call-leave")
+                        .ml(SPACE_1)
                         .flex()
                         .items_center()
-                        .gap_2()
-                        .h(px(36.))
-                        .px_4()
-                        .rounded(px(6.))
+                        .gap(SPACE_2)
+                        .h(px(40.))
+                        .px(SPACE_4)
+                        .rounded_full()
                         .bg(rgb(LEAVE))
                         .hover(|d| d.opacity(0.9))
                         .cursor_pointer()
-                        .text_size(px(14.))
+                        .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(Icon::empty().path("icons/phone-off.svg").size(px(20.)))
+                        .child(Icon::empty().path("icons/phone-off.svg").size(px(18.)))
                         .child("Leave")
                         .on_click(cx.listener(|view, _, _, cx| view.leave(cx))),
                 ),
-            )
-            .into_any_element()
+        )
+        .into_any_element()
     }
 
     /// A side panel's header: its title and a close button.
@@ -368,7 +379,7 @@ impl CallView {
             .flex()
             .items_center()
             .justify_between()
-            .px_4()
+            .px(SPACE_4)
             .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(title))
             .child(
                 div()

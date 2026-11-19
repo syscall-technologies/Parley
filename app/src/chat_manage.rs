@@ -2,6 +2,7 @@
 //! menu), Rename for group chats (pencil next to the title), and the people panel (member
 //! count button): members, Add people, Remove, Leave. Changes go out as `ChatCmd` events.
 
+use crate::theme::{SPACE_1, SPACE_2, SPACE_3};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -85,7 +86,7 @@ impl ChatManage {
                 cx.notify();
             },
         ));
-        div().min_w_0().flex().items_center().gap_1().child(label).child(pencil).into_any_element()
+        div().min_w_0().flex().items_center().gap(SPACE_1).child(label).child(pencil).into_any_element()
     }
 
     /// Right side of the header: the member count (group chats) and "…".
@@ -110,7 +111,7 @@ impl ChatManage {
                 .tooltip("More options")
                 .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |m, w, cx| menu(m, w, cx))
         });
-        div().flex_none().flex().items_center().gap_1().children(people).children(more).into_any_element()
+        div().flex_none().flex().items_center().gap(SPACE_1).children(people).children(more).into_any_element()
     }
 
     /// Teams' people flyout under the header: members with Remove, Add people, Leave.
@@ -120,7 +121,7 @@ impl ChatManage {
         }
         let me = self.backend.me.clone();
         let theme = cx.theme();
-        let row = |id: SharedString| div().id(id).px_3().py_1().flex().items_center().gap_2().text_sm().rounded(px(4.));
+        let row = |id: SharedString| div().id(id).px(SPACE_3).py(SPACE_1).flex().items_center().gap(SPACE_2).text_sm().rounded(px(4.));
         let mut members = div().id("people-list").max_h(rems(20.)).overflow_y_scroll().flex().flex_col();
         for (mri, name) in &self.roster {
             let mine = mri.ends_with(&me);
@@ -167,7 +168,7 @@ impl ChatManage {
                             cx.notify();
                         }))
                 });
-                div().px_3().py_1().flex().flex_col().gap_1().child(Input::new(input).small()).children(hits).into_any_element()
+                div().px(SPACE_3).py(SPACE_1).flex().flex_col().gap(SPACE_1).child(Input::new(input).small()).children(hits).into_any_element()
             }
             None => row("people-add".into())
                 .cursor_pointer()
@@ -210,7 +211,7 @@ impl ChatManage {
                 .top(rems(3.5))
                 .right(rems(1.5))
                 .w(rems(18.75))
-                .py_2()
+                .py(SPACE_2)
                 .rounded(px(8.))
                 .border_1()
                 .border_color(theme.border)
@@ -218,9 +219,9 @@ impl ChatManage {
                 .shadow_lg()
                 .flex()
                 .flex_col()
-                .child(div().px_3().pb_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("People ({})", self.roster.len())))
+                .child(div().px(SPACE_3).pb(SPACE_1).text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("People ({})", self.roster.len())))
                 .child(members)
-                .child(div().h(px(1.)).my_1().bg(theme.border))
+                .child(div().h(px(1.)).my(SPACE_1).bg(theme.border))
                 .child(add)
                 .child(leave)
                 .into_any_element(),
