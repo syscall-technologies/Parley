@@ -5,7 +5,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Datelike, Duration as Days, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Timelike};
 use gpui::{
     AnyElement, Context, EventEmitter, FontWeight, Hsla, ScrollHandle, SharedString, Window, div, point, prelude::*,
-    px,
+    px, rems,
 };
 use gpui_component::ActiveTheme;
 use teams_core::calendar::Event;
@@ -155,7 +155,7 @@ impl CalendarView {
                 .child(text)
         };
         div()
-            .h(px(56.))
+            .h(rems(3.5))
             .flex_none()
             .px_6()
             .flex()
@@ -309,7 +309,7 @@ impl CalendarView {
                     .flex()
                     .gap_2()
                     .text_sm()
-                    .child(div().w(px(80.)).flex_none().text_color(theme.muted_foreground).child(label))
+                    .child(div().w(rems(5.)).flex_none().text_color(theme.muted_foreground).child(label))
                     .child(div().min_w_0().child(v))
             })
         };
@@ -341,7 +341,7 @@ impl CalendarView {
         };
         Some(
             div()
-                .w(px(340.))
+                .w(rems(21.25))
                 .flex_none()
                 .h_full()
                 .p_4()

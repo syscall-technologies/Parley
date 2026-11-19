@@ -9,6 +9,24 @@ pub const BRAND: u32 = 0x5b5fc7;
 const BRAND_HOVER: u32 = 0x4f52b2;
 const BRAND_DARK: u32 = 0x7f85f5;
 
+// The app's size scale, in rems (px at 100 % / 16) so ⌘= / ⌘- scales it. Text uses gpui's steps:
+// `text_xs` 12 (captions, times), `text_sm` 14 (secondary), `TEXT_BODY` 15 (messages), `text_base` 16
+// (titles), `text_lg` 18 (headers), `text_xl` 20 (page titles); spacing `gap_1`/`_2`/`_3`/`_4`/`_6`
+// (4/8/12/16/24); icons `size_4` 16 (inline), `ICON_TOOLBAR` 20 (toolbars, composer), `size_6` 24 (rail).
+/// Message text, like Teams' (15 px at 100 %).
+pub const TEXT_BODY: f32 = 15. / 16.;
+/// Avatars: thread replies and reactions (24), chat list and messages (32), profile cards (40).
+pub const AVATAR_SM: f32 = 1.5;
+pub const AVATAR_MD: f32 = 2.;
+pub const AVATAR_LG: f32 = 2.5;
+/// Toolbar and composer icons (20 px).
+pub const ICON_TOOLBAR: f32 = 1.25;
+
+/// An icon-only button whose icon is `ICON_TOOLBAR` (gpui-component draws the icon at ¾ of the button).
+pub fn toolbar_button(cx: &App) -> gpui_component::Size {
+    gpui_component::Size::Size(Theme::global(cx).font_size * (ICON_TOOLBAR / 0.75))
+}
+
 /// Chat surfaces that gpui-component's theme has no slot for.
 pub struct Palette {
     /// Conversation background; messages sit on it as bubbles.
@@ -89,6 +107,8 @@ pub fn apply(pref: ThemePref, window: Option<&mut Window>, cx: &mut App) {
         theme.link_hover = color(hover);
         theme.ring = color(brand);
         set_font_sizes(theme, zoom);
+        // Teams' secondary text (times, system lines): 4.5:1 or better on every surface.
+        theme.muted_foreground = color(if dark { 0xadadad } else { 0x616161 });
         if dark {
             theme.sidebar = color(0x141414);
             theme.list_active = color(0x2d2d2d);
