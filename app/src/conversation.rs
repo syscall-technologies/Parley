@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Datelike, Local};
 use gpui::{
     Anchor, AnyElement, Context, ElementId, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, ListAlignment,
     ListOffset, ListState, SharedString, WeakEntity, Window, div, img, list, prelude::*, px, relative, rgb,
@@ -109,6 +109,8 @@ struct Row {
     /// Channels: this row's slice of its thread card. One row per message keeps the list's
     /// measured heights, splicing and jump-to-message per message; the card is drawn by edges.
     card: Option<CardPart>,
+    /// Chats: the date divider above this row ("Today", "Yesterday", "9 November") on a new day.
+    day: Option<SharedString>,
 }
 
 /// Where a row sits in its channel thread card.
@@ -768,6 +770,31 @@ impl ConversationView {
     }
 
     fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let day = self.rows.get(ix).and_then(|r| r.day.clone());
+        let row = self.render_message_row(ix, window, cx);
+        let Some(day) = day else { return row };
+        let line = cx.theme().border;
+        let rule = || div().flex_1().h(px(1.)).bg(line);
+        div()
+            .w_full()
+            .child(
+                div()
+                    .px(px(24.))
+                    .pt(px(16.))
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(rule())
+                    .child(day)
+                    .child(rule()),
+            )
+            .child(row)
+            .into_any_element()
+    }
+
+    fn render_message_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
         if let Some((root, hidden)) = row.expand.clone() {
             let card = row.card;
@@ -1705,6 +1732,7 @@ fn same_row(a: &Row, b: &Row) -> bool {
     (&a.sender, &a.sender_mri, a.mine, &a.time, a.show_header, &a.display, a.edited, &a.reactions, a.thread_reply, a.thread_root, &a.expand, a.card)
         == (&b.sender, &b.sender_mri, b.mine, &b.time, b.show_header, &b.display, b.edited, &b.reactions, b.thread_reply, b.thread_root, &b.expand, b.card)
         && a.images == b.images
+        && a.day == b.day
 }
 
 /// The smallest list splice turning `old_len` rows into `new_len`: the old range to
@@ -1738,20 +1766,29 @@ fn row_for(m: &Message, msg: usize, me: &str, show_header: bool, displays: &mut 
         thread_root: false,
         expand: None,
         card: None,
+        day: None,
     }
 }
 
 /// Chats: chronological, consecutive messages from one sender grouped under one header.
 fn chat_rows(messages: &[Message], me: &str, displays: &mut Displays) -> Vec<Row> {
+    let today = Local::now().date_naive();
     let mut out = Vec::with_capacity(messages.len());
     let mut prev: Option<(&str, i64, bool)> = None;
     for (i, m) in messages.iter().enumerate() {
         let at = m.arrival_ms();
+        let day = day_label(at, today);
+        let new_day = prev.is_none_or(|(_, t, _)| day_label(t, today) != day);
         let show_header = match prev {
-            Some((p, t, was_notice)) => was_notice || p != m.sender_mri() || at - t > GROUP_WINDOW_MS,
+            Some((p, t, was_notice)) => new_day || was_notice || p != m.sender_mri() || at - t > GROUP_WINDOW_MS,
             None => true,
         };
-        let row = row_for(m, i, me, show_header, displays);
+        let mut row = row_for(m, i, me, show_header, displays);
+        row.day = new_day.then(|| day.into());
+        // The divider carries the date, so the header only needs the time (like Teams).
+        if let Some(t) = DateTime::from_timestamp_millis(at) {
+            row.time = t.with_timezone(&Local).format("%H:%M").to_string().into();
+        }
         prev = Some((m.sender_mri(), at, matches!(row.display, Display::Notice(_))));
         out.push(row);
     }
@@ -1837,6 +1874,19 @@ fn highlight_alpha(elapsed: Duration) -> Option<f32> {
 }
 
 /// "14:05" today, "Mon 14:05" this week, "29/10/2026 14:05" otherwise (local time).
+/// Teams' date divider text for a message time, given today's local date.
+fn day_label(ms: i64, today: chrono::NaiveDate) -> String {
+    let Some(date) = DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(&Local).date_naive()) else {
+        return String::new();
+    };
+    match (today - date).num_days() {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        _ if date.year() == today.year() => date.format("%-d %B").to_string(),
+        _ => date.format("%-d %B %Y").to_string(),
+    }
+}
+
 pub fn format_time(ms: i64) -> String {
     let Some(t) = DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(&Local)) else {
         return String::new();
@@ -2056,6 +2106,18 @@ mod tests {
         assert_eq!(thumbnail_size(1000, 2000), (120., 240.));
         assert_eq!(thumbnail_size(100, 50), (100., 50.));
         assert_eq!(thumbnail_size(0, 0), (240., 160.));
+    }
+
+    #[test]
+    fn day_dividers() {
+        use chrono::{NaiveDate, TimeZone};
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+        let ms = |date: NaiveDate| Local.from_local_datetime(&date.and_hms_opt(12, 0, 0).unwrap()).unwrap().timestamp_millis();
+        let today = d(2026, 11, 19);
+        assert_eq!(day_label(ms(today), today), "Today");
+        assert_eq!(day_label(ms(d(2026, 11, 18)), today), "Yesterday");
+        assert_eq!(day_label(ms(d(2026, 11, 9)), today), "9 November");
+        assert_eq!(day_label(ms(d(2025, 12, 31)), today), "31 December 2025");
     }
 
     #[test]

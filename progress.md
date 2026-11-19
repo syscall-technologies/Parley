@@ -122,6 +122,13 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-19: chat list previews, sync gap after outages, date dividers
+- Previews: the CSA `lastMessage` of meeting chats is often a system event or recording, which the list stripped to raw text (Boss saw "1793696778387 8:orgid:…" for an `AddMember`). `shell::message_preview` now goes through `richtext::display` like the conversation: notices as their text ("Tyron … added … to the chat.", "Meeting recording available"), cards as their text, HTML stripped. Live pushes use it too (system events now update the preview; notifications are still only for real messages).
+- Sync gap: `sync_messages` now asks the server for messages since a `synced:{conv}` mark (kv), the newest message *fetched from the server*; Trouter pushes are still cached but no longer move it, so a push right after an outage or reconnect can't hide the messages missed before it. Caches without the mark fall back to the newest cached message once a first fetch happened (as before), else a first fetch.
+- Date dividers: chats get Teams' centred divider ("Today", "Yesterday", "9 November", "31 December 2025" for other years) above the first message of each day, which also starts a new header; the header then shows only the time, like Teams. Channels are unchanged.
+- Verified: unit tests `previews_match_the_conversation`, `pushes_dont_move_the_sync_mark`, `day_dividers`; `cargo test --workspace` and `cargo build -p parley` clean. Private instance screenshots in `target/tmp/shots-groupmsgs2/`: `unread.png` (US Cluster preview now reads "Tyron Jardine added … to the chat.", recordings read "Meeting recording available"), `group.png` (Today divider), `days2.png` (9 November divider, times only).
+- Not verified live: an actual Trouter outage (covered by the unit test only). Not done: dividers in channel threads.
+
 ## 2026-11-19: group chats missed messages and showed a junk control row
 - Boss: in a group chat created today, Parley showed only the newest message plus "Chat updated (MemberConsumptionHorizonUpdate) · 01/01/1970 01:00"; Teams shows two system rows (member added, renamed) and an earlier message with an @mention.
 - Found: a read-only GET of the chat's history (`startTime=1`) returned all four messages, so nothing was dropped by the server, the mention or the type. The cache held only the two Trouter pushes (David's message and the id-less horizon update stored as id 0) and no cursors: the pushes arrived before the chat was ever opened, so `sync_messages` took the newest cached id as "already synced" and fetched only newer messages, and scroll-back had no cursor.
