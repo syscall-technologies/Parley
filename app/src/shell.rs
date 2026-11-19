@@ -14,7 +14,7 @@ use gpui_component::menu::DropdownMenu;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::switch::Switch;
-use gpui_component::{ActiveTheme, Disableable, Icon, Sizable, avatar::Avatar};
+use gpui_component::{ActiveTheme, Disableable, Icon, Selectable, Sizable, avatar::Avatar};
 use gpui_kit_assets::IconName as Lucide;
 use gpui_kit_assets::IconName;
 use teams_core::Session;
@@ -43,6 +43,7 @@ use crate::prejoin::{JoinNow, JoinOptions, PreJoinCancelled, PreJoinSettings, Pr
 use crate::settings::{MessageLayout, Settings, ShareFrameRate, ShareResolution, ThemePref};
 use crate::theme::{self, Zoom};
 use crate::stats::StatsView;
+use crate::team_pages::{CloseInfo, FilesView, InfoPanel, InfoSubject, JoinTeamsPage, TeamJoined};
 use teams_media::audio::{AudioConfig, DeviceInfo, Sink, Source};
 
 /// In rems, so rows grow with the zoom (64 px at 100 %).
@@ -258,6 +259,14 @@ pub struct Shell {
     search: Option<SearchResults>,
     /// Dev aid (`PARLEY_DEBUG_OPEN=jump:<q>`): open the first message hit once results arrive.
     debug_jump: bool,
+    /// The open channel's Files tab (`None` = Posts).
+    channel_files: Option<Entity<FilesView>>,
+    /// Channel or team info at the right of the conversation.
+    info_panel: Option<Entity<InfoPanel>>,
+    /// "Join a team" in the main area.
+    join_page: Option<Entity<JoinTeamsPage>>,
+    /// Dev aid (`PARLEY_DEBUG_OPEN=tab:join`): open "Join a team" on the next frame (it needs the window).
+    debug_join: bool,
     /// "Forward" was picked; the dialog is made at the next render (it needs the window).
     forward_request: Option<Message>,
     forward: Option<Entity<ForwardDialog>>,
@@ -334,6 +343,10 @@ impl Shell {
             suggestions: Vec::new(),
             suggestions_open: false,
             debug_jump: false,
+            channel_files: None,
+            info_panel: None,
+            join_page: None,
+            debug_join: false,
             forward_request: None,
             forward: None,
             saved: None,
@@ -700,6 +713,10 @@ impl Shell {
                 "tab:teams" => Some(Tab::Chat),
                 "tab:calendar" => Some(Tab::Calendar),
                 "tab:calls" => Some(Tab::Calls),
+                "tab:join" => {
+                    self.debug_join = true;
+                    None
+                }
                 "tab:settings" => {
                     self.show_settings = true;
                     None
@@ -799,6 +816,26 @@ impl Shell {
             } else if let Some(q) = target.strip_prefix("jump:") {
                 self.debug_jump = true;
                 self.run_search(q.to_string(), cx);
+            } else if let Some(id) = target.strip_prefix("files:") {
+                // A channel's Files tab, `info:<channel id>` its info, `teaminfo:<team id>`, `tab:join`.
+                let title = self.data.as_ref().and_then(|d| d.sidebar.channel(id)).map_or(id.to_string(), |(_, c)| c.display_name.clone());
+                self.open(id.to_string(), title.into(), cx);
+                self.show_channel_files(true, cx);
+            } else if let Some(id) = target.strip_prefix("info:") {
+                let title = self.data.as_ref().and_then(|d| d.sidebar.channel(id)).map_or(id.to_string(), |(_, c)| c.display_name.clone());
+                self.open(id.to_string(), title.into(), cx);
+                self.toggle_channel_info(cx);
+            } else if let Some(id) = target.strip_prefix("teaminfo:") {
+                self.show_team_info(id, cx);
+            } else if let Some(name) = target.strip_prefix("expand:") {
+                // Expands the teams whose name contains `name`, under the Channels filter (Teams tree screenshots).
+                let ids: Vec<String> = self.data.iter().flat_map(|d| &d.sidebar.teams).filter(|t| t.display_name.contains(name)).map(|t| t.id.clone()).collect();
+                self.expanded_teams.extend(ids);
+                self.filter = Filter::Channels;
+                self.rebuild_list();
+                if let Some(ix) = self.list_items.iter().position(|i| matches!(i, Item::Header { key, .. } if key == chat_list::TEAMS_KEY)) {
+                    self.chat_list.scroll_to(gpui::ListOffset { item_ix: ix, offset_in_item: px(0.) });
+                }
             } else if let Some(url) = target.strip_prefix("link:") {
                 self.open_link(url, cx);
             } else if let Some(n) = target.strip_prefix("activity:") {
@@ -1273,6 +1310,7 @@ impl Shell {
         self.search = None;
         self.show_settings = false;
         self.tab = Tab::Chat; // Calendar and Calls take the whole main area.
+        self.join_page = None;
         self.saved = Some(view);
         cx.notify();
     }
@@ -2312,7 +2350,7 @@ impl Shell {
             .iter()
             .filter(|t| !t.is_archived)
             .map(|t| {
-                let mut channels: Vec<_> = t.channels.iter().filter(|c| !c.is_archived).collect();
+                let mut channels: Vec<_> = t.channels.iter().filter(|c| c.is_shown()).collect();
                 channels.sort_by_key(|c| (!c.is_general, c.display_name.to_lowercase()));
                 (t.id.clone(), channels.into_iter().map(|c| c.id.clone()).collect())
             })
@@ -2471,6 +2509,87 @@ impl Shell {
         cx.notify();
     }
 
+    /// Posts (`false`) or Files (`true`) for the open channel.
+    fn show_channel_files(&mut self, files: bool, cx: &mut Context<Self>) {
+        let (Some(backend), Some(view)) = (self.backend(), self.conversation.clone()) else { return };
+        let conv = view.read(cx).conv().to_string();
+        let ids = self.data.as_ref().and_then(|d| d.sidebar.channel(&conv)).and_then(|(t, c)| Some((t.group_id()?.to_string(), c.id.clone())));
+        self.channel_files = match (files, ids) {
+            (true, Some((group, channel))) => Some(cx.new(|cx| FilesView::new(backend, group, channel, cx))),
+            _ => None,
+        };
+        let body = self.channel_files.clone().map(gpui::AnyView::from);
+        view.update(cx, |v, cx| v.set_body(body, cx));
+        cx.notify();
+    }
+
+    fn show_info(&mut self, subject: Option<InfoSubject>, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        self.info_panel = subject.map(|subject| {
+            let panel = cx.new(|cx| InfoPanel::new(backend, subject, cx));
+            cx.subscribe(&panel, |shell, _, _: &CloseInfo, cx| shell.show_info(None, cx)).detach();
+            panel
+        });
+        cx.notify();
+    }
+
+    /// Opens or closes the open channel's info (the header's ⓘ).
+    fn toggle_channel_info(&mut self, cx: &mut Context<Self>) {
+        let Some(conv) = self.conversation.as_ref().map(|v| v.read(cx).conv().to_string()) else { return };
+        if self.info_panel.as_ref().is_some_and(|p| p.read(cx).is_about(&conv)) {
+            return self.show_info(None, cx);
+        }
+        let subject = self.data.as_ref().and_then(|d| d.sidebar.channel(&conv)).map(|(team, channel)| InfoSubject::Channel { team: team.clone(), channel_id: channel.id.clone() });
+        self.show_info(subject, cx);
+    }
+
+    fn show_team_info(&mut self, team_id: &str, cx: &mut Context<Self>) {
+        let Some(team) = self.data.as_ref().and_then(|d| d.sidebar.teams.iter().find(|t| t.id == team_id)).cloned() else { return };
+        // The panel sits beside a conversation: open the team's General channel if none is.
+        self.join_page = None;
+        self.saved = None;
+        if self.conversation.is_none() {
+            self.open(team.id.clone(), team.display_name.clone().into(), cx);
+        }
+        self.show_info(Some(InfoSubject::Team(team)), cx);
+    }
+
+    fn open_join_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        let page = cx.new(|cx| JoinTeamsPage::new(backend, window, cx));
+        cx.subscribe(&page, |shell, _, _: &TeamJoined, cx| shell.sync(cx)).detach();
+        self.join_page = Some(page);
+        self.saved = None;
+        self.tab = Tab::Chat;
+        self.show_settings = false;
+        self.search = None;
+        cx.notify();
+    }
+
+    /// Teams' "Leave team" after a confirmation. Built from the official client's bundle; not run live.
+    fn confirm_leave_team(&mut self, team_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        let Some(team) = self.data.as_ref().and_then(|d| d.sidebar.teams.iter().find(|t| t.id == team_id)).cloned() else { return };
+        let Some(group) = team.group_id().map(str::to_string) else { return };
+        let detail = "You'll no longer have access to its channels, posts and files.";
+        let answer = window.prompt(PromptLevel::Warning, &format!("Leave the team \"{}\"?", team.display_name), Some(detail), &["Leave", "Cancel"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let (id, me) = (team.id.clone(), format!("8:orgid:{}", backend.me));
+            let result = backend.call(move |s| async move { teams_core::teams::leave(&s, &id, &group, &me).await }).await;
+            let _ = this.update(cx, |shell, cx| match result.map_err(|e| e.to_string()).and_then(|r| r) {
+                Ok(()) => {
+                    shell.notify_info(format!("You left {}.", team.display_name), cx);
+                    shell.sync(cx);
+                }
+                Err(e) => shell.notify_error(format!("Couldn't leave {}: {e}", team.display_name), cx),
+            });
+        })
+        .detach();
+    }
+
     fn toggle_team(&mut self, team: usize, cx: &mut Context<Self>) {
         let Some((id, _)) = self.team_view.get(team) else { return };
         if !self.expanded_teams.remove(id) {
@@ -2621,6 +2740,13 @@ impl Shell {
             cx.notify();
         })
         .detach();
+        if is_channel {
+            let (shell, conv) = (cx.entity().downgrade(), view.read(cx).conv().to_string());
+            view.update(cx, |v, _| v.set_header_extra(Some(Rc::new(move |_, cx| channel_header(&shell, &conv, cx)))));
+        }
+        self.channel_files = None;
+        self.info_panel = None;
+        self.join_page = None;
         self.conversation = Some(view);
         self.update_conversation_subtitle(cx);
         self.update_badge();
@@ -3082,6 +3208,13 @@ impl Shell {
                     move |shell, dragged: &DraggedRow, _, cx| shell.drop_row(dragged, drop_section.clone(), None, cx),
                 ))
             });
+        if key == chat_list::TEAMS_KEY {
+            let join = Button::new("join-team").ghost().xsmall().icon(IconName::Plus).tooltip("Join a team").on_click(cx.listener(|shell, _, window, cx| {
+                cx.stop_propagation();
+                shell.open_join_page(window, cx)
+            }));
+            return header.child(div().flex_1()).child(join).into_any_element();
+        }
         if !is_user_section {
             return header.into_any_element();
         }
@@ -3134,7 +3267,23 @@ impl Shell {
                     .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size_4())
                     .child(avatar)
                     .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(team.display_name.clone()))
-                    .on_click(cx.listener(move |shell, _, _, cx| shell.toggle_team(t, cx))),
+                    .on_click(cx.listener(move |shell, _, _, cx| shell.toggle_team(t, cx)))
+                    .context_menu({
+                        let (shell, id) = (cx.entity().downgrade(), team.id.clone());
+                        move |menu, _, _| {
+                            let (s1, s2, i1, i2) = (shell.clone(), shell.clone(), id.clone(), id.clone());
+                            menu.item(PopupMenuItem::new("Team info").icon(IconName::Info).on_click(move |_, _, cx| {
+                                if let Some(s) = s1.upgrade() {
+                                    s.update(cx, |s, cx| s.show_team_info(&i1, cx));
+                                }
+                            }))
+                            .item(PopupMenuItem::new("Leave team").icon(IconName::LogOut).on_click(move |_, window, cx| {
+                                if let Some(s) = s2.upgrade() {
+                                    s.update(cx, |s, cx| s.confirm_leave_team(&i2, window, cx));
+                                }
+                            }))
+                        }
+                    }),
             )
             .into_any_element()
     }
@@ -3163,7 +3312,9 @@ impl Shell {
             .when(unread && !is_selected, |d| d.bg(unread_tint(theme)))
             .when(is_selected, |d| d.bg(theme.list_active))
             .hover(|d| d.bg(theme.list_hover))
-            .child(div().flex_1().min_w_0().truncate().when(unread, |d| d.font_weight(FontWeight::BOLD)).child(channel.display_name.clone()))
+            .child(div().min_w_0().truncate().when(unread, |d| d.font_weight(FontWeight::BOLD)).child(channel.display_name.clone()))
+            .children(crate::team_pages::kind_icon(channel.kind()).map(|i| i.size_3().ml_1().flex_none().text_color(theme.muted_foreground)))
+            .child(div().flex_1())
             .when(unread, |d| d.child(unread_dot(theme)))
             .on_click(cx.listener({
                 let (id, title) = (id.clone(), title.clone());
@@ -3342,6 +3493,59 @@ impl Shell {
         )
     }
 
+}
+
+/// A channel's header extras, like Teams: the lock/shared icon, Posts and Files tabs, and
+/// Channel info at the right.
+/// Drawn inside the conversation's render, so it must not read the conversation view itself.
+fn channel_header(shell: &gpui::WeakEntity<Shell>, conv: &str, cx: &mut App) -> AnyElement {
+    let Some(entity) = shell.upgrade() else { return div().into_any_element() };
+    let s = entity.read(cx);
+    let kind = s.data.as_ref().and_then(|d| d.sidebar.channel(conv)).map(|(_, c)| c.kind());
+    let (files, info) = (s.channel_files.is_some(), s.info_panel.as_ref().is_some_and(|p| p.read(cx).is_about(conv)));
+    let theme = cx.theme();
+    let tab = |id: &'static str, label: &'static str, active: bool, files: bool| {
+        let shell = shell.clone();
+        div()
+            .id(id)
+            .h_full()
+            .px_2()
+            .flex()
+            .items_center()
+            .text_sm()
+            .cursor_pointer()
+            .border_b_2()
+            .border_color(if active { theme.primary } else { gpui::transparent_black() })
+            .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+            .when(!active, |d| d.text_color(theme.muted_foreground).hover(|d| d.text_color(theme.foreground)))
+            .child(label)
+            .on_click(move |_, _, cx| {
+                if let Some(s) = shell.upgrade() {
+                    s.update(cx, |s, cx| s.show_channel_files(files, cx));
+                }
+            })
+    };
+    let info_button = {
+        let shell = shell.clone();
+        Button::new("channel-info").ghost().small().icon(IconName::Info).tooltip("Channel info").selected(info).on_click(move |_, _, cx| {
+            if let Some(s) = shell.upgrade() {
+                s.update(cx, |s, cx| s.toggle_channel_info(cx));
+            }
+        })
+    };
+    div()
+        .flex_1()
+        .h_full()
+        .flex()
+        .items_center()
+        .gap_1()
+        .children(kind.and_then(crate::team_pages::kind_icon).map(|i| i.size_4().flex_none().text_color(theme.muted_foreground)))
+        .child(div().w_2())
+        .child(tab("channel-posts", "Posts", !files, false))
+        .child(tab("channel-files", "Files", files, true))
+        .child(div().flex_1())
+        .child(info_button)
+        .into_any_element()
 }
 
 fn chat_row(c: &Chat, data: &SidebarData, me: &str, favorite: bool) -> ChatRow {
@@ -3524,6 +3728,9 @@ impl Render for Shell {
         if matches!(self.state, State::Ready(_)) && !self.loaded {
             return render_splash(cx);
         }
+        if std::mem::take(&mut self.debug_join) {
+            self.open_join_page(window, cx);
+        }
         let search = matches!(self.state, State::Ready(_)).then(|| self.ensure_search_input(window, cx));
         let top_search = matches!(self.state, State::Ready(_)).then(|| self.ensure_top_search(window, cx));
         let search_page = self.search.is_some() && !self.show_settings;
@@ -3579,7 +3786,10 @@ impl Render for Shell {
                 .when_some(saved_page.clone(), |d, v| d.child(div().flex_1().min_w_0().h_full().child(v)))
                 .when_some(calendar.clone().filter(|_| !search_page), |d, c| d.child(div().flex_1().min_w_0().h_full().child(c)))
                 .when_some(calls.clone().filter(|_| !search_page), |d, c| d.child(div().flex_1().min_w_0().h_full().child(c)))
-                .when(!self.show_settings && calendar.is_none() && calls.is_none() && !search_page && saved_page.is_none(), |d| d.child(div().flex_1().min_w_0().h_full().children(self.conversation.clone()).when(
+                .when(!self.show_settings && calendar.is_none() && calls.is_none() && !search_page && saved_page.is_none() && self.join_page.is_some(), |d| {
+                    d.child(div().flex_1().min_w_0().h_full().children(self.join_page.clone()))
+                })
+                .when(!self.show_settings && calendar.is_none() && calls.is_none() && !search_page && saved_page.is_none() && self.join_page.is_none(), |d| d.child(div().flex_1().min_w_0().h_full().flex().child(div().flex_1().min_w_0().h_full().children(self.conversation.clone())).children(self.info_panel.clone()).when(
                     self.conversation.is_none(),
                     |d| {
                         d.flex()

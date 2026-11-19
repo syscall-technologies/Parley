@@ -22,6 +22,7 @@ mod links;
 mod shell;
 mod stats;
 mod theme;
+mod team_pages;
 mod tray;
 mod video_stage;
 mod video_tile;

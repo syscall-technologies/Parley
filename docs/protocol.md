@@ -293,6 +293,20 @@ Shapes from the web client's code (`saveMessage`, `postForwardMessage`, `createC
   - `GET` returning `{}` means the defaults: Off / false / BannerAndFeed.
 - Chat "Manage notifications" produced no NSS call in the capture; chats use the `alerts` (mute) property.
 
+## Teams and channels (2026-11-19)
+- Sidebar (CSA `teams[]`): `accessType` (1 private, 3 public), `memberRoleString` (`admin` = owner, `user`), `membershipSummary.totalMemberCount`. Per channel: `channelType` 0 standard, 1 private; a **shared** channel also came as `channelType: 1` with `isShared: true` (live), so `isShared` wins. `isMember` false means hidden by the user for a standard channel, and not a member for a private or shared one; General is always shown. Graph `membershipType` says `unknownFutureValue` for the shared one on v1.0.
+- Channel files (Graph, the FOCI Graph token; verified live, read-only):
+  - `GET https://graph.microsoft.com/v1.0/teams/{groupId}/channels/{channelId}/filesFolder`: the channel's root `driveItem` (`parentReference.driveId`, `webUrl`). Private and shared channels have their own SharePoint site.
+  - `GET /v1.0/drives/{driveId}/items/{itemId}/children?$select=…&$top=200`, paged by `@odata.nextLink`. `lastModifiedBy.user.displayName`, else `.application.displayName`.
+  - `GET /v1.0/drives/{driveId}/items/{itemId}/content`: 302 to a pre-authenticated SharePoint URL (the bearer isn't forwarded). Download not run live (it would only be a GET; untested).
+- Channel and team members: `GET /v1.0/teams/{groupId}/channels/{channelId}/members` (`displayName`, `userId`, `roles` `owner`/`guest`). A team's are its General channel's. Verified live.
+- Join a team (middle tier, `{middleTier}/beta/...`, Bearer skype-audience token + `x-skypetoken`; taken from the official client's bundle, **not** in the HARs):
+  - `GET /beta/teams/suggested?accessType=All&enableFallback=true` → `{"value":[{groupId, displayName, description, accessType: "Public"|"Private", membersCount, relevantMembers}]}`. Verified live.
+  - `GET /beta/teams/find?keywords={q}&accessType=All&enableKeywordSearch=false&top=100&skipToken=` → same cards without `membersCount`. Verified live.
+  - `POST /beta/teams/joinRequest/{groupId}` (no body): joins a public team, asks to join a private one. **Not run live.**
+  - `POST /beta/teams/joinByCode?restrictJoinToPublicTeam=false`, body the code as a JSON string → `{skypeThreadId, siteInfo, isTeamOwnerApprovalRequired}`. **Not run live.**
+- Leave team: `PUT /beta/teams/{teamThreadId}/members`, body `{"userMri":"8:orgid:{me}","updateType":"DemotedAndLeft","groupId":"{groupId}"}`. From the bundle; **not run live**.
+
 ## Search tabs (Substrate)
 - The suggestions dropdown uses `POST /search/api/v1/suggestions` (scenario `powerbar`), with EntityRequests for People, File, Chat, Team, Channel, Text, Message, Event and App.
 - Each results tab is `POST /searchservice/api/v2/query`, scenario `powerbar`, with the `QueryType` dimension set to All / Messages / Files / People / TeamsAndChannels / GroupChats / Meetings / Images:

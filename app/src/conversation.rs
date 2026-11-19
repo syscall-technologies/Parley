@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Local};
 use gpui::{
-    Anchor, AnyElement, App, Context, ElementId, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, ListAlignment,
+    Anchor, AnyElement, AnyView, App, Context, ElementId, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, ListAlignment,
     ListOffset, ListState, SharedString, Hsla, WeakEntity, Window, div, img, list, prelude::*, px, relative, rems, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants};
@@ -185,6 +185,10 @@ pub struct ConversationView {
     avatar: Option<Rc<dyn Fn(&Window) -> AnyElement>>,
     /// Meeting chats: the header's Join.
     join: Option<MeetingJoin>,
+    /// Channels: the Posts/Files tabs and the info button, drawn by the shell.
+    header_extra: Option<Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>>,
+    /// Shown instead of the messages and the compose box (a channel's Files tab).
+    body: Option<AnyView>,
     /// Header chat management (rename, people, "…"), set by the shell.
     manage: Option<Entity<crate::chat_manage::ChatManage>>,
     /// The pointer is over that Join (gpui's hover state, for `call::join_activation`). Kept here
@@ -278,6 +282,8 @@ impl ConversationView {
             subtitle: None,
             avatar: None,
             join: None,
+            header_extra: None,
+            body: None,
             manage: None,
             join_hovered: false,
             last_read: None,
@@ -427,6 +433,15 @@ impl ConversationView {
 
     pub fn set_join(&mut self, join: Option<MeetingJoin>) {
         self.join = join;
+    }
+
+    pub fn set_header_extra(&mut self, extra: Option<Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>>) {
+        self.header_extra = extra;
+    }
+
+    pub fn set_body(&mut self, body: Option<AnyView>, cx: &mut Context<Self>) {
+        self.body = body;
+        cx.notify();
     }
 
     pub fn set_manage(&mut self, manage: Entity<crate::chat_manage::ChatManage>) {
@@ -2315,6 +2330,7 @@ impl Render for ConversationView {
             self.list.reset(self.rows.len());
         }
         let profile_card = self.render_profile_card(cx);
+        let header_extra = self.header_extra.clone().map(|f| f(window, cx));
         let manage = self.manage.clone();
         let title = match &manage {
             Some(m) => m.update(cx, |m, cx| m.render_title(self.title.clone(), cx)),
@@ -2339,6 +2355,7 @@ impl Render for ConversationView {
             .children(self.typing.as_ref().map(|(t, _)| {
                 div().text_xs().italic().text_color(theme.muted_foreground).child(t.clone())
             }))
+            .children(header_extra)
             .children(self.join.clone().map(|join| {
                 // Teams' purple Join with a camera icon, at the right of a meeting chat's header.
                 let button = Button::new("conv-join").primary().small().icon(Icon::empty().path("icons/video.svg")).label("Join");
@@ -2391,9 +2408,10 @@ impl Render for ConversationView {
             .children(error)
             .children(notice)
             .children(seeking)
-            .children(self.render_pinned_bar(cx))
-            .child(list(self.list.clone(), cx.processor(Self::render_row)).flex_1().pb_4())
-            .child(composer)
+            .when_some(self.body.clone(), |d, body| d.child(div().flex_1().min_h_0().child(body)))
+            .when(self.body.is_none(), |d| {
+                d.children(self.render_pinned_bar(cx)).child(list(self.list.clone(), cx.processor(Self::render_row)).flex_1().pb_4()).child(composer)
+            })
             .children(profile_card)
             .children(people)
             .children(self.render_viewer(cx))

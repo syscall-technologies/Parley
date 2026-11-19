@@ -567,6 +567,28 @@ impl Backend {
         })
     }
 
+    /// Runs a teams-core call on the runtime (team pages: files, members, join/leave).
+    pub fn call<T, F>(&self, f: impl FnOnce(Arc<Session>) -> F) -> JoinHandle<Result<T>>
+    where
+        F: Future<Output = teams_core::Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let fut = f(self.session.clone());
+        self.spawn(async move { fut.await.map_err(|e| e.to_string()) })
+    }
+
+    /// Downloads a channel file to ~/Downloads as `name`, or `name (1)`… if taken.
+    pub fn save_drive_item(&self, drive: String, item: String, name: String) -> JoinHandle<Result<std::path::PathBuf>> {
+        let session = self.session.clone();
+        self.spawn(async move {
+            let bytes = teams_core::teams::download(&session, &drive, &item).await.map_err(|e| e.to_string())?;
+            let dir = dirs::download_dir().ok_or("no Downloads folder")?;
+            let path = (0..).map(|n| dir.join(numbered_name(&name, n))).find(|p| !p.exists()).expect("unbounded range");
+            write_quarantined(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(path)
+        })
+    }
+
     /// Marks a chat unread from its newest cached message (or clears the unread bookmark).
     pub fn set_unread(&self, conv: String, unread: bool) -> JoinHandle<Result<()>> {
         let (session, store) = (self.session.clone(), self.store.clone());
