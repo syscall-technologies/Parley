@@ -124,6 +124,10 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-19: "Rough Agenda" yellow highlight: not a rendering bug
+- The yellow behind "Rough Agenda" in the meeting-chat screenshot came from the search-hit marking: the shot was opened with `PARLEY_DEBUG_OPEN=jump:Rough Agenda`, which opens the chat as a search result and marks the query (`search::mark_terms`, only reached from `open_message_hit`). A read-only GET of the message (chat service `/messages`) shows plain `<p>`/`<ul>` HTML, no span, mark or style; opened directly (`PARLEY_DEBUG_OPEN=<conv id>`) nothing is marked.
+- Test: the anonymised agenda renders without `<mark>`, `background` or `style=`. No behaviour change.
+
 ## 2026-11-19: app-wide size scale (text, spacing, icons, avatars)
 - **Audit:** every `px()`, text, icon and avatar size in `app/src` (call UI excluded) is in `target/tmp/shots-uiscale/audit.md`: five avatar sizes for one role (chat list and rail were 48 px), ~70 fixed `px()` lengths that ignored ⌘+/-, off-grid 5/6/10/14 px spacing, ad-hoc 10–24 px text.
 - **One scale** in `theme.rs`: `TEXT_BODY` (15), `AVATAR_SM/MD/LG` (24/32/40), `ICON_TOOLBAR` (20) with `toolbar_button`; text and spacing use gpui's rem steps (documented there). `avatar::sized` puts every avatar on it with two-letter initials (a custom `Size::Size` clipped them to one). Fixed lengths are now rems, so they zoom; spacing snapped to 4/8/12/16/24. Hairlines and radii stay px; `prejoin.rs` and `share_picker.rs` untouched (call flow).
