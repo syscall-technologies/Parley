@@ -99,7 +99,7 @@ These are listed in `plan.md` under "Deferred checks":
      3. ~~Message hover bar like Teams~~ (done 2026-11-02).
      4. ~~Emoji picker popover~~ (done 2026-11-02).
      5. ~~Emoji picker in the compose box~~ (done 2026-11-02).
-   - GIF and sticker pickers; formatting toolbar.
+   - ~~GIF and sticker pickers~~ (done 2026-11-19); formatting toolbar.
    - Pausing gpui's display link while idle.
 3. **Phase 2** (M8–M13): meeting recon captures, NGC signaling, media transport (ICE/SRTP), audio/video in, **screenshare out with ScreenCaptureKit + VideoToolbox (the original goal)**, then full meeting/calling parity.
 4. **Phase 3:** Linux (M14), then Windows (M15).
@@ -123,6 +123,15 @@ These are listed in `plan.md` under "Deferred checks":
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-19: composer extras: GIFs, stickers, @team/@channel/@tag/@Everyone, Translate
+- **Policy:** the tenant's messaging policy (`effectivePolicies`) is fetched once at start (`Backend::policy`); GIFs, stickers and Translate show only when it allows them.
+- **GIFs and stickers:** a sticker button next to Emoji opens a "GIFs | Stickers" popover (`app/src/gif_picker.rs`): "Search Giphy" with a 3-column grid (results for "hello" until you type, 350 ms debounce, "Powered by GIPHY"), and the 12 built-in sticker packs as chips. A pick sends at once, like Teams (into the thread being replied to, if any). Verified live: a GIF and a sticker sent to `48:notes` render, then both were deleted (`probe sendfun`).
+- **Group mentions:** `@` in a channel offers the team, its channels (this one first) and its tags (CSA `tagCards`), then people; in a group chat, Everyone. The mention payload (`mentionType` team/channel/tag/everyone with the right `mri`) matches real messages from the cache; **not verified live** (never posted outside `48:notes`). `Draft.mentions` now carries `chat::Mention`.
+- **Translate:** foreign-language messages from others (`languageStamp`) get Translate in the message menu; the translated text replaces the body with "Translated · See original" under it (toggle back). Chat route verified live in the UI (French 1:1, dark screenshot); the channel route is **not verified**. Always into English for now (`shortcut:` comment).
+- Dev aids: `PARLEY_DEBUG_COMPOSE=<text>` starts the composer with that text (e.g. `@` for the mention list); `PARLEY_DEBUG_SEND_DRY` now also suppresses typing notifications.
+- Screenshots (private instance, light and dark): `target/tmp/shots-composextra/` (`gifpicker-light`, `stickers-dark`, `notes-light/-dark`, `mention-channel-light`, `mention-group-dark`, `translate-menu-light`, `translated-dark`).
+- Tests: policy, GIF and translation parsing, sticker URLs and HTML, language stamp, tag cards, group mentions. `cargo test --workspace` and `cargo build -p parley` pass with no warnings.
 
 ## 2026-11-19: channels: private/shared icons, Files tab, channel and team info, Join a team, Leave team
 

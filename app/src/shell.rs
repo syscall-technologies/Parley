@@ -2705,6 +2705,7 @@ impl Shell {
         self.show_settings = false;
         self.saved = None;
         let members = self.members(&conv);
+        let (groups, team) = self.data.as_ref().map(|d| crate::composer::group_mentions(&d.sidebar, &conv)).unwrap_or_default();
         let (active, is_channel) = (self.window_active, self.is_channel(&conv));
         let join_url = self.data.as_ref().and_then(|d| d.sidebar.chats.iter().find(|c| c.id == conv)).and_then(|c| {
             c.meeting_information.as_ref().and_then(|m| m.meeting_join_url.clone())
@@ -2717,6 +2718,7 @@ impl Shell {
         let view = cx.new(|cx| {
             let mut view = ConversationView::new(backend, conv, title, members, is_channel, active, cx);
             view.set_join(join);
+            view.set_groups(groups, team);
             view.set_manage(manage);
             view
         });

@@ -13,6 +13,7 @@ pub mod csa;
 mod de;
 pub mod emoji;
 pub mod error;
+pub mod funstuff;
 pub mod migrate;
 pub mod mt;
 pub mod notifications;

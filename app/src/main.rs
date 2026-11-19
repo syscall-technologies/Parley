@@ -9,6 +9,7 @@ mod chat_manage;
 mod composer;
 mod emoji_picker;
 mod forward;
+mod gif_picker;
 mod platform;
 mod prejoin;
 mod saved;

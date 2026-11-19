@@ -61,7 +61,7 @@ use std::time::Instant;
 use teams_core::auth::{self, Pkce, Redirect};
 use teams_core::session::{Session, http_client};
 use teams_core::csa::Chat;
-use teams_core::{Error, Result};
+use teams_core::{Error, Result, funstuff};
 use teams_store::{Store, sync};
 
 fn main() {
@@ -270,6 +270,34 @@ fn main() {
         Some("history") if args.len() >= 2 => rt.block_on(history(&args[1], args.get(2).is_some_and(|a| a == "--older"))),
         Some("profile") => rt.block_on(profiles(&args[1..])),
         Some("get") if args.len() == 3 => rt.block_on(raw_get(&args[1], &args[2])),
+        Some("policy") => rt.block_on(async { Ok(println!("{:?}", funstuff::policy(&Session::restore(http_client())?).await?)) }),
+        Some("gifs") if args.len() == 2 => rt.block_on(async {
+            for g in funstuff::search_gifs(&Session::restore(http_client())?, &args[1], "g").await? {
+                println!("{}x{} {} {}", g.width, g.height, g.title, g.url);
+            }
+            Ok(())
+        }),
+        // sendfun gif <query> | sticker <id>: posts the first GIF found, or a sticker, into 48:notes only.
+        Some("sendfun") if args.len() == 3 => rt.block_on(async {
+            let session = Session::restore(http_client())?;
+            let html = match args[1].as_str() {
+                "gif" => {
+                    let gifs = funstuff::search_gifs(&session, &args[2], "g").await?;
+                    funstuff::gif_html(gifs.first().ok_or(Error::Other("no GIF found".into()))?)
+                }
+                _ => funstuff::stickers().into_iter().find(|s| s.id == args[2]).ok_or(Error::Other("no such sticker".into()))?.html(),
+            };
+            let id = teams_core::chat::send(&session, "48:notes", &teams_core::chat::Outgoing { html, ..Default::default() }).await?;
+            Ok(println!("sent, id {id}"))
+        }),
+        // translate <conv> <message id> [<team id> <post id>]: chat route, or the channel route with both.
+        Some("translate") if args.len() == 3 || args.len() == 5 => rt.block_on(async {
+            let place = match args.get(3) {
+                Some(team) => funstuff::Place::Channel { team_id: team, channel_id: &args[1], root: &args[4] },
+                None => funstuff::Place::Chat { conversation_id: &args[1] },
+            };
+            Ok(println!("{:?}", funstuff::translate(&Session::restore(http_client())?, place, &args[2], "en").await?))
+        }),
         _ => {
             eprintln!("usage: probe login [--device] | whoami | logout | gtms | get | profile | sync | chats [n] | history <n|id> [--older]");
             std::process::exit(2);

@@ -19,6 +19,7 @@ use gpui_component::{ActiveTheme, Icon, IconName, Sizable};
 use gpui_kit_assets::IconName as Lucide;
 use teams_core::cards::{self, Card};
 use teams_core::chat::{self, Horizon, Message, QUICK_REACTIONS, Reaction, reaction_emoji};
+use teams_core::funstuff;
 use teams_core::mt::Profile;
 use teams_core::richtext::{self, Block, Display, ImagePreview};
 
@@ -138,11 +139,24 @@ struct CardPart {
 /// Parsed message bodies by message id, so rebuilding rows after a push doesn't
 /// re-parse the whole window: (version, content, display, image attachments, cards).
 #[derive(Default)]
-/// Also holds the chat members' names (MRI, name) for system events.
-struct Displays(HashMap<String, (Option<String>, String, Display, Vec<ImagePreview>, Arc<[Card]>)>, Vec<(String, String)>);
+/// Also holds the chat members' names (MRI, name) for system events, and the translations
+/// being shown (message id → translated HTML).
+struct Displays(
+    HashMap<String, (Option<String>, String, Display, Vec<ImagePreview>, Arc<[Card]>)>,
+    Vec<(String, String)>,
+    HashMap<String, String>,
+);
 
 impl Displays {
     fn get(&mut self, m: &Message) -> (Display, Vec<ImagePreview>, Arc<[Card]>) {
+        let translated;
+        let m = match self.2.get(&m.id) {
+            Some(html) => {
+                translated = Message { content: html.clone(), ..m.clone() };
+                &translated
+            }
+            None => m,
+        };
         if let Some((version, content, display, images, cards)) = self.0.get(&m.id)
             && *version == m.version
             && *content == m.content
@@ -185,6 +199,9 @@ pub struct ConversationView {
     avatar: Option<Rc<dyn Fn(&Window) -> AnyElement>>,
     /// Meeting chats: the header's Join.
     join: Option<MeetingJoin>,
+    /// The channel's team id (tags and translation), and the group mentions offered.
+    team: Option<String>,
+    groups: Vec<chat::Mention>,
     /// Channels: the Posts/Files tabs and the info button, drawn by the shell.
     header_extra: Option<Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>>,
     /// Shown instead of the messages and the compose box (a channel's Files tab).
@@ -271,7 +288,7 @@ impl ConversationView {
             members: members.clone(),
             messages: Vec::new(),
             rows: Vec::new(),
-            displays: Displays(HashMap::new(), members),
+            displays: Displays(HashMap::new(), members, HashMap::new()),
             list,
             limit: VISIBLE_MESSAGES,
             loading_older: false,
@@ -282,6 +299,8 @@ impl ConversationView {
             subtitle: None,
             avatar: None,
             join: None,
+            team: None,
+            groups: Vec::new(),
             header_extra: None,
             body: None,
             manage: None,
@@ -433,6 +452,35 @@ impl ConversationView {
 
     pub fn set_join(&mut self, join: Option<MeetingJoin>) {
         self.join = join;
+    }
+
+    pub fn set_groups(&mut self, groups: Vec<chat::Mention>, team: Option<String>) {
+        (self.groups, self.team) = (groups, team);
+    }
+
+    /// Shows a message translated (Teams' Translate), or its original again.
+    fn toggle_translation(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.displays.2.remove(id).is_some() {
+            self.set_messages(self.messages.clone());
+            cx.notify();
+            return;
+        }
+        let Some(m) = self.message(id) else { return };
+        let root = m.thread_root().unwrap_or(&m.id).to_string();
+        let task = self.backend.translate(self.conv.clone(), m.id.clone(), root, self.team.clone());
+        let id = id.to_string();
+        cx.spawn(async move |view, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            _ = view.update(cx, |view, cx| match result {
+                Ok(html) => {
+                    view.displays.2.insert(id, html);
+                    view.set_messages(view.messages.clone());
+                    cx.notify();
+                }
+                Err(e) => log::warn!("translate {id}: {e}"),
+            });
+        })
+        .detach();
     }
 
     pub fn set_header_extra(&mut self, extra: Option<Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>>) {
@@ -918,7 +966,12 @@ impl ConversationView {
         let members = self.mention_candidates();
         let placeholder = if self.is_channel { "Start a post" } else { "Type a message" };
         let (backend, conv) = (self.backend.clone(), self.conv.clone());
-        let composer = cx.new(|cx| Composer::new(backend, conv, members, placeholder, window, cx));
+        let (groups, team) = (self.groups.clone(), self.team.clone());
+        let composer = cx.new(|cx| {
+            let mut c = Composer::new(backend, conv, members, placeholder, window, cx);
+            c.set_groups(groups, team, cx);
+            c
+        });
         cx.subscribe(&composer, |view, _, _: &Sent, cx| view.reload(cx)).detach();
         self.composer = Some(composer.clone());
         composer
@@ -1013,11 +1066,20 @@ impl ConversationView {
         let Some(message) = self.messages.get(row.msg) else { return div().into_any_element() };
         let id: SharedString = message.id.clone().into();
         let (view, mine, can_act) = (cx.entity().downgrade(), row.mine, !deleted && !matches!(row.display, Display::Notice(_)));
+        let translated = self.displays.2.contains_key(&message.id);
+        let translate = if translated {
+            Some("See original")
+        } else if !mine && self.backend.policy().translation && funstuff::foreign_language(&message.properties, "en").is_some() {
+            Some("Translate")
+        } else {
+            None
+        };
         let state = MenuState {
             mine,
             chat: !self.is_channel,
             saved: message.is_saved(&self.backend.me),
             pinned: self.pinned.iter().any(|p| p.id == message.id),
+            translate,
         };
         // A card message's content is only "Card - access it on …": copy the card's text.
         let plain = match row.app_cards.first() {
@@ -1176,6 +1238,25 @@ impl ConversationView {
             .when(teams, |d| d.w_full().py(px(1.)))
             .children(edited)
             .child(body)
+            .when(translated, |d| {
+                let id = message.id.clone();
+                d.child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Translated ·")
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("original-{id}")))
+                                .text_color(theme.primary)
+                                .cursor_pointer()
+                                .child("See original")
+                                .on_click(cx.listener(move |v, _, _, cx| v.toggle_translation(&id, cx))),
+                        ),
+                )
+            })
             .children(thumbnails)
             .children(crate::cards::render(&message.id, &row.app_cards, &self.backend.images(), cx))
             .children(toolbar);
@@ -1920,6 +2001,8 @@ struct MenuState {
     chat: bool,
     saved: bool,
     pinned: bool,
+    /// "Translate" or "See original", when offered.
+    translate: Option<&'static str>,
 }
 
 /// A message's actions: the right-click menu, also behind "…" on the hover bar.
@@ -1943,7 +2026,11 @@ fn message_menu(
             .item(item("Reply", |v, m, w, cx| v.quote_or_reply(m, w, cx)))
             .item(PopupMenuItem::new("Copy text").on_click(move |_, _, cx| {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()))
-            }))
+            }));
+        if let Some(label) = state.translate {
+            menu = menu.item(item(label, |v, m, _, cx| v.toggle_translation(m, cx)));
+        }
+        menu = menu
             .separator()
             .item(item(if state.saved { "Unsave this message" } else { "Save this message" }, |v, m, _, cx| v.toggle_saved(m, cx)))
             .item(item("Forward", |v, m, _, cx| v.forward(m, cx)));
