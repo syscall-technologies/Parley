@@ -108,7 +108,7 @@ These are listed in `plan.md` under "Deferred checks":
 - `crates/teams-core`: protocol client, no UI.
   - Auth: `auth`, `authz`, `session`, `secret`; `migrate` (one-time move from the msteams-rework Keychain item and folders, 2026-11-05).
   - Chat data: `chat`, `csa`, `mt`, `ams`, `richtext`, `activity`, `calls`.
-  - Other services: `calendar`, `presence`, `notifications` (NSS), `search` (Substrate), `trouter`.
+  - Other services: `calendar`, `presence`, `notifications` (NSS), `search` (Substrate), `teams` (channel files and members via Graph, join/leave), `trouter`.
   - Calls: `calling` (M9 signaling: Meet now, join, test call, mute, leave, MS-SDP offer, calling Trouter callbacks).
 - `crates/teams-media`: call media (M10): str0m ICE + DTLS-SRTP on its own thread (`Media`), the MP's MS-SDP answer parser (`msdp`); M11 audio: `opus`, `jitter`, `audio` (cpal devices, pipeline, RNNoise), `vpio` (macOS Voice Processing IO for echo cancellation).
 - `crates/teams-store`: SQLite cache (sidebar, messages, profiles, cursors, kv) and sync.
@@ -116,12 +116,26 @@ These are listed in `plan.md` under "Deferred checks":
 - `app/`: the gpui desktop app (package and binary `parley`, bundle `Parley.app`, id `rs.parley.app`).
   - Window: `shell` (main window), `chat_list` (list builder), `conversation`, `composer`, `calendar`, `calls`, `prejoin` (pre-join screen), `call` (in-call screen).
   - Search, settings and look: `search`, `settings`, `theme`, `avatar`, `links`.
+  - Teams pages: `team_pages` (channel Files tab, channel/team info, Join a team).
   - Infrastructure: `backend` (tokio bridge, caches), `platform` (dock badge, idle time), `tray` (menu bar icon), `stats`.
 - `tools/probe`: CLI for protocol work.
 - `docs/protocol.md`: every endpoint we use, as observed and verified.
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-19: channels: private/shared icons, Files tab, channel and team info, Join a team, Leave team
+
+- Teams tree: a lock after private channels, a people icon after shared ones (also in the channel header). Channels with `isMember: false` are left out like Teams (hidden standard channels; private/shared ones we're not in); General always shows. `csa::Channel::kind`, `is_shown`.
+- Channel header: Posts and Files tabs and a Channel info (ⓘ) button. Files (`app/src/team_pages.rs` `FilesView`): the channel's SharePoint folder through Graph, folders first, Name / Modified / Modified By, breadcrumb, folders open in place, files open in the browser (only `is_safe_link` URLs), a Download button saves to ~/Downloads (quarantined, `name (1)` if taken), "Open in SharePoint".
+- Info panel (right side, read-only): channel info (name, kind, team, description, our notification settings from NSS, members with Owner/Guest); team info from the team's right-click menu (public/private, our role, description, channels with hidden ones marked, members, total count).
+- Join a team: "+" on the "Teams and channels" header opens a page of suggested teams with search and a "Join a team with a code" card. Leave team: team right-click, with a confirmation, then a resync.
+- Fix found while testing: the channel header read the conversation view during its own render (gpui panic on opening any channel); it now gets the conversation id.
+- Dev aids: `PARLEY_DEBUG_OPEN=files:<channel id> | info:<channel id> | teaminfo:<team id> | tab:join | expand:<team name part>` (the last also sets the Channels filter and scrolls to the Teams section).
+- Verified live (read-only, private debug instance, `target/tmp/shots-channels/{tree,files,channel-info,team-info,join}-{light,dark}.png`): the tree icons and membership, a shared channel's Files tab, channel info with 4 members and its notification settings, team info (68 members), the suggested teams. See protocol.md "Teams and channels".
+- **Not verified live** (writes others would see): join a public team, request to join a private one, join by code, leave team. Their requests come from the official client's bundle, not the HARs; the leave body has a unit test. The file download was not run (a GET, but untested). Not done: team/channel settings editing, channel tabs other than Posts/Files, Teams' file actions beyond open and download.
+- Known limit: the cached sidebar written by older builds lacks `accessType` and `membershipSummary` until the first sync, and the info panel keeps the team it was opened with; team info opened that early says "Team" and counts the listed members (43 for ER Clubs vs 68 in the summary). Reopening after the sync is right.
+- Tests: `channel_kinds_and_hidden_channels`, `files_sorted_folders_first_with_modified_by`, `members_owners_first`, `team_cards_from_suggested_and_find`, `leave_is_a_membership_update`, `modified_dates_like_teams`, `notification_lines`.
 
 ## 2026-11-19: message text no longer lost, spacing like Teams, "Edited" in the header, video tiles
 

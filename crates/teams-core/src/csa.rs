@@ -122,6 +122,25 @@ pub struct Team {
     pub is_favorite: bool,
     #[serde(deserialize_with = "crate::de::null_default")]
     pub channels: Vec<Channel>,
+    /// 1 private, 3 public (Teams' `TeamAccessType` order: None, Private, Secret, Public…).
+    pub access_type: Option<i64>,
+    /// `admin` (an owner) or `user`.
+    pub member_role_string: Option<String>,
+    pub membership_summary: Option<MembershipSummary>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MembershipSummary {
+    pub total_member_count: Option<u64>,
+}
+
+/// Standard, private (lock icon) or shared (shared icon) channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelKind {
+    Standard,
+    Private,
+    Shared,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -143,8 +162,29 @@ pub struct Channel {
     pub is_archived: bool,
     #[serde(deserialize_with = "crate::de::null_default")]
     pub is_member: bool,
+    /// 0 standard, 1 private; shared channels came with 1 and `isShared` (live, 2026-11-19).
     pub channel_type: Option<i64>,
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub is_shared: bool,
+    pub description: Option<String>,
     pub last_message: Option<LastMessage>,
+}
+
+impl Channel {
+    pub fn kind(&self) -> ChannelKind {
+        match self.channel_type {
+            _ if self.is_shared => ChannelKind::Shared,
+            Some(1) => ChannelKind::Private,
+            Some(2) => ChannelKind::Shared,
+            _ => ChannelKind::Standard,
+        }
+    }
+
+    /// Shown in the Teams tree: `isMember` is false for channels the user hid (Teams' "Hide"),
+    /// and General can't be hidden.
+    pub fn is_shown(&self) -> bool {
+        !self.is_archived && (self.is_member || self.is_general)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -284,6 +324,27 @@ mod tests {
         assert_eq!(fav, ["streamofnotes", "topic"]);
         assert_eq!(sb.channel("19:c@thread.tacv2").unwrap().1.display_name, "Ops");
         assert_eq!(sb.channel("19:team@thread.tacv2").unwrap().1.display_name, "General");
+    }
+
+    /// Live shapes (2026-11-19), trimmed.
+    #[test]
+    fn channel_kinds_and_hidden_channels() {
+        let sb: Sidebar = serde_json::from_str(
+            r#"{"teams":[{"id":"19:t","displayName":"T","accessType":3,"memberRoleString":"user",
+                "membershipSummary":{"adminRoleCount":4,"totalMemberCount":68},"channels":[
+                {"id":"19:t","displayName":"General","isGeneral":true,"channelType":0,"isShared":false,"isMember":false},
+                {"id":"19:p","displayName":"DevOps Positions","channelType":1,"isShared":false,"threadSubType":"PrivateChannel","isMember":true},
+                {"id":"19:s","displayName":"Sports Club","channelType":1,"isShared":true,"threadSubType":"","isMember":true},
+                {"id":"19:h","displayName":"Strong Viking Run","channelType":0,"isShared":false,"isMember":false},
+                {"id":"19:a","displayName":"Old","channelType":0,"isMember":true,"isArchived":true}]}]}"#,
+        )
+        .unwrap();
+        let t = &sb.teams[0];
+        let kinds: Vec<_> = t.channels.iter().map(Channel::kind).collect();
+        assert_eq!(kinds[..3], [ChannelKind::Standard, ChannelKind::Private, ChannelKind::Shared]);
+        let shown: Vec<_> = t.channels.iter().filter(|c| c.is_shown()).map(|c| c.display_name.as_str()).collect();
+        assert_eq!(shown, ["General", "DevOps Positions", "Sports Club"]);
+        assert_eq!(t.membership_summary.as_ref().and_then(|m| m.total_member_count), Some(68));
     }
 
     #[test]
