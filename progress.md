@@ -123,6 +123,18 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-19: thread summary like Teams, dates in opened threads, numbered lists, card previews
+
+- Collapsed channel threads: Teams' "Open N replies from X, Y" link (names once each, at most three, then "and N others") over the latest reply only (it showed two under "Show N earlier replies"), and Teams' "Reply in thread" footer with our avatar (was "↩ Reply"). Matches `teams-thread-dark-2.png`. Test `thread_summary_names_repliers`.
+- Opened threads: a date divider inside the card where a reply starts a new day; the header under it shows only the time. Collapsed threads have none. Test `opened_threads_have_day_dividers`.
+- Numbered lists split for their inline code keep their numbers: `Block::Numbered` items, the app draws the number in a hanging column (honours `<ol start>`). The `shortcut:` in `split_list` is gone. Found live: Teams puts `\r\n` before `<ol>`/`<ul>`, so `split_list` never saw the list and it stayed whole, where the HTML view drew items with inline code as empty grey bars (DevOps Chat, Marius 05/11 "Shell CCTV pilot": bullets 1 and list items 1–2 were blank). Now trimmed. Test `split_numbered_list_keeps_its_numbers` (with that live shape, anonymised).
+- Selection across split pieces: works with no change. gpui-component's `Root` gives the whole window one text-selection scope, so one drag selects across the paragraph, bullet and numbered views of a message (`selection-across-views-light.png`). This corrects the earlier note "across pieces it doesn't". Not checked: the copied text (the drawn list numbers aren't selectable, so a copy has no "1." markers).
+- Chat list preview of an Adaptive Card message (Workflows posts: an empty `InputExtension` span in the body, the card in `properties.cards`): card title then summary, not blank. Test in `message_preview` (live shape, anonymised).
+- Code blocks: numeric HTML entities (`&#9532;`, `&#x2500;`) and more named ones are decoded (RouterOS box drawing came through as text). Test `code_block_entities_decoded`.
+- Dev aid: `PARLEY_DEBUG_CLICKS` gains `drag:x1,y1,x2,y2` and `scroll:x,y,dy`.
+- Verified (private debug instance, `target/tmp/shots-threadpolish/`): `summary-{light,dark}`, `dividers-{light,dark}`, `numbered-fixed-{light,dark}` (`numbered-before-fix-*` show the blank items), `selection-across-views-light`. Read-only; nothing was posted. No new endpoints.
+- Not verified: a card preview in the live chat list (unit test on the live shape only, no screenshot); the divider shots predate the time-only header under a divider.
+
 ## 2026-11-19: message text no longer lost, spacing like Teams, "Edited" in the header, video tiles
 
 - Boss: "the messages are not spaced correctly on parley compared to teams it does not make reading easy." Group chat, Tristan 12:19: the second paragraph ("**TL;DR** … `/tmp` …") drew as an empty grey bar, the two bullets below it were all bold, gaps were uneven and "Edited" floated between paragraphs and reactions.

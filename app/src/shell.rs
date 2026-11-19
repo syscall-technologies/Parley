@@ -616,7 +616,8 @@ impl Shell {
         // Dev aid for screenshots without Accessibility access: real input events through gpui,
         // e.g. `PARLEY_DEBUG_CLICKS="wait:12;move:400,300;right:400,300;key:escape"` (points from the
         // top-left of the content, under the 28 pt title bar; steps are 1.5 s apart after sign-in;
-        // `press:x,y` clicks without moving the pointer there first).
+        // `press:x,y` clicks without moving the pointer there first; `drag:x1,y1,x2,y2` selects text;
+        // `scroll:x,y,dy` scrolls by dy points, positive up).
         if let Ok(spec) = std::env::var("PARLEY_DEBUG_CLICKS") {
             let spec: &'static str = spec.leak(); // `Keystroke::parse` wants 'static; read once
             cx.spawn(async move |_, cx| {
@@ -640,6 +641,26 @@ impl Shell {
                             gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button: gpui::MouseButton::Left, position, click_count: 1, ..Default::default() }),
                             gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button: gpui::MouseButton::Left, position, click_count: 1, ..Default::default() }),
                         ],
+                        ("drag", _) => match arg.split(',').map(|v| v.parse().map(px)).collect::<Result<Vec<_>, _>>().as_deref() {
+                            Ok(&[x1, y1, x2, y2]) => {
+                                let (from, to, button) = (gpui::point(x1, y1), gpui::point(x2, y2), gpui::MouseButton::Left);
+                                vec![
+                                    gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position: from, ..Default::default() }),
+                                    gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button, position: from, click_count: 1, ..Default::default() }),
+                                    gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position: to, pressed_button: Some(button), ..Default::default() }),
+                                    gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button, position: to, click_count: 1, ..Default::default() }),
+                                ]
+                            }
+                            _ => Vec::new(),
+                        },
+                        ("scroll", _) => match arg.split(',').map(|v| v.parse().map(px)).collect::<Result<Vec<_>, _>>().as_deref() {
+                            Ok(&[x, y, dy]) => vec![gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                                position: gpui::point(x, y),
+                                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), dy)),
+                                ..Default::default()
+                            })],
+                            _ => Vec::new(),
+                        },
                         ("key", _) => gpui::Keystroke::parse(arg)
                             .map(|keystroke| vec![gpui::PlatformInput::KeyDown(gpui::KeyDownEvent { keystroke, is_held: false, prefer_character_input: false })])
                             .unwrap_or_default(),
@@ -3292,11 +3313,14 @@ fn chat_name(c: &Chat, data: &SidebarData, me: &str) -> String {
 }
 
 /// The chat list's one line for a message, as the conversation shows it: system events
-/// and recordings as their notice text, cards as their text.
+/// and recordings as their notice text, cards (a body with no text of its own, such as a
+/// Workflows post's empty `InputExtension` span) as their text: title, then summary.
 fn message_preview(m: &Message, name: &dyn Fn(&str) -> Option<String>) -> String {
     match richtext::display(m, name) {
-        Display::Html(html) if html.is_empty() => cards::cards(m).first().map(cards::plain_text).map(|t| preview(&t)).unwrap_or_default(),
-        Display::Html(html) => preview(&html),
+        Display::Html(html) => match preview(&html) {
+            text if text.is_empty() => cards::cards(m).first().map(cards::plain_text).map(|t| preview(&t)).unwrap_or_default(),
+            text => text,
+        },
         Display::Notice(text) => text,
         Display::Deleted => "This message has been deleted.".into(),
     }
@@ -3464,6 +3488,11 @@ mod tests {
         assert_eq!(message_preview(&m("ThreadActivity/AddMember", added), &names), "Ann Lee added Someone to the chat.");
         assert_eq!(message_preview(&m("RichText/Media_CallRecording", "<URIObject>x</URIObject>"), &names), "Meeting recording available");
         assert_eq!(message_preview(&m("RichText/Html", "<p>hi&nbsp;<b>there</b></p>"), &names), "hi there");
+        // A Workflows card in a chat (live shape, 2026-11-19): no text in the body, the card in `properties`.
+        let mut card = m("RichText/Html", r#"<span itemid="0d99" itemscope="" itemtype="http://schema.skype.com/InputExtension"><span itemprop="cardId"></span></span>"#);
+        let adaptive = r#"[{"contentType":"application/vnd.microsoft.card.adaptive","content":{"type":"AdaptiveCard","body":[{"type":"TextBlock","text":"Disk almost full"},{"type":"TextBlock","text":"worker-3 at 93 %"}]}}]"#;
+        card.properties = serde_json::json!({ "cards": adaptive });
+        assert_eq!(message_preview(&card, &names), "Disk almost full worker-3 at 93 %");
     }
 
     #[test]

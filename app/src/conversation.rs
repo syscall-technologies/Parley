@@ -108,12 +108,13 @@ struct Row {
     thread_reply: bool,
     /// Channel post (the first message of its thread card).
     thread_root: bool,
-    /// "Show N earlier replies" for a collapsed thread: (post id, hidden count).
-    expand: Option<(String, usize)>,
+    /// A collapsed thread's summary: (post id, "Open N replies from X, Y").
+    expand: Option<(String, String)>,
     /// Channels: this row's slice of its thread card. One row per message keeps the list's
     /// measured heights, splicing and jump-to-message per message; the card is drawn by edges.
     card: Option<CardPart>,
-    /// Chats: the date divider above this row ("Today", "Yesterday", "9 November") on a new day.
+    /// The date divider above this row ("Today", "Yesterday", "9 November") on a new day:
+    /// chats, and inside opened (expanded) channel threads.
     day: Option<SharedString>,
 }
 
@@ -153,7 +154,7 @@ impl Displays {
 }
 
 /// Collapsed threads show this many of their latest replies (like Teams).
-const VISIBLE_REPLIES: usize = 2;
+const VISIBLE_REPLIES: usize = 1;
 
 pub struct ConversationView {
     backend: Arc<Backend>,
@@ -789,7 +790,8 @@ impl ConversationView {
     }
 
     fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let day = self.rows.get(ix).and_then(|r| r.day.clone());
+        // Thread cards draw their dividers inside the card (`card_frame`).
+        let day = self.rows.get(ix).filter(|r| r.card.is_none()).and_then(|r| r.day.clone());
         let row = self.render_message_row(ix, window, cx);
         let Some(day) = day else { return row };
         let line = cx.theme().border;
@@ -815,19 +817,20 @@ impl ConversationView {
 
     fn render_message_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
-        if let Some((root, hidden)) = row.expand.clone() {
+        if let Some((root, label)) = row.expand.clone() {
             let card = row.card;
             let theme = cx.theme();
             let link = div()
-                .pl(px(CARD_PADDING + REPLY_INDENT))
-                .pt_2()
+                .px(px(CARD_PADDING))
+                .pt_3()
                 .child(
                     div()
                         .id(SharedString::from(format!("expand-{root}")))
-                        .text_xs()
+                        .text_sm()
                         .text_color(theme.primary)
                         .cursor_pointer()
-                        .child(format!("Show {hidden} earlier {}", if hidden == 1 { "reply" } else { "replies" }))
+                        .hover(|d| d.underline())
+                        .child(label)
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.expanded.insert(root.clone());
                             view.rebuild_rows();
@@ -836,7 +839,7 @@ impl ConversationView {
                         })),
                 )
                 .into_any_element();
-            return self.card_frame(link, card, None, cx);
+            return self.card_frame(link, card, None, None, cx);
         }
         let deleted = matches!(row.display, Display::Deleted);
         let receipt = if row.mine { self.render_receipt(row.msg, cx) } else { None };
@@ -898,7 +901,7 @@ impl ConversationView {
                     .text_color(theme.muted_foreground)
                     .child(format!("{text} · {}", row.time))
                     .into_any_element();
-                return self.card_frame(notice, card, None, cx);
+                return self.card_frame(notice, card, row.day.clone(), None, cx);
             }
             Display::Deleted => div()
                 .italic()
@@ -944,7 +947,7 @@ impl ConversationView {
                 // split views of it following on with no gap.
                 let mut prev_html = false;
                 let parts = richtext::blocks(&html).into_iter().enumerate().map(|(i, block)| {
-                    let html_block = matches!(block, Block::Html(_));
+                    let html_block = matches!(block, Block::Html(_) | Block::Numbered { .. });
                     let gap = if i > 0 && !(html_block && prev_html) { px(6.) } else { px(0.) };
                     prev_html = html_block;
                     let part = match block {
@@ -954,6 +957,22 @@ impl ConversationView {
                             render_quote(name, time_ms, text, cx)
                         }
                         Block::Code { language, lines } => render_code(format!("{id}-code-{i}"), language, lines, cx),
+                        // The number hangs in a column like the HTML view's own list markers.
+                        Block::Numbered { number, html } => div()
+                            .flex()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .min_w(rems(1.4))
+                                    .pr(rems(0.42))
+                                    .when(teams, |d| d.text_size(rems(TEAMS_TEXT_SIZE)))
+                                    .line_height(relative(1.43))
+                                    .text_right()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{number}.")),
+                            )
+                            .child(div().flex_1().min_w_0().child(text_view(format!("{id}-{i}"), html)))
+                            .into_any_element(),
                     };
                     div().pt(gap).child(part)
                 });
@@ -1164,31 +1183,49 @@ impl ConversationView {
                     .children(receipt.map(|r| div().flex().justify_end().child(r))),
             )
             .into_any_element();
-        self.card_frame(row_el, card, reply_to, cx)
+        let day = self.rows.get(ix).and_then(|r| r.day.clone());
+        self.card_frame(row_el, card, day, reply_to, cx)
     }
 
     /// Draws `content`'s slice of its thread card: sides always, top or bottom edge and
-    /// corners at the ends, a divider under the post, and the "Reply" footer at the bottom.
-    fn card_frame(&self, content: AnyElement, card: Option<CardPart>, reply_to: Option<SharedString>, cx: &mut Context<Self>) -> AnyElement {
+    /// corners at the ends, a divider under the post, a date divider on a new day (opened
+    /// threads), and Teams' "Reply in thread" footer (our avatar) at the bottom.
+    fn card_frame(
+        &self,
+        content: AnyElement,
+        card: Option<CardPart>,
+        day: Option<SharedString>,
+        reply_to: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(card) = card else { return content };
         let palette = theme::palette(cx);
-        let primary = cx.theme().primary;
+        let muted = cx.theme().muted_foreground;
         let radius = px(8.);
+        let day = day.map(|day| {
+            let rule = || div().flex_1().h(px(1.)).bg(palette.card_border);
+            div().px(px(CARD_PADDING)).pt_3().flex().items_center().gap_4().text_xs().text_color(muted).child(rule()).child(day).child(rule())
+        });
         let footer = reply_to.map(|id| {
             div()
+                .id(SharedString::from(format!("reply-{id}")))
                 .border_t_1()
                 .border_color(palette.card_border)
                 .px(px(CARD_PADDING))
-                .py_2()
+                .py_3()
+                .flex()
+                .items_center()
+                .gap_3()
+                .text_sm()
+                .text_color(muted)
+                .cursor_pointer()
+                .hover(|d| d.text_color(cx.theme().foreground))
                 .child(
-                    div()
-                        .id(SharedString::from(format!("reply-{id}")))
-                        .text_xs()
-                        .text_color(primary)
-                        .cursor_pointer()
-                        .child("↩ Reply")
-                        .on_click(cx.listener(move |view, _, window, cx| view.reply(&id, window, cx))),
+                    crate::avatar::person(&self.backend, Some(&format!("8:orgid:{}", self.backend.me)), &self.backend.my_name)
+                        .with_size(gpui_component::Size::Size(px(32.))),
                 )
+                .child("Reply in thread")
+                .on_click(cx.listener(move |view, _, window, cx| view.reply(&id, window, cx)))
         });
         // Padding, not margins, around the card: the list measures rows without their margins.
         div()
@@ -1201,7 +1238,7 @@ impl ConversationView {
                     .border_color(palette.card_border)
                     .when(card.top, |d| d.border_t_1().rounded_t(radius))
                     .when(card.bottom, |d| d.border_b_1().rounded_b(radius))
-                    .child(div().when(card.divider, |d| d.border_t_1().border_color(palette.card_border)).child(content))
+                    .child(div().when(card.divider, |d| d.border_t_1().border_color(palette.card_border)).children(day).child(content))
                     .children(footer),
             )
             .into_any_element()
@@ -1849,9 +1886,10 @@ fn chat_rows(messages: &[Message], me: &str, displays: &mut Displays) -> Vec<Row
 }
 
 /// Channels: each post followed by its replies (indented), threads ordered by the post's time,
-/// each thread one card. Threads not in `expanded` show only their latest replies, behind a
-/// "Show N earlier" link.
+/// each thread one card. Threads not in `expanded` show only their latest reply, under Teams'
+/// "Open N replies from …" link; opened ones show every reply, with date dividers between days.
 fn thread_rows(messages: &[Message], me: &str, expanded: &std::collections::HashSet<String>, displays: &mut Displays) -> Vec<Row> {
+    let today = Local::now().date_naive();
     let mut threads: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut order: Vec<&str> = Vec::new();
     for (i, m) in messages.iter().enumerate() {
@@ -1870,8 +1908,9 @@ fn thread_rows(messages: &[Message], me: &str, expanded: &std::collections::Hash
         let mut prev: Option<&str> = None;
         let members = &threads[root];
         let replies = members.iter().filter(|&&i| messages[i].id != root).count();
-        let hide = if expanded.contains(root) { 0 } else { replies.saturating_sub(VISIBLE_REPLIES) };
-        let mut skipped = 0;
+        let opened = expanded.contains(root);
+        let hide = if opened { 0 } else { replies.saturating_sub(VISIBLE_REPLIES) };
+        let (mut skipped, mut prev_day) = (0, None);
         for &i in members {
             let m = &messages[i];
             let is_root = m.id == root;
@@ -1880,22 +1919,48 @@ fn thread_rows(messages: &[Message], me: &str, expanded: &std::collections::Hash
                 if skipped == hide {
                     let anchor = out.last().map(|r: &Row| r.msg).unwrap_or(i);
                     let mut row = row_for(m, anchor, me, false, displays);
-                    row.expand = Some((root.to_string(), hide));
+                    row.expand = Some((root.to_string(), replies_summary(members.iter().map(|&i| &messages[i]).filter(|m| m.id != root))));
                     out.push(row);
                     prev = None;
                 }
                 continue;
             }
-            let show_header = is_root || prev != Some(m.sender_mri());
+            let day = day_label(m.arrival_ms(), today);
+            let new_day = opened && prev_day.as_ref().is_some_and(|d| *d != day);
+            let show_header = is_root || new_day || prev != Some(m.sender_mri());
             let mut row = row_for(m, i, me, show_header, displays);
             row.thread_reply = !is_root;
             row.thread_root = is_root;
+            row.day = new_day.then(|| day.clone().into());
+            // Under a divider the header only needs the time, as in chats.
+            if new_day && let Some(t) = DateTime::from_timestamp_millis(m.arrival_ms()) {
+                row.time = t.with_timezone(&Local).format("%H:%M").to_string().into();
+            }
+            prev_day = Some(day);
             prev = Some(m.sender_mri());
             out.push(row);
         }
         set_card(&mut out[start..]);
     }
     out
+}
+
+/// Teams' collapsed-thread link: "Open 9 replies from Ann Lee, Bo Chen, Cy Diaz and 2 others".
+fn replies_summary<'a>(replies: impl Iterator<Item = &'a Message>) -> String {
+    let (mut count, mut names) = (0, Vec::<&str>::new());
+    for m in replies {
+        count += 1;
+        let name = m.display_name.as_deref().filter(|n| !n.is_empty()).unwrap_or("Unknown");
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let shown = names.len().min(3);
+    let mut from = names[..shown].join(", ");
+    if names.len() > shown {
+        from += &format!(" and {} others", names.len() - shown);
+    }
+    format!("Open {count} {} from {from}", if count == 1 { "reply" } else { "replies" })
 }
 
 /// Marks a thread's rows as one card. Threads of only notices ("X joined") stay plain.
@@ -2241,13 +2306,41 @@ mod tests {
                 None,                     // a notice stays plain
                 card(true, false, false), // replies without their post: no divider
                 card(false, true, false),
-                card(true, false, false),  // post 400
-                card(false, false, true),  // "Show 1 earlier reply", under the divider
-                card(false, false, false), // 402
-                card(false, true, false),  // 403
+                card(true, false, false), // post 400
+                card(false, false, true), // "Open 3 replies from …", under the divider
+                card(false, true, false), // 403, the latest
             ]
         );
-        assert_eq!(rows[7].expand, Some(("400".into(), 1)));
+        assert_eq!(rows[7].expand, Some(("400".into(), "Open 3 replies from Unknown".into())));
+    }
+
+    /// Teams' summary names the repliers once each, in order, at most three.
+    #[test]
+    fn thread_summary_names_repliers() {
+        let m = |name: &str| Message { display_name: Some(name.into()), ..Default::default() };
+        let replies = [m("Ann"), m("Bo"), m("Ann"), m("Cy"), m("Di"), m("Ed")];
+        assert_eq!(replies_summary(replies[..3].iter()), "Open 3 replies from Ann, Bo");
+        assert_eq!(replies_summary(replies.iter()), "Open 6 replies from Ann, Bo, Cy and 2 others");
+    }
+
+    /// An opened thread gets a date divider where a reply starts a new day; a collapsed one doesn't.
+    #[test]
+    fn opened_threads_have_day_dividers() {
+        let day = 86_400_000i64;
+        let t0 = Local::now().timestamp_millis() - 3 * day;
+        let m = |at: i64| Message {
+            id: at.to_string(),
+            root_message_id: Some(t0.to_string()),
+            message_type: "Text".into(),
+            ..Default::default()
+        };
+        let messages = [m(t0), m(t0 + 60_000), m(t0 + 2 * day), m(t0 + 2 * day + 60_000)];
+        let expanded = [t0.to_string()].into();
+        let rows = thread_rows(&messages, "me", &expanded, &mut Displays::default());
+        let days: Vec<_> = rows.iter().map(|r| r.day.is_some()).collect();
+        assert_eq!(days, [false, false, true, false]);
+        let rows = thread_rows(&messages, "me", &Default::default(), &mut Displays::default());
+        assert!(rows.iter().all(|r| r.day.is_none()));
     }
 
     /// Infra Alarms (2026-11-19), anonymised: a bot alert post, a later alert, then replies to the
