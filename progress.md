@@ -123,6 +123,12 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-19: Teams message links open in the app
+
+- Clicking a Teams deep link in a message (`/l/message`, `/l/chat`, `/l/channel`, `/l/team` on `teams.microsoft.com` or `teams.cloud.microsoft`) now opens that chat or channel in Parley and jumps to the message (the existing search/Activity jump: expands a reply's thread, pages older history, highlights). Links to conversations we don't have, and anything else, still go to the browser; meeting links keep the join flow. In the call's meeting chat panel they go to the browser (opening a chat would hide the call).
+- `links::target` parses them, unit-tested (both hosts, encoded/plain, with/without `parentMessageId`, rejects meetings, new-chat links, other hosts, http). Dev aid: `PARLEY_DEBUG_OPEN=link:<url>` runs the same handler as a click.
+- Verified: private instance with Boss's example link (Alerts › Infra Alarms - Prod, message 1795084568018) opened the channel at the 11:36 Workflows post (`target/tmp/shots-msglink/channel-message.png`). Not verified: a real mouse click in a message (same handler, via `OpenLink`), a channel reply link, a link to a message older than the cached window.
+
 ## 2026-11-19: channel replies grouped under their post again; inline images in one box
 
 - Boss: "threads answers are not properly put under the main message and image scaling should be all to the same max size". Alerts › Infra Alarms - Prod: a Workflows alert card with 9 replies showed each reply as its own post, out of order, with full-width screenshots.

@@ -7,7 +7,7 @@ use gpui_component::ActiveTheme as _;
 use teams_core::chat::Message;
 
 use super::{CallView, Side};
-use crate::conversation::ConversationView;
+use crate::conversation::{ConversationView, OpenLink};
 
 const BADGE: u32 = 0xc4314b;
 
@@ -64,7 +64,10 @@ impl CallView {
             && let Some(thread) = self.chat.thread.clone()
         {
             let (backend, title, members) = (self.backend.clone(), self.title.clone(), self.chat.members.clone());
-            self.chat.view = Some(cx.new(|cx| ConversationView::new(backend, thread, title, members, false, true, cx)));
+            let view = cx.new(|cx| ConversationView::new(backend, thread, title, members, false, true, cx));
+            // Teams deep links go to the browser here: opening a chat in-app would hide the call.
+            cx.subscribe(&view, |_, _, e: &OpenLink, cx| cx.open_url(&e.0)).detach();
+            self.chat.view = Some(view);
             self.chat.unread = 0;
         }
         cx.notify();

@@ -295,6 +295,13 @@ Call history, `48:calllogs` (checked live 2026-11-03, read-only; the HARs have n
 - Works for 1:1 and group chats. The web client only asks for 1:1 chats and group chats up to `maxRosterSizeInGroupChatChatServiceLimit` members (Teams: 20). It does not ask for channels.
 - No push seen: in `teams2.har` and `teams3.har` the web client re-fetches this endpoint about every 10 s while a 1:1 chat is open. Live, our own horizon PUT on `48:notes` produced no Trouter push either. Whether another member's read is pushed is **not verified**, because no one read a message during the listen window.
 
+## Deep links (no endpoint; parsed client-side, 2026-11-19)
+- Hosts `teams.microsoft.com` and `teams.cloud.microsoft` (the new one, seen in Workflows posts). `teams.live.com` is consumer Teams, another account: left to the browser.
+- `/l/message/{conv}/{msgId}?tenantId&groupId&parentMessageId&teamName&channelName&createdTime`: `conv` plain or percent-encoded. In a channel `parentMessageId` is the post (equal to `msgId` for a post, different for a reply); we only need `msgId`, since a jump to a reply expands its thread.
+- `/l/chat/{conv}/0?tenantId`, `/l/channel/{channelId}/{name}?groupId&tenantId`, `/l/team/{generalChannelId}/conversations?groupId&tenantId`: the conversation. `/l/chat/0/0?users=…` (new chat) has no conversation id.
+- `/l/meetup-join/...`: the meeting join flow (Calling and meetings).
+- Parley (`app/src/links.rs` `target`) opens these in-app when the conversation is in the chat list or sidebar, else in the browser.
+
 ## Calling and meetings (M8 recon 2026-11-03, captures 2026-11-04)
 Full notes, sequences and the capture checklist are in `docs/calling.md`. Seen on the wire in Boss's web-client captures (2026-11-04: HARs a–c and the netlog of capture d; not called by us):
 - **Meet now:** `POST {middleTier}/beta/me/calendarEvents/privateMeeting/schedulingService/create` with `{"meetingType":"MeetNow","isStreamEnabled":false,"subject":…,"unhideChatThread":true}`. It returns 201 with `value{groupContext.threadId (19:meeting_…), links{join, shortJoinUrl (/meet/<meetingCode>?p=<passcode>)}, meetingUrl, expiryTime}`. After joining, the web client sets `PUT {chatService}/v1/threads/{thread}/properties?name=topic` (`{"topic":…}`) and `?name=meeting` (`{"meeting":"<JSON string>"}`), plus `PUT …/users/ME/conversations/{thread}/properties?name=alerts` (`{"alerts":"true"}`).

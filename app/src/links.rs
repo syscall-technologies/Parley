@@ -30,8 +30,81 @@ pub fn channel(channel_id: &str, name: &str, group_id: Option<&str>, tenant: Opt
     link
 }
 
+/// Where a Teams deep link points, when the app can show it: a conversation (chat, channel,
+/// team = its General channel) and, for `/l/message`, the message in it. Meeting joins are
+/// [`teams_core::calling::meeting_from_join_url`]'s.
+#[derive(Debug, PartialEq)]
+pub struct Target {
+    pub conv: String,
+    pub message: Option<String>,
+}
+
+/// Parses `https://teams.microsoft.com|teams.cloud.microsoft/l/{message,chat,channel,team}/<conv>/...`.
+pub fn target(link: &str) -> Option<Target> {
+    let url = url::Url::parse(link).ok()?;
+    if url.scheme() != "https" || !matches!(url.host_str()?, "teams.microsoft.com" | "teams.cloud.microsoft") {
+        return None;
+    }
+    let mut path = url.path_segments()?;
+    if path.next()? != "l" {
+        return None;
+    }
+    let kind = path.next()?;
+    let conv = url::form_urlencoded::parse(format!("c={}", path.next()?).as_bytes()).next()?.1.into_owned();
+    if !conv.starts_with("19:") && !conv.starts_with("48:") {
+        return None; // e.g. `/l/chat/0/0?users=…` (a new chat)
+    }
+    let message = match kind {
+        // A channel reply's id; `parentMessageId` (its post) isn't needed, the jump expands the thread.
+        "message" => Some(path.next()?.to_string()).filter(|m| m.bytes().all(|b| b.is_ascii_digit())),
+        "chat" | "channel" | "team" => None,
+        _ => return None,
+    };
+    if kind == "message" && message.is_none() {
+        return None;
+    }
+    Some(Target { conv, message })
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{target, Target};
+
+    fn t(conv: &str, message: Option<&str>) -> Option<Target> {
+        Some(Target { conv: conv.into(), message: message.map(Into::into) })
+    }
+
+    #[test]
+    fn targets() {
+        let chan = "19:zeCRhj2gMNQmjjh7SoCODE0ugeAWmH23JP9sj1XHk7M1@thread.tacv2";
+        // As Boss's Workflows message carried it: plain id, new host, parentMessageId = the message.
+        assert_eq!(
+            target(&format!("https://teams.cloud.microsoft/l/message/{chan}/1795084568018?tenantId=t&groupId=g&parentMessageId=1795084568018&teamName=Alerts&channelName=Infra%20Alarms%20-%20Prod&createdTime=1795084568018")),
+            t(chan, Some("1795084568018"))
+        );
+        // Encoded, old host, a reply (parentMessageId = its post), and no parentMessageId at all.
+        assert_eq!(
+            target("https://teams.microsoft.com/l/message/19%3Ac%40thread.tacv2/1700000000002?parentMessageId=1700000000001"),
+            t("19:c@thread.tacv2", Some("1700000000002"))
+        );
+        assert_eq!(target("https://teams.microsoft.com/l/message/19:a_b@unq.gbl.spaces/1700000000003"), t("19:a_b@unq.gbl.spaces", Some("1700000000003")));
+        // Our own Copy link formats round-trip.
+        assert_eq!(target(&super::chat("19:a_b@unq.gbl.spaces", Some("t1"))), t("19:a_b@unq.gbl.spaces", None));
+        assert_eq!(target(&super::channel("19:c@thread.tacv2", "Ops Alerts", Some("g1"), None)), t("19:c@thread.tacv2", None));
+        assert_eq!(target("https://teams.microsoft.com/l/team/19%3Ag%40thread.tacv2/conversations?groupId=g"), t("19:g@thread.tacv2", None));
+        // Not ours: meetings, new chats, other hosts, http, a message without its id.
+        for other in [
+            "https://teams.microsoft.com/l/meetup-join/19%3ameeting_x%40thread.v2/0?context=%7b%7d",
+            "https://teams.microsoft.com/l/chat/0/0?users=a@b.c",
+            "https://evil.example/l/chat/19:a@thread.v2/0",
+            "http://teams.microsoft.com/l/chat/19:a@thread.v2/0",
+            "https://teams.microsoft.com/l/message/19:a@thread.v2",
+            "https://teams.microsoft.com/l/message/19:a@thread.v2/x1",
+        ] {
+            assert_eq!(target(other), None, "{other}");
+        }
+    }
+
     #[test]
     fn formats() {
         assert_eq!(
