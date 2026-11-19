@@ -136,7 +136,17 @@ impl Message {
     }
 
     /// Reactions grouped by key. `properties.emotions` is an array, or a JSON string of one.
+    /// Reactions to show: without our hidden "saved" [`STAR`].
     pub fn reactions(&self, my_mri: &str) -> Vec<Reaction> {
+        self.all_reactions(my_mri).into_iter().filter(|r| r.key != STAR).collect()
+    }
+
+    /// We saved this message (our [`STAR`] reaction on it).
+    pub fn is_saved(&self, my_mri: &str) -> bool {
+        self.all_reactions(my_mri).iter().any(|r| r.key == STAR && r.mine)
+    }
+
+    fn all_reactions(&self, my_mri: &str) -> Vec<Reaction> {
         let parsed;
         let list = match self.properties.get("emotions") {
             Some(serde_json::Value::Array(a)) => a,
@@ -353,6 +363,43 @@ fn message_body(conversation_id: &str, out: &Outgoing, me: &str, name: &str, cli
     body
 }
 
+/// Teams' "Forward" (web client's `postForwardMessage`): the server posts `original` into
+/// `target` as a Forward card under our optional `note`. A plain send with
+/// `originalMessageContext` is refused (400, "not allowed in send message request").
+pub async fn forward(session: &Session, original: &Message, target: &str, note: &str) -> Result<()> {
+    let (base, token) = chat_base(session).await?;
+    let account = session.account().await;
+    let me = format!("8:orgid:{}", account.oid);
+    let html = if note.trim().is_empty() { String::new() } else { richtext::compose_html(note) };
+    let out = Outgoing { html, ..Default::default() };
+    let mut note = message_body(target, &out, &me, &account.name, &rand::random::<u64>().to_string());
+    // 400 "Files property is not allowed in forward message addtional content."
+    if let Some(p) = note["properties"].as_object_mut() {
+        p.remove("files");
+    }
+    let body = serde_json::json!({
+        "targetThreadIds": [target],
+        "messageIds": [original.id],
+        "additionalMessage": note,
+        "templateId": "basic_forward_message_template",
+    });
+    let resp = session
+        .http()
+        .post(format!("{base}/v1/users/ME/conversations/{}/messages/forward", encode(&original.conversation_id)))
+        .header("Authentication", format!("skypetoken={token}"))
+        .header("behavioroverride", "redirectAs404")
+        .json(&body)
+        .send()
+        .await?;
+    let status = resp.status();
+    let text = resp.text().await?;
+    if !status.is_success() {
+        return Err(Error::Status("chatsvc forward", status.as_u16(), text));
+    }
+    log::debug!("forward response: {text}");
+    Ok(())
+}
+
 /// Sends a message and returns the server message id. Body mirrors the web client's.
 pub async fn send(session: &Session, conversation_id: &str, out: &Outgoing) -> Result<String> {
     let (base, token) = chat_base(session).await?;
@@ -527,6 +574,99 @@ pub async fn mark_unread(session: &Session, conversation_id: &str, message: &Mes
 /// Clears an unread bookmark (after "Mark as unread", reading it again).
 pub async fn clear_unread_bookmark(session: &Session, conversation_id: &str) -> Result<()> {
     put_property(session, conversation_id, "consumptionHorizonBookmark", format!("0;{};0", now_ms()).into()).await
+}
+
+/// Saved messages ("Save this message"): copies of the saved messages, each with a
+/// `starred` property pointing at the original (web client's `saveMessage`, 2026-11).
+pub const STARRED: &str = "48:starred";
+/// The reaction key Teams puts on a message we saved (hidden, like Teams).
+pub const STAR: &str = "star";
+
+/// A saved message's `starred` property: where the original is.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Starred {
+    #[serde(deserialize_with = "crate::de::number_or_string")]
+    pub message_id: String,
+    #[serde(deserialize_with = "crate::de::number_or_string")]
+    pub parent_message_id: String,
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub thread_id: String,
+    /// The original's sender.
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub mri: String,
+    pub original_compose_time: Option<String>,
+}
+
+impl Starred {
+    /// From a [`STARRED`] message. Unsaved ones (old clients mark them `{"key":"isDeleted"}`,
+    /// new ones delete them) give `None`.
+    pub fn of(m: &Message) -> Option<Self> {
+        if m.is_deleted() {
+            return None;
+        }
+        let s: Self = serde_json::from_value(m.properties.get("starred")?.clone()).ok()?;
+        (!s.message_id.is_empty() && !s.thread_id.is_empty()).then_some(s)
+    }
+}
+
+fn starred_body(original: &Message) -> serde_json::Value {
+    let id = &original.id;
+    serde_json::json!({
+        "type": "Message",
+        "messagetype": original.message_type,
+        "contenttype": "Text",
+        "content": original.content,
+        "imdisplayname": original.display_name,
+        "clientmessageid": rand::random::<u64>().to_string(),
+        "properties": {"starred": {
+            "@type": "http://schema.skype.com/StarredMessage",
+            "creatorType": "person",
+            "messageId": id,
+            "mri": original.sender_mri(),
+            "originalComposeTime": original.compose_time.as_ref().or(original.arrival_time.as_ref()),
+            "parentMessageId": original.thread_root().unwrap_or(id),
+            "threadId": original.conversation_id,
+        }},
+    })
+}
+
+/// Saves a message like Teams: our `star` reaction on it, then a copy in [`STARRED`].
+pub async fn save(session: &Session, original: &Message) -> Result<()> {
+    set_reaction(session, &original.conversation_id, &original.id, STAR, true).await?;
+    let (base, token) = chat_base(session).await?;
+    let resp = session
+        .http()
+        .post(format!("{base}/v1/users/ME/conversations/{}/messages", encode(STARRED)))
+        .header("Authentication", format!("skypetoken={token}"))
+        .header("behavioroverride", "redirectAs404")
+        .json(&starred_body(original))
+        .send()
+        .await?;
+    if let Err(e) = check(resp, "chatsvc save").await {
+        // As the web client does: no half-saved message.
+        let _ = set_reaction(session, &original.conversation_id, &original.id, STAR, false).await;
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// The saved messages ([`STARRED`] copies still saved), newest save first.
+/// shortcut: the newest 200 only; page `backward_link` if someone saves more.
+pub async fn saved(session: &Session) -> Result<Vec<Message>> {
+    let page = latest(session, STARRED, 200, 1).await?;
+    Ok(page.messages.into_iter().filter(|m| Starred::of(m).is_some()).collect())
+}
+
+/// Unsaves: removes the `star` reaction and deletes the copies in [`STARRED`].
+pub async fn unsave(session: &Session, conversation_id: &str, message_id: &str) -> Result<()> {
+    set_reaction(session, conversation_id, message_id, STAR, false).await?;
+    let saved = saved(session).await?;
+    let copies = saved.iter().filter(|m| Starred::of(m).is_some_and(|s| s.thread_id == conversation_id && s.message_id == message_id));
+    for copy in copies {
+        delete(session, STARRED, &copy.id).await?;
+    }
+    Ok(())
 }
 
 /// Marks one message read (`isread`, used by the activity feed).
@@ -817,6 +957,35 @@ mod tests {
         assert!(content.contains("<p itemprop=\"preview\">is this ok?</p></blockquote><p>yes</p>"));
         let refs: serde_json::Value = serde_json::from_str(body["properties"]["qtdMsgs"].as_str().unwrap()).unwrap();
         assert_eq!(refs[0]["messageId"], 1793037771848i64);
+    }
+
+    /// Shapes read live from `48:starred` (2026-11-19).
+    #[test]
+    fn starred_copies_and_hidden_star() {
+        let saved: Message = serde_json::from_str(
+            r#"{"id":"1754430199665","from":"x","properties":{"starred":{"@type":"http://schema.skype.com/StarredMessage",
+                "creatorType":"person","messageId":"1754304760414","mri":"8:orgid:a","originalComposeTime":"2025-08-04T10:52:40.414Z",
+                "parentMessageId":"1754304760414","threadId":"19:c@thread.tacv2"}}}"#,
+        )
+        .unwrap();
+        let s = Starred::of(&saved).unwrap();
+        assert_eq!((s.thread_id.as_str(), s.message_id.as_str(), s.mri.as_str()), ("19:c@thread.tacv2", "1754304760414", "8:orgid:a"));
+        let old_unsave: Message =
+            serde_json::from_str(r#"{"id":"1","from":"x","properties":{"starred":"{\"key\":\"isDeleted\",\"value\":\"true\"}"}}"#).unwrap();
+        assert!(Starred::of(&old_unsave).is_none());
+        let original: Message = serde_json::from_str(
+            r#"{"id":"200","conversationid":"19:x@thread.v2","messagetype":"RichText/Html","content":"<p>hi</p>","imdisplayname":"Ann",
+                "from":"https://x/contacts/8:orgid:a","composetime":"2026-11-19T10:00:00.000Z",
+                "properties":{"emotions":[{"key":"star","users":[{"mri":"8:orgid:me"}]},{"key":"like","users":[{"mri":"8:orgid:b"}]}]}}"#,
+        )
+        .unwrap();
+        assert!(original.is_saved("8:orgid:me") && !original.is_saved("8:orgid:b"));
+        assert_eq!(original.reactions("8:orgid:me").iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["like"]);
+        let body = starred_body(&original);
+        let starred: Message = serde_json::from_value(body.clone()).unwrap();
+        let s = Starred::of(&starred).unwrap();
+        assert_eq!((s.thread_id.as_str(), s.message_id.as_str(), s.parent_message_id.as_str()), ("19:x@thread.v2", "200", "200"));
+        assert_eq!((body["imdisplayname"].as_str(), body["content"].as_str()), (Some("Ann"), Some("<p>hi</p>")));
     }
 
     #[test]

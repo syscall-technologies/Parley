@@ -269,6 +269,27 @@ mod tests {
     }
 
     #[test]
+    fn pinbar_messages_and_bodies() {
+        let bar: Pinbar = serde_json::from_str(
+            r#"{"pinBarId":"19:x@thread.v2","children":[
+                {"pinBarItemId":"tab1","type":"tab","displayName":"Wiki"},
+                {"pinBarItemId":"p1","type":"pinmsg","pinnedMessageProperties":{"messageId":"100","rootMessageId":"100","pinnedDateTime":"1795091004167"}},
+                {"pinBarItemId":"p2","type":"pinmsg","pinnedMessageProperties":{"messageId":200,"pinnedDateTime":1795091005000}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(bar.pinned_messages(), ["200", "100"]);
+        let add = pin_body(&bar, "19:x@thread.v2", "300", true);
+        assert_eq!((add["pinbarItemId"].as_str(), add["pinbarOperation"].as_str()), (Some("300"), Some("add")));
+        assert_eq!(add["pinbarItemPosition"], 3);
+        assert_eq!(add["pinnedMessageProperties"]["rootMessageId"], "300");
+        let remove = pin_body(&bar, "19:x@thread.v2", "100", false);
+        assert_eq!((remove["pinbarItemId"].as_str(), remove["pinbarOperation"].as_str()), (Some("p1"), Some("remove")));
+        assert!(remove.get("pinbarItemPosition").is_none());
+        let empty: Pinbar = serde_json::from_str(r#"{"children":[],"pinBarId":"48:notes"}"#).unwrap();
+        assert!(empty.pinned_messages().is_empty());
+    }
+
+    #[test]
     fn favorites_folder_and_channel_lookup() {
         let json = r#"{"teams":[{"id":"19:team@thread.tacv2","displayName":"T","channels":[
                 {"id":"19:team@thread.tacv2","displayName":"General","isGeneral":true},
@@ -298,6 +319,107 @@ mod tests {
         assert!(sb.is_channel("19:old@thread.skype"));
         assert!(!sb.is_channel("19:groupchat@thread.v2"));
     }
+}
+
+/// A chat's pin bar (`GET chats/{id}/pinbar`): pinned messages and tabs, oldest first.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Pinbar {
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub pin_bar_id: String,
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub children: Vec<PinbarItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PinbarItem {
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub pin_bar_item_id: String,
+    /// `pinmsg` for a pinned message; tabs and folders otherwise.
+    #[serde(rename = "type", deserialize_with = "crate::de::null_default")]
+    pub kind: String,
+    pub pinned_message_properties: Option<PinnedMessage>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PinnedMessage {
+    #[serde(deserialize_with = "crate::de::number_or_string")]
+    pub message_id: String,
+    /// Unix ms, as a string (seen live 2026-11-19).
+    #[serde(deserialize_with = "crate::de::number_or_string")]
+    pub pinned_date_time: String,
+}
+
+impl Pinbar {
+    /// Pinned message ids, newest pin first (Teams' banner shows the newest).
+    pub fn pinned_messages(&self) -> Vec<String> {
+        let mut pins: Vec<_> = self
+            .children
+            .iter()
+            .filter(|i| i.kind == "pinmsg")
+            .filter_map(|i| i.pinned_message_properties.as_ref())
+            .filter(|p| !p.message_id.is_empty())
+            .collect();
+        pins.sort_by_key(|p| std::cmp::Reverse(p.pinned_date_time.parse::<i64>().unwrap_or(0)));
+        pins.into_iter().map(|p| p.message_id.clone()).collect()
+    }
+
+    fn item(&self, message_id: &str) -> Option<&PinbarItem> {
+        self.children.iter().find(|i| i.pinned_message_properties.as_ref().is_some_and(|p| p.message_id == message_id))
+    }
+}
+
+async fn pinbar_request(session: &Session, method: reqwest::Method, chat_id: &str, body: Option<serde_json::Value>) -> Result<String> {
+    let skype = session.skype_token().await?;
+    let base = skype.gtms("chatSvcAggAfd").ok_or(Error::Other("no chatSvcAggAfd in regionGtms".into()))?;
+    let id: String = url::form_urlencoded::byte_serialize(chat_id.as_bytes()).collect();
+    let mut req = session
+        .http()
+        .request(method, format!("{base}/api/v1/chats/{id}/pinbar"))
+        .bearer_auth(session.access_token(auth::scope::CHATSVCAGG).await?)
+        .header("x-skypetoken", &skype.token);
+    if let Some(body) = body {
+        req = req.json(&body);
+    }
+    let resp = req.send().await?;
+    let status = resp.status();
+    let text = resp.text().await?;
+    if !status.is_success() {
+        return Err(Error::Status("csa pinbar", status.as_u16(), text));
+    }
+    Ok(text)
+}
+
+pub async fn pinbar(session: &Session, chat_id: &str) -> Result<Pinbar> {
+    Ok(serde_json::from_str(&pinbar_request(session, reqwest::Method::GET, chat_id, None).await?)?)
+}
+
+/// Pins a message in a chat (for everyone in it, like Teams), or unpins it. Same bodies as
+/// the web client's `createChatPinbarItem` / `deleteChatPinbarItem`.
+pub async fn set_message_pinned(session: &Session, chat_id: &str, message_id: &str, pin: bool) -> Result<()> {
+    let bar = pinbar(session, chat_id).await?;
+    let body = pin_body(&bar, chat_id, message_id, pin);
+    let method = if pin { reqwest::Method::POST } else { reqwest::Method::DELETE };
+    pinbar_request(session, method, chat_id, Some(body)).await.map(drop)
+}
+
+fn pin_body(bar: &Pinbar, chat_id: &str, message_id: &str, pin: bool) -> serde_json::Value {
+    let pin_bar_id = if bar.pin_bar_id.is_empty() { chat_id } else { &bar.pin_bar_id };
+    let item = bar.item(message_id);
+    let mut body = serde_json::json!({
+        "pinbarId": pin_bar_id,
+        "pinbarItemType": "pinmsg",
+        "pinbarItemId": item.map_or(message_id, |i| &i.pin_bar_item_id),
+        "pinbarOperation": if pin { "add" } else { "remove" },
+        "pinnedMessageProperties": {"messageId": message_id, "rootMessageId": message_id},
+    });
+    if pin {
+        body["pinbarParentItemId"] = "".into();
+        body["pinbarItemPosition"] = bar.children.len().into();
+    }
+    body
 }
 
 /// Pins (`pin = true`) or unpins a chat/channel in the Favorites folder.

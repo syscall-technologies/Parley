@@ -114,12 +114,25 @@ These are listed in `plan.md` under "Deferred checks":
 - `crates/teams-store`: SQLite cache (sidebar, messages, profiles, cursors, kv) and sync.
 - `crates/teams-login`: webview sign-in.
 - `app/`: the gpui desktop app (package and binary `parley`, bundle `Parley.app`, id `rs.parley.app`).
-  - Window: `shell` (main window), `chat_list` (list builder), `conversation`, `composer`, `calendar`, `calls`, `prejoin` (pre-join screen), `call` (in-call screen).
+  - Window: `shell` (main window), `chat_list` (list builder), `conversation`, `composer`, `calendar`, `calls`, `prejoin` (pre-join screen), `call` (in-call screen), `forward` (Forward this message dialog), `saved` (Saved page).
   - Search, settings and look: `search`, `settings`, `theme`, `avatar`, `links`.
   - Infrastructure: `backend` (tokio bridge, caches), `platform` (dock badge, idle time), `tray` (menu bar icon), `stats`.
 - `tools/probe`: CLI for protocol work.
 - `docs/protocol.md`: every endpoint we use, as observed and verified.
 - `captures/`: HAR files (gitignored, never committed).
+
+---
+
+## 2026-11-19: message menu: Save, Forward, Pin, Mark as unread; Saved page
+
+- The message menu (right-click, or "…" on the hover bar) now has, like Teams: **Save this message / Unsave this message**, **Forward**, and in chats (not channels) **Pin / Unpin** and **Mark as unread**.
+- **Save** works like the web client: our hidden `star` reaction on the message plus a copy in `48:starred` with a `starred` property pointing at the original; unsave removes both. The `star` reaction is never drawn. **Saved page**: avatar menu → Saved (`PARLEY_DEBUG_OPEN=tab:saved`): sender, time, text, chat or channel; a click opens the message in its chat; the bookmark unsaves.
+- **Forward**: "Forward this message" dialog (`app/src/forward.rs`): To (chats and channels by title, every typed word must match), Add a message, the original quoted, Cancel / Forward. One target (Teams allows several). The server posts the Forward card itself (`POST …/messages/forward`).
+- **Pin**: the newest pinned message shows in a bar over the messages (pin icon, sender, text, "N pinned" when more, unpin button); a click jumps to it. shortcut: the bar is read when the chat opens and after our own pin/unpin, not on others' pin pushes.
+- **Mark as unread** from a message: the existing `consumptionHorizonBookmark` call (verified in M7 via the chat list's Mark unread) with that message; the chat list shows the chat unread.
+- Verified live (2026-11-19, Boss's `48:notes` only, all restored): save then unsave of "hello world" (`48:starred` back to Boss's 2 earlier saves, `star` users empty again); pin then unpin (pin bar empty again); forward of "hello world" into `48:notes` with a note (posted as a Forward blockquote, then deleted). Screenshots: Saved, pinned bar, message menu and the Forward dialog, light and dark, in `target/tmp/shots-msgactions/`.
+- **Not verified live:** pinning in a shared chat (same endpoint as in `48:notes`, but others would see it), forwarding into another chat or a channel (same call, other `targetThreadIds`), the Forward dialog's send button clicked through (debug key events don't type into gpui inputs; the call behind it is the one verified with the probe), and message-level Mark as unread (no live write done).
+- Received forwarded messages still draw as a plain quote, without Teams' "Forwarded" header.
 
 ---
 

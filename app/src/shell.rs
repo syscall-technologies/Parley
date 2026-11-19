@@ -34,7 +34,9 @@ use crate::calendar::{CalendarView, JoinMeeting, OpenConversation};
 use crate::call::{CallClosed, CallMinimized, CallView};
 use crate::calls::CallsView;
 use crate::chat_list::{self, Filter, Item, RowKind, Section};
-use crate::conversation::{ConversationView, JumpMissed, OpenChatWith, OpenLink, format_time};
+use crate::conversation::{ConversationView, ForwardMessage, JumpMissed, MarkedUnread, OpenChatWith, OpenLink, format_time};
+use crate::forward::{ForwardClosed, ForwardDialog, Forwarded};
+use crate::saved::{OpenSaved, SavedView};
 use crate::platform;
 use crate::prejoin::{JoinNow, JoinOptions, PreJoinCancelled, PreJoinSettings, PreJoinView};
 use crate::settings::{MessageLayout, Settings, ShareFrameRate, ShareResolution, ThemePref};
@@ -253,6 +255,11 @@ pub struct Shell {
     search: Option<SearchResults>,
     /// Dev aid (`PARLEY_DEBUG_OPEN=jump:<q>`): open the first message hit once results arrive.
     debug_jump: bool,
+    /// "Forward" was picked; the dialog is made at the next render (it needs the window).
+    forward_request: Option<Message>,
+    forward: Option<Entity<ForwardDialog>>,
+    /// The Saved page in the main area (avatar menu → Saved).
+    saved: Option<Entity<SavedView>>,
 }
 
 /// Full search results page (top search bar, Enter).
@@ -324,6 +331,9 @@ impl Shell {
             suggestions: Vec::new(),
             suggestions_open: false,
             debug_jump: false,
+            forward_request: None,
+            forward: None,
+            saved: None,
             search: None,
         };
         // Clicking a notification opens its chat (the tag is the conversation id).
@@ -658,7 +668,7 @@ impl Shell {
             .detach();
         }
         // Dev aid for screenshots/tests: open the n-th chat, a conversation id, `tab:<name>`,
-        // `jump:<query>` (first message hit), `suggest:<query>` (results + dropdown), `activity:<n>`
+        // `tab:saved`, `jump:<query>` (first message hit), `suggest:<query>` (results + dropdown), `activity:<n>`
         // or `link:<Teams deep link>` (as if clicked in a message).
         if let Ok(target) = std::env::var("PARLEY_DEBUG_OPEN") {
             let tab = match target.as_str() {
@@ -668,6 +678,10 @@ impl Shell {
                 "tab:calls" => Some(Tab::Calls),
                 "tab:settings" => {
                     self.show_settings = true;
+                    None
+                }
+                "tab:saved" => {
+                    self.open_saved(cx);
                     None
                 }
                 _ => None,
@@ -1205,6 +1219,61 @@ impl Shell {
         if let Some(view) = self.conversation.as_ref().filter(|c| c.read(cx).conv() == conv) {
             view.update(cx, |v, cx| v.jump_to(id, query, cx));
         }
+    }
+
+    /// Chats and channels by title (forward targets, Saved locations): the list's order, then
+    /// channels that aren't in it.
+    fn conversation_titles(&self) -> Vec<(String, SharedString)> {
+        let mut out: Vec<(String, SharedString)> = self.chats.iter().map(|r| (r.id.clone(), r.title.clone())).collect();
+        let teams = self.data.iter().flat_map(|d| &d.sidebar.teams);
+        for (team, channel) in teams.flat_map(|t| t.channels.iter().map(move |c| (t, c))) {
+            if !out.iter().any(|(id, _)| *id == channel.id) {
+                out.push((channel.id.clone(), format!("{} › {}", team.display_name, channel.display_name).into()));
+            }
+        }
+        out
+    }
+
+    fn open_saved(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        let mut titles: HashMap<_, _> = self.conversation_titles().into_iter().collect();
+        titles.entry("48:notes".to_string()).or_insert_with(|| format!("{} (You)", backend.my_name).into());
+        let view = cx.new(|cx| SavedView::new(backend, titles, cx));
+        cx.subscribe(&view, |shell, _, e: &OpenSaved, cx| {
+            let title = if e.title.is_empty() { shell.thread_title(&e.conv).unwrap_or_default() } else { e.title.clone() };
+            shell.tab = Tab::Chat;
+            shell.open(e.conv.clone(), title, cx);
+            shell.jump_to(&e.conv, e.id.clone(), None, cx);
+        })
+        .detach();
+        self.search = None;
+        self.show_settings = false;
+        self.tab = Tab::Chat; // Calendar and Calls take the whole main area.
+        self.saved = Some(view);
+        cx.notify();
+    }
+
+    /// The dialog for a pending "Forward" (made here: its inputs need the window).
+    fn forward_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<ForwardDialog>> {
+        if let Some(message) = self.forward_request.take()
+            && let Some(backend) = self.backend()
+        {
+            let targets = self.conversation_titles();
+            let dialog = cx.new(|cx| ForwardDialog::new(backend, message, targets, window, cx));
+            cx.subscribe(&dialog, |shell, _, e: &Forwarded, cx| {
+                shell.forward = None;
+                shell.notify_info(format!("Forwarded to {}", e.0), cx);
+                cx.notify();
+            })
+            .detach();
+            cx.subscribe(&dialog, |shell, _, _: &ForwardClosed, cx| {
+                shell.forward = None;
+                cx.notify();
+            })
+            .detach();
+            self.forward = Some(dialog);
+        }
+        self.forward.clone()
     }
 
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2447,6 +2516,7 @@ impl Shell {
         }
         cx.dismiss_system_notification(&conv);
         self.show_settings = false;
+        self.saved = None;
         let members = self.members(&conv);
         let (active, is_channel) = (self.window_active, self.is_channel(&conv));
         let join_url = self.data.as_ref().and_then(|d| d.sidebar.chats.iter().find(|c| c.id == conv)).and_then(|c| {
@@ -2463,6 +2533,19 @@ impl Shell {
         cx.subscribe(&view, |shell, _, e: &OpenLink, cx| shell.open_link(&e.0, cx)).detach();
         cx.subscribe(&view, |shell, _, _: &JumpMissed, cx| {
             shell.notify_info("Couldn't find that message in the history; showing the latest messages.", cx)
+        })
+        .detach();
+        cx.subscribe(&view, |shell, _, e: &ForwardMessage, cx| {
+            shell.forward_request = Some(e.0.clone());
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&view, |shell, _, e: &MarkedUnread, cx| {
+            if let Some(row) = shell.chats.iter_mut().find(|r| r.id == e.0) {
+                row.unread = true;
+            }
+            shell.update_badge();
+            cx.notify();
         })
         .detach();
         self.conversation = Some(view);
@@ -2572,6 +2655,7 @@ impl Shell {
                 })
                 .on_click(cx.listener(move |shell, _, _, cx| {
                     shell.tab = tab;
+                    shell.saved = None;
                     if tab == Tab::Calls
                         && let Some(calls) = &shell.calls
                     {
@@ -3137,6 +3221,25 @@ impl Shell {
         .child(div().h(px(1.)).my_1().bg(theme.border))
         .child(
             div()
+                .id("saved")
+                .px_3()
+                .py_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .cursor_pointer()
+                .hover(|d| d.bg(theme.list_hover))
+                .child(Icon::new(gpui_kit_assets::IconName::Bookmark).size_4())
+                .child("Saved")
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.status_menu_open = false;
+                    shell.open_saved(cx);
+                })),
+        )
+        .child(div().h(px(1.)).my_1().bg(theme.border))
+        .child(
+            div()
                 .id("sign-out")
                 .px_3()
                 .py_1()
@@ -3332,6 +3435,8 @@ impl Render for Shell {
         let search = matches!(self.state, State::Ready(_)).then(|| self.ensure_search_input(window, cx));
         let top_search = matches!(self.state, State::Ready(_)).then(|| self.ensure_top_search(window, cx));
         let search_page = self.search.is_some() && !self.show_settings;
+        let saved_page = self.saved.clone().filter(|_| !self.show_settings && !search_page);
+        let forward = self.forward_dialog(window, cx);
         let calendar = (self.tab == Tab::Calendar && !self.show_settings && matches!(self.state, State::Ready(_)))
             .then(|| self.calendar_view(cx))
             .flatten();
@@ -3379,9 +3484,10 @@ impl Render for Shell {
                 .when(calendar.is_none() && calls.is_none(), |d| d.child(self.render_list_pane(search.clone(), cx)))
                 .when(self.show_settings, |d| d.child(div().flex_1().min_w_0().h_full().child(self.render_settings(cx))))
                 .when(search_page, |d| d.child(div().flex_1().min_w_0().h_full().child(self.render_search_page(cx))))
+                .when_some(saved_page.clone(), |d, v| d.child(div().flex_1().min_w_0().h_full().child(v)))
                 .when_some(calendar.clone().filter(|_| !search_page), |d, c| d.child(div().flex_1().min_w_0().h_full().child(c)))
                 .when_some(calls.clone().filter(|_| !search_page), |d, c| d.child(div().flex_1().min_w_0().h_full().child(c)))
-                .when(!self.show_settings && calendar.is_none() && calls.is_none() && !search_page, |d| d.child(div().flex_1().min_w_0().h_full().children(self.conversation.clone()).when(
+                .when(!self.show_settings && calendar.is_none() && calls.is_none() && !search_page && saved_page.is_none(), |d| d.child(div().flex_1().min_w_0().h_full().children(self.conversation.clone()).when(
                     self.conversation.is_none(),
                     |d| {
                         d.flex()
@@ -3392,6 +3498,7 @@ impl Render for Shell {
                     },
                 )))
                 .when(self.status_menu_open, |d| d.child(self.render_status_menu(cx)))
+                .children(forward)
                 // Occluded: clicks on the call screen must not reach the chat under it (Leave sits
                 // over a meeting chat's Join).
                 .when_some(call_screen, |d, call| d.child(div().absolute().top_0().left_0().size_full().occlude().child(call)))
