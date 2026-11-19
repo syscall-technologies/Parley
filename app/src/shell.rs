@@ -1094,12 +1094,12 @@ impl Shell {
             Kind::Call => Some("📞".into()),
             Kind::Other => None,
         };
-        let avatar = div().relative().flex_none().child(self.avatar_for(a.actor_mri.as_deref(), &a.actor)).children(badge.map(|b| {
+        let avatar = div().relative().flex_none().child(crate::avatar::sized(self.avatar_for(a.actor_mri.as_deref(), &a.actor), theme::AVATAR_MD)).children(badge.map(|b| {
             div()
                 .absolute()
                 .bottom(px(-2.))
                 .right(px(-4.))
-                .size(px(18.))
+                .size(rems(1.125))
                 .rounded_full()
                 .flex()
                 .items_center()
@@ -1107,7 +1107,7 @@ impl Shell {
                 .bg(theme.background)
                 .border_1()
                 .border_color(theme.border)
-                .text_size(px(10.))
+                .text_size(rems(0.625))
                 .child(b)
         }));
         let title = format!("{} {}", a.actor, a.summary);
@@ -1351,12 +1351,12 @@ impl Shell {
         let theme = cx.theme();
         let Some(s) = &self.search else { return div().id("search-page") };
         let (max_people, max_messages, max_files) = s.tab.limits();
-        let header = |t: &'static str| div().w_full().max_w(px(900.)).flex_none().pt_6().pb_3().text_base().font_weight(FontWeight::SEMIBOLD).child(t);
+        let header = |t: &'static str| div().w_full().max_w(rems(56.25)).flex_none().pt_6().pb_3().text_base().font_weight(FontWeight::SEMIBOLD).child(t);
         let card = |id: SharedString| {
             div()
                 .id(id)
                 .w_full()
-                .max_w(px(900.))
+                .max_w(rems(56.25))
                 .flex_none()
                 .px_5()
                 .py_4()
@@ -1396,8 +1396,8 @@ impl Shell {
             .flex()
             .flex_col()
             .items_center()
-            .child(div().w_full().max_w(px(900.)).text_xl().font_weight(FontWeight::BOLD).pb_3().child(format!("Results for \"{}\"", s.query)))
-            .child(div().w_full().max_w(px(900.)).child(tabs));
+            .child(div().w_full().max_w(rems(56.25)).text_xl().font_weight(FontWeight::BOLD).pb_3().child(format!("Results for \"{}\"", s.query)))
+            .child(div().w_full().max_w(rems(56.25)).child(tabs));
         if s.loading {
             col = col.child(div().py_2().text_sm().text_color(theme.muted_foreground).child("Searching…"));
         }
@@ -1414,7 +1414,7 @@ impl Shell {
                         .flex()
                         .items_center()
                         .gap_3()
-                        .child(self.avatar_for(Some(&p.mri), &p.name))
+                        .child(crate::avatar::sized(self.avatar_for(Some(&p.mri), &p.name), theme::AVATAR_MD))
                         .child(div().flex().flex_col().child(div().text_sm().child(p.name.clone())).child(
                             div().text_xs().text_color(theme.muted_foreground).child(p.email.clone()),
                         ))
@@ -1441,7 +1441,7 @@ impl Shell {
                             div()
                                 .flex()
                                 .gap_3()
-                                .child(self.avatar_for(m.sender_mri.as_deref(), &m.sender))
+                                .child(crate::avatar::sized(self.avatar_for(m.sender_mri.as_deref(), &m.sender), theme::AVATAR_MD))
                                 .child(
                                     div()
                                         .flex_1()
@@ -1512,7 +1512,7 @@ impl Shell {
                         cx.notify();
                     }))
                     .absolute()
-                    .top(px(40.))
+                    .top(rems(2.5))
                     .left(px(-60.))
                     .right(px(-60.))
                     .py_2()
@@ -1541,7 +1541,7 @@ impl Shell {
                             .gap_3()
                             .cursor_pointer()
                             .hover(|d| d.bg(theme.list_hover))
-                            .child(self.avatar_for(m.sender_mri.as_deref(), &m.sender))
+                            .child(crate::avatar::sized(self.avatar_for(m.sender_mri.as_deref(), &m.sender), theme::AVATAR_MD))
                             .child(
                                 div()
                                     .flex_1()
@@ -1864,7 +1864,7 @@ impl Shell {
             .p_8()
             .flex()
             .flex_col()
-            .max_w(px(720.))
+            .max_w(rems(45.))
             .child(div().text_xl().font_weight(FontWeight::BOLD).child("Settings"))
             .child(section("Chat list"))
             .child(setting(
@@ -2139,8 +2139,8 @@ impl Shell {
         });
         let avatar = source.map(|(name, partner, picture)| {
             let backend = self.backend();
-            Rc::new(move |window: &Window| {
-                let avatar = picture_avatar(backend.as_deref(), &conv, &name, partner.as_deref(), &picture).with_size(window.rem_size() * 2.);
+            Rc::new(move |_: &Window| {
+                let avatar = crate::avatar::sized(picture_avatar(backend.as_deref(), &conv, &name, partner.as_deref(), &picture), theme::AVATAR_MD);
                 let dot = presence.as_ref().map(|(a, activity)| presence_dot(*a, activity).absolute().bottom_0().right_0());
                 div().relative().flex_none().child(avatar).children(dot).into_any_element()
             }) as Rc<dyn Fn(&Window) -> AnyElement>
@@ -2795,7 +2795,7 @@ impl Shell {
             .gap_4()
             .child(
                 gpui::img(Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, include_bytes!("../assets/parley-logo.svg").to_vec())))
-                    .size(px(120.)),
+                    .size(rems(7.5)),
             )
             .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child(format!("Welcome to {}", crate::APP_NAME)))
             .child(div().text_color(theme.muted_foreground).child("Sign in with your work account."))
@@ -2845,12 +2845,12 @@ impl Shell {
                         div()
                             .absolute()
                             .top(px(2.))
-                            .right(px(10.))
-                            .px(px(5.))
+                            .right(rems(0.625))
+                            .px_1()
                             .rounded_full()
                             .bg(rgb(0xc4314b))
                             .text_color(gpui::white())
-                            .text_size(px(10.))
+                            .text_size(rems(0.625))
                             .child(count.to_string()),
                     )
                 })
@@ -2872,7 +2872,7 @@ impl Shell {
             .relative()
             .mb_2()
             .cursor_pointer()
-            .child(self.avatar_for(self.backend().map(|b| format!("8:orgid:{}", b.me)).as_deref(), &me_name))
+            .child(crate::avatar::sized(self.avatar_for(self.backend().map(|b| format!("8:orgid:{}", b.me)).as_deref(), &me_name), theme::AVATAR_MD))
             .child(presence_dot(my_a, &my_activity).absolute().bottom_0().right_0())
             .on_click(cx.listener(|shell, _, _, cx| {
                 shell.status_menu_open = !shell.status_menu_open;
@@ -3173,7 +3173,7 @@ impl Shell {
                     .gap_2()
                     .cursor_pointer()
                     .hover(|d| d.bg(theme.list_hover))
-                    .child(self.avatar_for(Some(&p.mri), &p.name).with_size(gpui_component::Size::Small))
+                    .child(crate::avatar::sized(self.avatar_for(Some(&p.mri), &p.name), theme::AVATAR_MD))
                     .child(div().flex().flex_col().min_w_0().child(div().text_sm().truncate().child(p.name.clone())).child(
                         div().text_xs().truncate().text_color(theme.muted_foreground).child(p.email.clone()),
                     ))
@@ -3244,7 +3244,7 @@ impl Shell {
             return div().into_any_element();
         };
         let avatar = {
-            let a = Avatar::new().name(avatar_name(&team.display_name)).with_size(gpui_component::Size::Small);
+            let a = crate::avatar::sized(Avatar::new().name(avatar_name(&team.display_name)), theme::AVATAR_SM);
             match (self.backend(), team.group_id()) {
                 (Some(b), Some(g)) => match b.team_avatar(g, &team.display_name) {
                     Some(img) => a.src(gpui::ImageSource::Image(img)),
@@ -3304,7 +3304,7 @@ impl Shell {
         let row = div()
             .id(SharedString::from(format!("channel-{}", channel.id)))
             .h(rems(2.))
-            .pl(px(44.))
+            .pl(rems(2.75))
             .pr_2()
             .rounded(px(6.))
             .flex()
@@ -3350,7 +3350,7 @@ impl Shell {
             .when(is_selected, |d| d.bg(theme.list_active))
             .hover(|d| d.bg(theme.list_hover))
             .child(
-                div().relative().flex_none().child(self.row_avatar(row)).children(
+                div().relative().flex_none().child(crate::avatar::sized(self.row_avatar(row), theme::AVATAR_MD)).children(
                     row.partner.as_ref().and_then(|p| self.presence.get(p)).map(|(a, activity)| {
                         presence_dot(*a, activity).absolute().bottom_0().right_0()
                     }),
@@ -3430,9 +3430,9 @@ impl Shell {
                 cx.notify();
             }))
             .absolute()
-            .top(px(56.))
-            .left(px(72.))
-            .w(px(220.))
+            .top(rems(3.5))
+            .left(rems(4.5))
+            .w(rems(13.75))
             .py_1()
             .rounded(px(6.))
             .border_1()
@@ -3636,11 +3636,11 @@ fn unread_tint(theme: &gpui_component::Theme) -> Hsla {
 
 /// Unread rows: an accent dot at the right edge, beside the time.
 fn unread_dot(theme: &gpui_component::Theme) -> Div {
-    div().flex_none().size(px(8.)).rounded_full().bg(theme.primary)
+    div().flex_none().size(rems(0.5)).rounded_full().bg(theme.primary)
 }
 
 fn presence_dot(a: Availability, activity: &str) -> Div {
-    div().size(px(10.)).rounded_full().border_1().border_color(gpui::white()).bg(presence_color(a, activity))
+    div().size(rems(0.625)).rounded_full().border_1().border_color(gpui::white()).bg(presence_color(a, activity))
 }
 
 /// "Busy · In a call", "Away", "Out of office"…

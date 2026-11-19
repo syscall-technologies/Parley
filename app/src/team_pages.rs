@@ -202,11 +202,11 @@ impl Render for FilesView {
             .h(rems(2.))
             .border_b_1()
             .border_color(theme.border)
-            .child(div().w(px(20.)))
+            .child(div().w(rems(1.25)))
             .child(column("Name").flex_1())
             .child(column("Modified").w(rems(9.)))
             .child(column("Modified By").w(rems(11.)))
-            .child(div().w(px(28.)));
+            .child(div().w(rems(1.75)));
         let rows = self.items.iter().enumerate().map(|(ix, item)| {
             let icon = if item.is_folder() { Lucide::Folder } else { Lucide::File };
             let modified = item.last_modified_date_time.as_deref().map(|t| modified_date(t, year)).unwrap_or_default();
@@ -238,7 +238,7 @@ impl Render for FilesView {
                 .child(div().flex_1().min_w_0().truncate().child(item.name.clone()))
                 .child(div().w(rems(9.)).text_xs().text_color(theme.muted_foreground).child(modified))
                 .child(div().w(rems(11.)).truncate().text_xs().text_color(theme.muted_foreground).child(item.modified_by().to_string()))
-                .child(div().w(px(28.)).children(download))
+                .child(div().w(rems(1.75)).children(download))
                 .on_click(cx.listener(move |view, _, _, cx| view.open_item(ix, cx)))
         });
         let note = |text: SharedString| div().px_8().py_4().text_sm().text_color(theme.muted_foreground).child(text);
@@ -406,7 +406,7 @@ impl Render for InfoPanel {
                         .text_sm()
                         .child({
                             let mri = m.user_id.as_ref().map(|id| format!("8:orgid:{id}"));
-                            crate::avatar::person(&self.backend, mri.as_deref(), &m.display_name).with_size(gpui_component::Size::XSmall)
+                            crate::avatar::sized(crate::avatar::person(&self.backend, mri.as_deref(), &m.display_name), crate::theme::AVATAR_SM)
                         })
                         .child(div().flex_1().min_w_0().truncate().child(m.display_name.clone()))
                         .child(div().text_xs().text_color(muted).child(role))
@@ -615,7 +615,7 @@ impl Render for JoinTeamsPage {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(gpui_component::avatar::Avatar::new().name(crate::avatar::initials_name(&t.display_name)).with_size(gpui_component::Size::Small))
+                        .child(crate::avatar::sized(gpui_component::avatar::Avatar::new().name(crate::avatar::initials_name(&t.display_name)), crate::theme::AVATAR_MD))
                         .child(div().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(t.display_name.clone())),
                 )
                 .child(div().text_xs().text_color(theme.muted_foreground).child(meta))

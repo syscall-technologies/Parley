@@ -124,6 +124,16 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-19: app-wide size scale (text, spacing, icons, avatars)
+- **Audit:** every `px()`, text, icon and avatar size in `app/src` (call UI excluded) is in `target/tmp/shots-uiscale/audit.md`: five avatar sizes for one role (chat list and rail were 48 px), ~70 fixed `px()` lengths that ignored ⌘+/-, off-grid 5/6/10/14 px spacing, ad-hoc 10–24 px text.
+- **One scale** in `theme.rs`: `TEXT_BODY` (15), `AVATAR_SM/MD/LG` (24/32/40), `ICON_TOOLBAR` (20) with `toolbar_button`; text and spacing use gpui's rem steps (documented there). `avatar::sized` puts every avatar on it with two-letter initials (a custom `Size::Size` clipped them to one). Fixed lengths are now rems, so they zoom; spacing snapped to 4/8/12/16/24. Hairlines and radii stay px; `prejoin.rs` and `share_picker.rs` untouched (call flow).
+- **Contrast:** secondary text is Teams' #616161 (light) / #adadad (dark), 4.5:1 or better; list bullets use the body colour.
+- **System lines** (calls, recordings, transcripts, membership) sit left like Teams: an icon in the avatar column, the time, the text. Consecutive identical ones show once ("Meeting recording available" twice). Channel thread cards keep the centred notice.
+- **Composer:** emoji, GIFs/stickers and a new Send button sit inside the box at 20 px; the hint line under it is gone (the Send tooltip has the Enter/Shift+Enter hint), so nothing clips when narrow.
+- **Chat header:** title 18 px semibold (like the list header), avatar 32 px; both headers 56 px.
+- Not done: gpui-base's list items keep their 0.25 em gap and bullet glyph size (no style hook); images already share one rule (`richtext::fit_image` for inline and attachments; cards cap at 560 px).
+- Screenshots (private instance, light and dark, before/after): `target/tmp/shots-uiscale/` (meeting chat, group chat, a second group chat via `jump:Atlantis`, chat list in each, Activity, Settings; no channel post: that hit opens a group chat, so thread cards are **not verified** visually). Test: repeated system lines collapse. `cargo test --workspace` and `cargo build -p parley` pass with no warnings.
+
 ## 2026-11-19: composer extras: GIFs, stickers, @team/@channel/@tag/@Everyone, Translate
 - **Policy:** the tenant's messaging policy (`effectivePolicies`) is fetched once at start (`Backend::policy`); GIFs, stickers and Translate show only when it allows them.
 - **GIFs and stickers:** a sticker button next to Emoji opens a "GIFs | Stickers" popover (`app/src/gif_picker.rs`): "Search Giphy" with a 3-column grid (results for "hello" until you type, 350 ms debounce, "Powered by GIPHY"), and the 12 built-in sticker packs as chips. A pick sends at once, like Teams (into the thread being replied to, if any). Verified live: a GIF and a sticker sent to `48:notes` render, then both were deleted (`probe sendfun`).

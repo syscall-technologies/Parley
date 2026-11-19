@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Entity, EventEmitter, FontWeight, PromptLevel, SharedString, Window, div, px};
+use gpui::{AnyElement, Context, Entity, EventEmitter, FontWeight, PromptLevel, SharedString, Window, div, px, rems};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu, PopupMenu};
@@ -55,9 +55,9 @@ impl ChatManage {
     /// The title, with Teams' pencil after it in group chats; the rename box while renaming.
     pub fn render_title(&mut self, title: SharedString, cx: &mut Context<Self>) -> AnyElement {
         if let Some(input) = &self.rename {
-            return div().w(px(320.)).child(Input::new(input).small()).into_any_element();
+            return div().w(rems(20.)).child(Input::new(input).small()).into_any_element();
         }
-        let label = div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(title.clone());
+        let label = div().min_w_0().truncate().text_lg().font_weight(FontWeight::SEMIBOLD).child(title.clone());
         if !self.group {
             return label.into_any_element();
         }
@@ -121,7 +121,7 @@ impl ChatManage {
         let me = self.backend.me.clone();
         let theme = cx.theme();
         let row = |id: SharedString| div().id(id).px_3().py_1().flex().items_center().gap_2().text_sm().rounded(px(4.));
-        let mut members = div().id("people-list").max_h(px(320.)).overflow_y_scroll().flex().flex_col();
+        let mut members = div().id("people-list").max_h(rems(20.)).overflow_y_scroll().flex().flex_col();
         for (mri, name) in &self.roster {
             let mine = mri.ends_with(&me);
             let label = if mine { format!("{name} (You)") } else { name.to_string() };
@@ -144,7 +144,7 @@ impl ChatManage {
             members = members.child(
                 row(SharedString::from(format!("member-{mri}")))
                     .hover(|d| d.bg(theme.list_hover))
-                    .child(crate::avatar::person(&self.backend, Some(mri), name).small())
+                    .child(crate::avatar::sized(crate::avatar::person(&self.backend, Some(mri), name), crate::theme::AVATAR_MD))
                     .child(div().flex_1().min_w_0().truncate().child(label))
                     .children(remove),
             );
@@ -156,7 +156,7 @@ impl ChatManage {
                     row(SharedString::from(format!("add-{}", h.mri)))
                         .cursor_pointer()
                         .hover(|d| d.bg(theme.list_hover))
-                        .child(crate::avatar::person(&self.backend, Some(&h.mri), &h.name).small())
+                        .child(crate::avatar::sized(crate::avatar::person(&self.backend, Some(&h.mri), &h.name), crate::theme::AVATAR_MD))
                         .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().child(h.name.clone())).child(
                             div().truncate().text_xs().text_color(theme.muted_foreground).child(h.email.clone()),
                         ))
@@ -207,9 +207,9 @@ impl ChatManage {
                     cx.notify();
                 }))
                 .absolute()
-                .top(px(56.))
-                .right(px(24.))
-                .w(px(300.))
+                .top(rems(3.5))
+                .right(rems(1.5))
+                .w(rems(18.75))
                 .py_2()
                 .rounded(px(8.))
                 .border_1()

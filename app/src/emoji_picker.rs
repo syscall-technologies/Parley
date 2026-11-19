@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use gpui::{Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui::{Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, SharedString, Subscription, Window, div, prelude::*, px, rems};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Icon, IconName};
@@ -127,7 +127,7 @@ impl Render for EmojiPicker {
             let active = query.trim().is_empty() && tab == self.tab;
             div()
                 .id(SharedString::from(format!("emoji-tab-{}", tab_label(tab))))
-                .size(px(32.))
+                .size(rems(2.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -169,7 +169,7 @@ impl Render for EmojiPicker {
                             .items_center()
                             .justify_center()
                             .rounded(px(6.))
-                            .text_size(px(24.))
+                            .text_2xl()
                             .cursor_pointer()
                             .hover(|d| d.bg(theme.list_hover))
                             .tooltip(move |window, cx| Tooltip::new(e.name).build(window, cx))

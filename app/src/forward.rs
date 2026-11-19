@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use gpui::{Context, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui::{Context, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, SharedString, Subscription, Window, div, prelude::*, px, rems};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme, Disableable, Icon, IconName, Sizable};
@@ -167,7 +167,7 @@ impl Render for ForwardDialog {
         let panel = div()
             .id("forward-panel")
             .occlude()
-            .w(px(560.))
+            .w(rems(35.))
             .max_w_full()
             .flex()
             .flex_col()

@@ -188,9 +188,9 @@ impl Renderer<'_> {
                 (Some(w), Some(h), _) => i.w(px(w)).h(px(h)),
                 (Some(w), None, _) => i.w(px(w)),
                 (None, Some(h), _) => i.h(px(h)),
-                (None, None, ImageSize::Small) => i.w(px(32.)),
-                (None, None, ImageSize::Medium) => i.w(px(52.)),
-                (None, None, ImageSize::Large) => i.w(px(100.)),
+                (None, None, ImageSize::Small) => i.w(rems(2.)),
+                (None, None, ImageSize::Medium) => i.w(rems(3.25)),
+                (None, None, ImageSize::Large) => i.w(rems(6.25)),
                 (None, None, ImageSize::Stretch) => i.w_full(),
                 (None, None, ImageSize::Auto) => i.max_w_full(),
             })
@@ -219,7 +219,7 @@ impl Renderer<'_> {
                 let button = div()
                     .id(self.id("action"))
                     .px_3()
-                    .py(px(5.))
+                    .py_1()
                     .rounded(px(4.))
                     .border_1()
                     .text_sm()

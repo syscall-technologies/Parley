@@ -39,8 +39,6 @@ const TYPING_TIMEOUT: Duration = Duration::from_secs(6);
 const REPLY_INDENT: f32 = 40.;
 /// Inner side padding of a channel thread card.
 const CARD_PADDING: f32 = 16.;
-/// Chat message text size in the Teams layout, in rems (15 px at 100 %; bubbles use the default).
-const TEAMS_TEXT_SIZE: f32 = 15. / 16.;
 /// Width of the accent bar marking our messages in the Teams layout.
 const ACCENT_BAR: f32 = 3.;
 
@@ -868,9 +866,9 @@ impl ConversationView {
         Some(
             div()
                 .absolute()
-                .top(px(64.))
-                .right(px(24.))
-                .w(px(320.))
+                .top(rems(4.))
+                .right(rems(1.5))
+                .w(rems(20.))
                 .p_4()
                 .rounded(px(8.))
                 .border_1()
@@ -885,7 +883,7 @@ impl ConversationView {
                         .flex()
                         .items_center()
                         .gap_3()
-                        .child(crate::avatar::person(&self.backend, Some(&card.mri), &card.name))
+                        .child(crate::avatar::sized(crate::avatar::person(&self.backend, Some(&card.mri), &card.name), theme::AVATAR_LG))
                         .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(card.name.clone())),
                 )
                 .children(line(p.and_then(|p| p.job_title.clone())))
@@ -1014,8 +1012,8 @@ impl ConversationView {
             .w_full()
             .child(
                 div()
-                    .px(px(24.))
-                    .pt(px(16.))
+                    .px_6()
+                    .pt_4()
                     .flex()
                     .items_center()
                     .gap_4()
@@ -1104,26 +1102,29 @@ impl ConversationView {
         let side = if card.is_some() { px(CARD_PADDING) } else { px(24.) };
 
         let body = match &row.display {
-            // Membership and renames: Teams draws these as muted rows with an icon, no time.
-            Display::Notice(text) if card.is_none() && let Some(icon) = notice_icon(&message.message_type) => {
+            // Like Teams: system lines sit left, an icon in the avatar column, then the time (calls and
+            // recordings; membership lines have none) and the text.
+            Display::Notice(text) if card.is_none() => {
+                let time = notice_icon(&message.message_type).is_none().then(|| div().flex_none().child(row.time.clone()));
                 return div()
                     .w_full()
                     .px(side)
-                    .pt(px(6.))
+                    .pt_2()
                     .flex()
                     .items_center()
                     .gap_3()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(Icon::empty().path(icon).small())
+                    .child(div().w(rems(theme::AVATAR_MD)).flex_none().flex().justify_center().child(notice_icon_for(&message.message_type).size_5()))
+                    .children(time)
                     .child(text.clone())
                     .into_any_element();
             }
             Display::Notice(text) => {
                 let notice = div()
                     .w_full()
-                    .pt(px(10.))
-                    .pb(px(4.))
+                    .pt_2()
+                    .pb_1()
                     .flex()
                     .justify_center()
                     .text_xs()
@@ -1146,13 +1147,16 @@ impl ConversationView {
                     Some((id, query)) if *id == message.id => (format!("{id}-marked"), crate::search::mark_terms(html, query, palette.mark)),
                     _ => (message.id.clone(), html.clone()),
                 };
+                let fg = theme.foreground;
                 let text_view = |key: String, html: String| {
                     let (images, view, tenant, msg) = (images.clone(), view.clone(), tenant.clone(), message.id.clone());
                     TextView::html(ElementId::Name(key.into()), html)
-                        .when(teams, |t| t.text_size(rems(TEAMS_TEXT_SIZE)))
+                        .when(teams, |t| t.text_size(rems(theme::TEXT_BODY)))
                         // Like Teams: paragraphs and lists sit line to line (its blank `<p>`s make the gaps).
                         .line_height(relative(1.43))
                         .style(TextViewStyle { paragraph_gap: gpui::rems(0.), ..Default::default() })
+                        // Teams' bullets are body-coloured; the default muted ones read faint.
+                        .list_style(gpui::StyleRefinement::default().text_color(fg))
                         .selectable(true)
                         .image_source(move |uri| images.resolve(uri))
                         .on_link_click(move |url, _, window, cx| {
@@ -1194,7 +1198,7 @@ impl ConversationView {
                                     .flex_none()
                                     .min_w(rems(1.4))
                                     .pr(rems(0.42))
-                                    .when(teams, |d| d.text_size(rems(TEAMS_TEXT_SIZE)))
+                                    .when(teams, |d| d.text_size(rems(theme::TEXT_BODY)))
                                     .line_height(relative(1.43))
                                     .text_right()
                                     .text_color(theme.muted_foreground)
@@ -1229,7 +1233,7 @@ impl ConversationView {
         let bubble = div()
             .relative()
             .when(!teams, |d| {
-                d.when(card.is_none(), |d| d.max_w(px(720.)).px_3().py_2())
+                d.when(card.is_none(), |d| d.max_w(rems(45.)).px_3().py_2())
                     // Card width, so the hover bar sits at the card's top-right like Teams.
                     .when(card.is_some(), |d| d.w_full().py(px(2.)))
                     .rounded(px(6.))
@@ -1306,7 +1310,7 @@ impl ConversationView {
                     d.child(
                         div()
                             .id(SharedString::from(format!("rx-add-{}", message.id)))
-                            .size(px(28.))
+                            .size(rems(1.75))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1328,7 +1332,7 @@ impl ConversationView {
                                 .id(SharedString::from(format!("rx-pick-{key}")))
                                 .px_1()
                                 .rounded(px(4.))
-                                .text_size(px(16.))
+                                .text_base()
                                 .cursor_pointer()
                                 .hover(|d| d.bg(theme.list_hover))
                                 .child(emoji)
@@ -1379,16 +1383,14 @@ impl ConversationView {
         }
 
         // Thread cards: a full-size avatar on the post, smaller ones on replies (as in Teams).
-        let avatar = if row.thread_root || teams { px(32.) } else { px(24.) };
-        let (avatar_w, avatar_size) =
-            if card.is_some() || teams { (avatar, gpui_component::Size::Size(avatar)) } else { (px(32.), gpui_component::Size::Small) };
+        let avatar = if card.is_some() && !row.thread_root { theme::AVATAR_SM } else { theme::AVATAR_MD };
         let avatar_col = div()
             .id(SharedString::from(format!("avatar-{}", message.id)))
-            .w(avatar_w)
+            .w(rems(avatar))
             .flex_none()
             .cursor_pointer()
             .when(row.show_header, |d| {
-                d.child(crate::avatar::person(&self.backend, Some(&row.sender_mri), &row.sender).with_size(avatar_size))
+                d.child(crate::avatar::sized(crate::avatar::person(&self.backend, Some(&row.sender_mri), &row.sender), avatar))
             })
             .on_click(cx.listener({
                 let id = id.clone();
@@ -1469,8 +1471,9 @@ impl ConversationView {
                 .cursor_pointer()
                 .hover(|d| d.text_color(cx.theme().foreground))
                 .child(
-                    crate::avatar::person(&self.backend, Some(&format!("8:orgid:{}", self.backend.me)), &self.backend.my_name)
-                        .with_size(gpui_component::Size::Size(px(32.))),
+                    crate::avatar::sized(
+                        crate::avatar::person(&self.backend, Some(&format!("8:orgid:{}", self.backend.me)), &self.backend.my_name),
+                        theme::AVATAR_SM),
                 )
                 .child("Reply in thread")
                 .on_click(cx.listener(move |view, _, window, cx| view.reply(&id, window, cx)))
@@ -1706,7 +1709,7 @@ impl ConversationView {
             div().id(id).p_2().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(gpui::white().opacity(0.1))).child(icon.size_5())
         };
         let header = div()
-            .h(px(64.))
+            .h(rems(4.))
             .flex_none()
             .px_4()
             .flex()
@@ -1745,7 +1748,7 @@ impl ConversationView {
             )
             .child(button("viewer-zoom-out", Icon::new(Lucide::ZoomOut)).on_click(cx.listener(|view, _, _, cx| view.zoom(false, cx))))
             .child(button("viewer-zoom-in", Icon::new(Lucide::ZoomIn)).on_click(cx.listener(|view, _, _, cx| view.zoom(true, cx))))
-            .child(div().w(px(1.)).h(px(24.)).bg(gpui::white().opacity(0.3)))
+            .child(div().w(px(1.)).h(rems(1.5)).bg(gpui::white().opacity(0.3)))
             .child(button("viewer-download", Icon::new(Lucide::Download)).on_click(cx.listener({
                 let (url, name) = (url.clone(), name.clone());
                 move |view, _, _, cx| view.download_image(url.clone(), name.clone(), cx)
@@ -1806,7 +1809,7 @@ impl ConversationView {
             .relative()
             .flex_1()
             .min_h_0()
-            .px(px(64.))
+            .px(rems(4.))
             .py_6()
             .child(image)
             .children(arrow("viewer-prev", IconName::ChevronLeft, -1))
@@ -1824,8 +1827,8 @@ impl ConversationView {
                     div()
                         .id(("viewer-thumb", n))
                         .flex_none()
-                        .w(px(96.))
-                        .h(px(64.))
+                        .w(rems(6.))
+                        .h(rems(4.))
                         .rounded(px(4.))
                         .overflow_hidden()
                         .border_2()
@@ -1878,7 +1881,7 @@ impl ConversationView {
         let button = |name: String| {
             div()
                 .id(SharedString::from(name))
-                .size(px(32.))
+                .size(rems(2.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1894,7 +1897,7 @@ impl ConversationView {
             .trigger(
                 Button::new(SharedString::from(format!("more-rx-btn-{id}")))
                     .ghost()
-                    .size(px(32.))
+                    .size(rems(2.))
                     .icon(Icon::empty().path("icons/face-slightly-smiling-plus.svg"))
                     .tooltip("More reactions"),
             )
@@ -1913,7 +1916,7 @@ impl ConversationView {
             .when_some(picker, |p, picker| p.content(move |_, _, _| picker.clone()));
         let actions = Button::new(SharedString::from(format!("bar-more-{id}")))
             .ghost()
-            .size(px(32.))
+            .size(rems(2.))
             .icon(IconName::Ellipsis)
             .tooltip("More actions")
             .dropdown_menu_with_anchor(Anchor::TopRight, menu)
@@ -1929,7 +1932,7 @@ impl ConversationView {
         div()
             .absolute()
             .top(px(-22.))
-            .right(px(8.))
+            .right(rems(0.5))
             .flex()
             .items_center()
             .gap(px(2.))
@@ -1939,7 +1942,7 @@ impl ConversationView {
             .border_color(theme.border)
             .bg(theme.background)
             .shadow_sm()
-            .text_size(px(18.))
+            .text_lg()
             .children(QUICK_REACTIONS.iter().map(|&(key, emoji)| {
                 let id = id.clone();
                 button(format!("q-{key}"))
@@ -1947,10 +1950,10 @@ impl ConversationView {
                     .on_click(cx.listener(move |view, _, _, cx| view.toggle_reaction(&id, key, cx)))
             }))
             .child(more)
-            .child(div().w(px(1.)).h(px(20.)).mx_1().bg(theme.border))
+            .child(div().w(px(1.)).h(rems(1.25)).mx_1().bg(theme.border))
             .child(
                 button("bar-quote".into())
-                    .text_size(px(20.))
+                    .text_xl()
                     .tooltip(|window, cx| Tooltip::new("Quote").build(window, cx))
                     .child("99")
                     .on_click(cx.listener(move |view, _, window, cx| view.quote_or_reply(&id, window, cx))),
@@ -2064,6 +2067,17 @@ fn step(current: usize, len: usize, delta: isize) -> Option<usize> {
     current.checked_add_signed(delta).filter(|&n| n < len)
 }
 
+/// A system line's icon: the membership ones above, a camera for calls, a record dot for recordings.
+fn notice_icon_for(message_type: &str) -> Icon {
+    match (notice_icon(message_type), message_type) {
+        (Some(path), _) => Icon::empty().path(path),
+        (None, "RichText/Media_CallRecording") => Icon::new(Lucide::CircleDot),
+        (None, "RichText/Media_CallTranscript") => Icon::new(Lucide::FileText),
+        (None, "Event/Call") => Icon::empty().path("icons/video.svg"),
+        _ => Icon::new(Lucide::Info),
+    }
+}
+
 fn notice_icon(message_type: &str) -> Option<&'static str> {
     match message_type {
         "ThreadActivity/AddMember" | "ThreadActivity/MemberJoined" => Some("icons/user-plus.svg"),
@@ -2152,6 +2166,10 @@ fn chat_rows(messages: &[Message], me: &str, displays: &mut Displays) -> Vec<Row
             row.time = t.with_timezone(&Local).format("%H:%M").to_string().into();
         }
         prev = Some((m.sender_mri(), at, matches!(row.display, Display::Notice(_))));
+        // Teams shows a repeated system line once ("Meeting recording available" twice in a row).
+        if row.day.is_none() && matches!(row.display, Display::Notice(_)) && out.last().is_some_and(|p: &Row| p.display == row.display) {
+            continue;
+        }
         out.push(row);
     }
     out
@@ -2268,10 +2286,10 @@ fn render_quote(name: String, time_ms: Option<i64>, text: String, cx: &App) -> A
     let (theme, palette) = (cx.theme(), theme::palette(cx));
     let time = time_ms.and_then(DateTime::from_timestamp_millis).map(|t| t.with_timezone(&Local).format("%d/%m/%Y %H:%M").to_string());
     let card = div()
-        .max_w(px(560.))
+        .max_w(rems(35.))
         .flex()
-        .gap(px(10.))
-        .p(px(8.))
+        .gap_2()
+        .p_2()
         .rounded(px(4.))
         .border_1()
         .border_color(palette.card_border)
@@ -2282,7 +2300,7 @@ fn render_quote(name: String, time_ms: Option<i64>, text: String, cx: &App) -> A
                 .flex_col()
                 .min_w_0()
                 .gap(px(2.))
-                .child(div().flex().gap(px(8.)).text_sm().text_color(theme.muted_foreground).child(name).children(time))
+                .child(div().flex().gap_2().text_sm().text_color(theme.muted_foreground).child(name).children(time))
                 .child(div().text_color(theme.foreground).child(text)),
         );
     // Sized to its content like Teams, not stretched to the message width.
@@ -2309,7 +2327,7 @@ fn render_code(id: String, language: Option<String>, lines: Vec<Vec<(String, Opt
         }
         div()
             .flex()
-            .gap(px(16.))
+            .gap_4()
             .child(div().w(px(8. * digits + 8.)).flex_none().text_right().text_color(theme.muted_foreground).child((n + 1).to_string()))
             .child(div().flex_none().child(gpui::StyledText::new(text).with_highlights(highlights)))
     });
@@ -2330,15 +2348,15 @@ fn render_code(id: String, language: Option<String>, lines: Vec<Vec<(String, Opt
                 .flex()
                 .items_center()
                 .justify_between()
-                .px(px(12.))
-                .py(px(4.))
+                .px_3()
+                .py_1()
                 .border_b_1()
                 .border_color(palette.card_border)
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
+                        .gap_2()
                         .text_sm()
                         .text_color(theme.muted_foreground)
                         .child(Icon::new(Lucide::SquareCode).small())
@@ -2350,8 +2368,8 @@ fn render_code(id: String, language: Option<String>, lines: Vec<Vec<(String, Opt
             div()
                 .id(ElementId::Name(id.into()))
                 .overflow_x_scroll()
-                .px(px(12.))
-                .py(px(10.))
+                .px_3()
+                .py_2()
                 .font_family(theme.mono_font_family.clone())
                 .text_sm()
                 .line_height(relative(1.6))
@@ -2421,7 +2439,7 @@ impl Render for ConversationView {
         let manage = self.manage.clone();
         let title = match &manage {
             Some(m) => m.update(cx, |m, cx| m.render_title(self.title.clone(), cx)),
-            None => div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()).into_any_element(),
+            None => div().min_w_0().truncate().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()).into_any_element(),
         };
         let manage_buttons = manage.as_ref().map(|m| m.update(cx, |m, cx| m.render_buttons(cx)));
         let people = manage.as_ref().and_then(|m| m.update(cx, |m, cx| m.render_panel(cx)));
@@ -2659,6 +2677,14 @@ mod tests {
         let m = |id: &str| Message { id: id.into(), message_type: "Text".into(), ..Default::default() };
         let rows = chat_rows(&[m("1"), m("2")], "me", &mut Displays::default());
         assert!(rows.iter().all(|r| r.card.is_none()));
+    }
+
+    #[test]
+    fn repeated_system_lines_collapse() {
+        let m = |id: &str, t: &str| Message { id: id.into(), message_type: t.into(), ..Default::default() };
+        let rec = "RichText/Media_CallRecording";
+        let rows = chat_rows(&[m("1", rec), m("2", rec), m("3", "RichText/Media_CallTranscript"), m("4", rec)], "me", &mut Displays::default());
+        assert_eq!(rows.iter().map(|r| r.msg).collect::<Vec<_>>(), [0, 2, 3]);
     }
 
     #[test]
