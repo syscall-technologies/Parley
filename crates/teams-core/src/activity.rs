@@ -15,9 +15,9 @@ struct Raw {
     activity_type: String,
     activity_subtype: Option<String>,
     message_preview: Option<String>,
-    #[serde(deserialize_with = "number_or_string")]
+    #[serde(deserialize_with = "crate::de::number_or_string")]
     source_message_id: String,
-    #[serde(deserialize_with = "number_or_string")]
+    #[serde(deserialize_with = "crate::de::number_or_string")]
     source_reply_chain_id: String,
     source_thread_id: Option<String>,
     source_thread_topic: Option<String>,
@@ -25,14 +25,6 @@ struct Raw {
     source_user_id: Option<String>,
     source_user_im_display_name: Option<String>,
     activity_timestamp: Option<String>,
-}
-
-fn number_or_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    Ok(match Value::deserialize(d)? {
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s,
-        _ => String::new(),
-    })
 }
 
 /// What kind of activity (filters and the avatar badge).

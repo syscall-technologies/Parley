@@ -122,6 +122,25 @@ pub struct Team {
     pub is_favorite: bool,
     #[serde(deserialize_with = "crate::de::null_default")]
     pub channels: Vec<Channel>,
+    /// 1 private, 3 public (Teams' `TeamAccessType` order: None, Private, Secret, Public…).
+    pub access_type: Option<i64>,
+    /// `admin` (an owner) or `user`.
+    pub member_role_string: Option<String>,
+    pub membership_summary: Option<MembershipSummary>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MembershipSummary {
+    pub total_member_count: Option<u64>,
+}
+
+/// Standard, private (lock icon) or shared (shared icon) channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelKind {
+    Standard,
+    Private,
+    Shared,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -143,8 +162,29 @@ pub struct Channel {
     pub is_archived: bool,
     #[serde(deserialize_with = "crate::de::null_default")]
     pub is_member: bool,
+    /// 0 standard, 1 private; shared channels came with 1 and `isShared` (live, 2026-11-19).
     pub channel_type: Option<i64>,
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub is_shared: bool,
+    pub description: Option<String>,
     pub last_message: Option<LastMessage>,
+}
+
+impl Channel {
+    pub fn kind(&self) -> ChannelKind {
+        match self.channel_type {
+            _ if self.is_shared => ChannelKind::Shared,
+            Some(1) => ChannelKind::Private,
+            Some(2) => ChannelKind::Shared,
+            _ => ChannelKind::Standard,
+        }
+    }
+
+    /// Shown in the Teams tree: `isMember` is false for channels the user hid (Teams' "Hide"),
+    /// and General can't be hidden.
+    pub fn is_shown(&self) -> bool {
+        !self.is_archived && (self.is_member || self.is_general)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -164,6 +204,8 @@ pub struct Chat {
     pub is_muted: bool,
     #[serde(deserialize_with = "crate::de::null_default")]
     pub hidden: bool,
+    /// When we last hid the chat (Teams' Hide, `unpinnedTime`); see `hidden_by_me`.
+    pub hidden_time: Option<String>,
     #[serde(deserialize_with = "crate::de::null_default")]
     pub is_sticky: bool,
     #[serde(deserialize_with = "crate::de::null_default")]
@@ -171,6 +213,16 @@ pub struct Chat {
     pub last_message: Option<LastMessage>,
     /// Meeting chats: the meeting's join link (`meetingJoinUrl`).
     pub meeting_information: Option<MeetingInformation>,
+}
+
+impl Chat {
+    /// Hidden with Teams' Hide and no message since (a new message brings it back).
+    pub fn hidden_by_me(&self) -> bool {
+        let time = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+        let Some(hidden) = self.hidden_time.as_deref().and_then(time) else { return false };
+        let last = self.last_message.as_ref().and_then(|m| m.original_arrival_time.as_deref().or(m.compose_time.as_deref())).and_then(time);
+        last.is_none_or(|last| last <= hidden)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -269,6 +321,39 @@ mod tests {
     }
 
     #[test]
+    fn hidden_until_the_next_message() {
+        let chat = |hidden: Option<&str>, last: &str| Chat {
+            hidden_time: hidden.map(str::to_string),
+            last_message: Some(LastMessage { original_arrival_time: Some(last.into()), ..Default::default() }),
+            ..Default::default()
+        };
+        assert!(!chat(None, "2026-11-19T10:00:00.0000000Z").hidden_by_me());
+        assert!(chat(Some("2026-11-19T12:16:27.4570000Z"), "2026-11-19T10:00:00.0000000Z").hidden_by_me());
+        assert!(!chat(Some("2026-11-19T12:16:27.4570000Z"), "2026-11-19T12:20:00.1230000Z").hidden_by_me(), "a new message brings it back");
+    }
+
+    #[test]
+    fn pinbar_messages_and_bodies() {
+        let bar: Pinbar = serde_json::from_str(
+            r#"{"pinBarId":"19:x@thread.v2","children":[
+                {"pinBarItemId":"tab1","type":"tab","displayName":"Wiki"},
+                {"pinBarItemId":"p1","type":"pinmsg","pinnedMessageProperties":{"messageId":"100","rootMessageId":"100","pinnedDateTime":"1795091004167"}},
+                {"pinBarItemId":"p2","type":"pinmsg","pinnedMessageProperties":{"messageId":200,"pinnedDateTime":1795091005000}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(bar.pinned_messages(), ["200", "100"]);
+        let add = pin_body(&bar, "19:x@thread.v2", "300", true);
+        assert_eq!((add["pinbarItemId"].as_str(), add["pinbarOperation"].as_str()), (Some("300"), Some("add")));
+        assert_eq!(add["pinbarItemPosition"], 3);
+        assert_eq!(add["pinnedMessageProperties"]["rootMessageId"], "300");
+        let remove = pin_body(&bar, "19:x@thread.v2", "100", false);
+        assert_eq!((remove["pinbarItemId"].as_str(), remove["pinbarOperation"].as_str()), (Some("p1"), Some("remove")));
+        assert!(remove.get("pinbarItemPosition").is_none());
+        let empty: Pinbar = serde_json::from_str(r#"{"children":[],"pinBarId":"48:notes"}"#).unwrap();
+        assert!(empty.pinned_messages().is_empty());
+    }
+
+    #[test]
     fn favorites_folder_and_channel_lookup() {
         let json = r#"{"teams":[{"id":"19:team@thread.tacv2","displayName":"T","channels":[
                 {"id":"19:team@thread.tacv2","displayName":"General","isGeneral":true},
@@ -286,6 +371,27 @@ mod tests {
         assert_eq!(sb.channel("19:team@thread.tacv2").unwrap().1.display_name, "General");
     }
 
+    /// Live shapes (2026-11-19), trimmed.
+    #[test]
+    fn channel_kinds_and_hidden_channels() {
+        let sb: Sidebar = serde_json::from_str(
+            r#"{"teams":[{"id":"19:t","displayName":"T","accessType":3,"memberRoleString":"user",
+                "membershipSummary":{"adminRoleCount":4,"totalMemberCount":68},"channels":[
+                {"id":"19:t","displayName":"General","isGeneral":true,"channelType":0,"isShared":false,"isMember":false},
+                {"id":"19:p","displayName":"DevOps Positions","channelType":1,"isShared":false,"threadSubType":"PrivateChannel","isMember":true},
+                {"id":"19:s","displayName":"Sports Club","channelType":1,"isShared":true,"threadSubType":"","isMember":true},
+                {"id":"19:h","displayName":"Strong Viking Run","channelType":0,"isShared":false,"isMember":false},
+                {"id":"19:a","displayName":"Old","channelType":0,"isMember":true,"isArchived":true}]}]}"#,
+        )
+        .unwrap();
+        let t = &sb.teams[0];
+        let kinds: Vec<_> = t.channels.iter().map(Channel::kind).collect();
+        assert_eq!(kinds[..3], [ChannelKind::Standard, ChannelKind::Private, ChannelKind::Shared]);
+        let shown: Vec<_> = t.channels.iter().filter(|c| c.is_shown()).map(|c| c.display_name.as_str()).collect();
+        assert_eq!(shown, ["General", "DevOps Positions", "Sports Club"]);
+        assert_eq!(t.membership_summary.as_ref().and_then(|m| m.total_member_count), Some(68));
+    }
+
     #[test]
     fn channels_known_by_sidebar_not_id_suffix() {
         let sb: Sidebar = serde_json::from_str(
@@ -298,6 +404,107 @@ mod tests {
         assert!(sb.is_channel("19:old@thread.skype"));
         assert!(!sb.is_channel("19:groupchat@thread.v2"));
     }
+}
+
+/// A chat's pin bar (`GET chats/{id}/pinbar`): pinned messages and tabs, oldest first.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Pinbar {
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub pin_bar_id: String,
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub children: Vec<PinbarItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PinbarItem {
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub pin_bar_item_id: String,
+    /// `pinmsg` for a pinned message; tabs and folders otherwise.
+    #[serde(rename = "type", deserialize_with = "crate::de::null_default")]
+    pub kind: String,
+    pub pinned_message_properties: Option<PinnedMessage>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PinnedMessage {
+    #[serde(deserialize_with = "crate::de::number_or_string")]
+    pub message_id: String,
+    /// Unix ms, as a string (seen live 2026-11-19).
+    #[serde(deserialize_with = "crate::de::number_or_string")]
+    pub pinned_date_time: String,
+}
+
+impl Pinbar {
+    /// Pinned message ids, newest pin first (Teams' banner shows the newest).
+    pub fn pinned_messages(&self) -> Vec<String> {
+        let mut pins: Vec<_> = self
+            .children
+            .iter()
+            .filter(|i| i.kind == "pinmsg")
+            .filter_map(|i| i.pinned_message_properties.as_ref())
+            .filter(|p| !p.message_id.is_empty())
+            .collect();
+        pins.sort_by_key(|p| std::cmp::Reverse(p.pinned_date_time.parse::<i64>().unwrap_or(0)));
+        pins.into_iter().map(|p| p.message_id.clone()).collect()
+    }
+
+    fn item(&self, message_id: &str) -> Option<&PinbarItem> {
+        self.children.iter().find(|i| i.pinned_message_properties.as_ref().is_some_and(|p| p.message_id == message_id))
+    }
+}
+
+async fn pinbar_request(session: &Session, method: reqwest::Method, chat_id: &str, body: Option<serde_json::Value>) -> Result<String> {
+    let skype = session.skype_token().await?;
+    let base = skype.gtms("chatSvcAggAfd").ok_or(Error::Other("no chatSvcAggAfd in regionGtms".into()))?;
+    let id: String = url::form_urlencoded::byte_serialize(chat_id.as_bytes()).collect();
+    let mut req = session
+        .http()
+        .request(method, format!("{base}/api/v1/chats/{id}/pinbar"))
+        .bearer_auth(session.access_token(auth::scope::CHATSVCAGG).await?)
+        .header("x-skypetoken", &skype.token);
+    if let Some(body) = body {
+        req = req.json(&body);
+    }
+    let resp = req.send().await?;
+    let status = resp.status();
+    let text = resp.text().await?;
+    if !status.is_success() {
+        return Err(Error::Status("csa pinbar", status.as_u16(), text));
+    }
+    Ok(text)
+}
+
+pub async fn pinbar(session: &Session, chat_id: &str) -> Result<Pinbar> {
+    Ok(serde_json::from_str(&pinbar_request(session, reqwest::Method::GET, chat_id, None).await?)?)
+}
+
+/// Pins a message in a chat (for everyone in it, like Teams), or unpins it. Same bodies as
+/// the web client's `createChatPinbarItem` / `deleteChatPinbarItem`.
+pub async fn set_message_pinned(session: &Session, chat_id: &str, message_id: &str, pin: bool) -> Result<()> {
+    let bar = pinbar(session, chat_id).await?;
+    let body = pin_body(&bar, chat_id, message_id, pin);
+    let method = if pin { reqwest::Method::POST } else { reqwest::Method::DELETE };
+    pinbar_request(session, method, chat_id, Some(body)).await.map(drop)
+}
+
+fn pin_body(bar: &Pinbar, chat_id: &str, message_id: &str, pin: bool) -> serde_json::Value {
+    let pin_bar_id = if bar.pin_bar_id.is_empty() { chat_id } else { &bar.pin_bar_id };
+    let item = bar.item(message_id);
+    let mut body = serde_json::json!({
+        "pinbarId": pin_bar_id,
+        "pinbarItemType": "pinmsg",
+        "pinbarItemId": item.map_or(message_id, |i| &i.pin_bar_item_id),
+        "pinbarOperation": if pin { "add" } else { "remove" },
+        "pinnedMessageProperties": {"messageId": message_id, "rootMessageId": message_id},
+    });
+    if pin {
+        body["pinbarParentItemId"] = "".into();
+        body["pinbarItemPosition"] = bar.children.len().into();
+    }
+    body
 }
 
 /// Pins (`pin = true`) or unpins a chat/channel in the Favorites folder.

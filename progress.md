@@ -99,7 +99,7 @@ These are listed in `plan.md` under "Deferred checks":
      3. ~~Message hover bar like Teams~~ (done 2026-11-02).
      4. ~~Emoji picker popover~~ (done 2026-11-02).
      5. ~~Emoji picker in the compose box~~ (done 2026-11-02).
-   - GIF and sticker pickers; formatting toolbar.
+   - ~~GIF and sticker pickers~~ (done 2026-11-19); formatting toolbar.
    - Pausing gpui's display link while idle.
 3. **Phase 2** (M8–M13): meeting recon captures, NGC signaling, media transport (ICE/SRTP), audio/video in, **screenshare out with ScreenCaptureKit + VideoToolbox (the original goal)**, then full meeting/calling parity.
 4. **Phase 3:** Linux (M14), then Windows (M15).
@@ -108,20 +108,78 @@ These are listed in `plan.md` under "Deferred checks":
 - `crates/teams-core`: protocol client, no UI.
   - Auth: `auth`, `authz`, `session`, `secret`; `migrate` (one-time move from the msteams-rework Keychain item and folders, 2026-11-05).
   - Chat data: `chat`, `csa`, `mt`, `ams`, `richtext`, `activity`, `calls`.
-  - Other services: `calendar`, `presence`, `notifications` (NSS), `search` (Substrate), `trouter`.
+  - Other services: `calendar`, `presence`, `notifications` (NSS), `search` (Substrate), `teams` (channel files and members via Graph, join/leave), `trouter`.
   - Calls: `calling` (M9 signaling: Meet now, join, test call, mute, leave, MS-SDP offer, calling Trouter callbacks).
 - `crates/teams-media`: call media (M10): str0m ICE + DTLS-SRTP on its own thread (`Media`), the MP's MS-SDP answer parser (`msdp`); M11 audio: `opus`, `jitter`, `audio` (cpal devices, pipeline, RNNoise), `vpio` (macOS Voice Processing IO for echo cancellation).
 - `crates/teams-store`: SQLite cache (sidebar, messages, profiles, cursors, kv) and sync.
 - `crates/teams-login`: webview sign-in.
 - `app/`: the gpui desktop app (package and binary `parley`, bundle `Parley.app`, id `rs.parley.app`).
-  - Window: `shell` (main window), `chat_list` (list builder), `conversation`, `composer`, `calendar`, `calls`, `prejoin` (pre-join screen), `call` (in-call screen).
+  - Window: `shell` (main window), `chat_list` (list builder), `conversation`, `composer`, `calendar`, `calls`, `prejoin` (pre-join screen), `call` (in-call screen), `forward` (Forward this message dialog), `saved` (Saved page).
   - Search, settings and look: `search`, `settings`, `theme`, `avatar`, `links`.
+  - Teams pages: `team_pages` (channel Files tab, channel/team info, Join a team).
   - Infrastructure: `backend` (tokio bridge, caches), `platform` (dock badge, idle time), `tray` (menu bar icon), `stats`.
 - `tools/probe`: CLI for protocol work.
 - `docs/protocol.md`: every endpoint we use, as observed and verified.
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-19: composer extras: GIFs, stickers, @team/@channel/@tag/@Everyone, Translate
+- **Policy:** the tenant's messaging policy (`effectivePolicies`) is fetched once at start (`Backend::policy`); GIFs, stickers and Translate show only when it allows them.
+- **GIFs and stickers:** a sticker button next to Emoji opens a "GIFs | Stickers" popover (`app/src/gif_picker.rs`): "Search Giphy" with a 3-column grid (results for "hello" until you type, 350 ms debounce, "Powered by GIPHY"), and the 12 built-in sticker packs as chips. A pick sends at once, like Teams (into the thread being replied to, if any). Verified live: a GIF and a sticker sent to `48:notes` render, then both were deleted (`probe sendfun`).
+- **Group mentions:** `@` in a channel offers the team, its channels (this one first) and its tags (CSA `tagCards`), then people; in a group chat, Everyone. The mention payload (`mentionType` team/channel/tag/everyone with the right `mri`) matches real messages from the cache; **not verified live** (never posted outside `48:notes`). `Draft.mentions` now carries `chat::Mention`.
+- **Translate:** foreign-language messages from others (`languageStamp`) get Translate in the message menu; the translated text replaces the body with "Translated · See original" under it (toggle back). Chat route verified live in the UI (French 1:1, dark screenshot); the channel route is **not verified**. Always into English for now (`shortcut:` comment).
+- Dev aids: `PARLEY_DEBUG_COMPOSE=<text>` starts the composer with that text (e.g. `@` for the mention list); `PARLEY_DEBUG_SEND_DRY` now also suppresses typing notifications.
+- Screenshots (private instance, light and dark): `target/tmp/shots-composextra/` (`gifpicker-light`, `stickers-dark`, `notes-light/-dark`, `mention-channel-light`, `mention-group-dark`, `translate-menu-light`, `translated-dark`).
+- Tests: policy, GIF and translation parsing, sticker URLs and HTML, language stamp, tag cards, group mentions. `cargo test --workspace` and `cargo build -p parley` pass with no warnings.
+
+## 2026-11-19: channels: private/shared icons, Files tab, channel and team info, Join a team, Leave team
+
+- Teams tree: a lock after private channels, a people icon after shared ones (also in the channel header). Channels with `isMember: false` are left out like Teams (hidden standard channels; private/shared ones we're not in); General always shows. `csa::Channel::kind`, `is_shown`.
+- Channel header: Posts and Files tabs and a Channel info (ⓘ) button. Files (`app/src/team_pages.rs` `FilesView`): the channel's SharePoint folder through Graph, folders first, Name / Modified / Modified By, breadcrumb, folders open in place, files open in the browser (only `is_safe_link` URLs), a Download button saves to ~/Downloads (quarantined, `name (1)` if taken), "Open in SharePoint".
+- Info panel (right side, read-only): channel info (name, kind, team, description, our notification settings from NSS, members with Owner/Guest); team info from the team's right-click menu (public/private, our role, description, channels with hidden ones marked, members, total count).
+- Join a team: "+" on the "Teams and channels" header opens a page of suggested teams with search and a "Join a team with a code" card. Leave team: team right-click, with a confirmation, then a resync.
+- Fix found while testing: the channel header read the conversation view during its own render (gpui panic on opening any channel); it now gets the conversation id.
+- Dev aids: `PARLEY_DEBUG_OPEN=files:<channel id> | info:<channel id> | teaminfo:<team id> | tab:join | expand:<team name part>` (the last also sets the Channels filter and scrolls to the Teams section).
+- Verified live (read-only, private debug instance, `target/tmp/shots-channels/{tree,files,channel-info,team-info,join}-{light,dark}.png`): the tree icons and membership, a shared channel's Files tab, channel info with 4 members and its notification settings, team info (68 members), the suggested teams. See protocol.md "Teams and channels".
+- **Not verified live** (writes others would see): join a public team, request to join a private one, join by code, leave team. Their requests come from the official client's bundle, not the HARs; the leave body has a unit test. The file download was not run (a GET, but untested). Not done: team/channel settings editing, channel tabs other than Posts/Files, Teams' file actions beyond open and download.
+- Known limit: the cached sidebar written by older builds lacks `accessType` and `membershipSummary` until the first sync, and the info panel keeps the team it was opened with; team info opened that early says "Team" and counts the listed members (43 for ER Clubs vs 68 in the summary). Reopening after the sync is right.
+- Tests: `channel_kinds_and_hidden_channels`, `files_sorted_folders_first_with_modified_by`, `members_owners_first`, `team_cards_from_suggested_and_find`, `leave_is_a_membership_update`, `modified_dates_like_teams`, `notification_lines`.
+
+## 2026-11-19: message menu: Save, Forward, Pin, Mark as unread; Saved page
+
+- The message menu (right-click, or "…" on the hover bar) now has, like Teams: **Save this message / Unsave this message**, **Forward**, and in chats (not channels) **Pin / Unpin** and **Mark as unread**.
+- **Save** works like the web client: our hidden `star` reaction on the message plus a copy in `48:starred` with a `starred` property pointing at the original; unsave removes both. The `star` reaction is never drawn. **Saved page**: avatar menu → Saved (`PARLEY_DEBUG_OPEN=tab:saved`): sender, time, text, chat or channel; a click opens the message in its chat; the bookmark unsaves.
+- **Forward**: "Forward this message" dialog (`app/src/forward.rs`): To (chats and channels by title, every typed word must match), Add a message, the original quoted, Cancel / Forward. One target (Teams allows several). The server posts the Forward card itself (`POST …/messages/forward`).
+- **Pin**: the newest pinned message shows in a bar over the messages (pin icon, sender, text, "N pinned" when more, unpin button); a click jumps to it. shortcut: the bar is read when the chat opens and after our own pin/unpin, not on others' pin pushes.
+- **Mark as unread** from a message: the existing `consumptionHorizonBookmark` call (verified in M7 via the chat list's Mark unread) with that message; the chat list shows the chat unread.
+- Verified live (2026-11-19, Boss's `48:notes` only, all restored): save then unsave of "hello world" (`48:starred` back to Boss's 2 earlier saves, `star` users empty again); pin then unpin (pin bar empty again); forward of "hello world" into `48:notes` with a note (posted as a Forward blockquote, then deleted). Screenshots: Saved, pinned bar, message menu and the Forward dialog, light and dark, in `target/tmp/shots-msgactions/`.
+- **Not verified live:** pinning in a shared chat (same endpoint as in `48:notes`, but others would see it), forwarding into another chat or a channel (same call, other `targetThreadIds`), the Forward dialog's send button clicked through (debug key events don't type into gpui inputs; the call behind it is the one verified with the probe), and message-level Mark as unread (no live write done).
+- Received forwarded messages still draw as a plain quote, without Teams' "Forwarded" header.
+
+---
+
+## 2026-11-19: thread summary like Teams, dates in opened threads, numbered lists, card previews
+
+- Collapsed channel threads: Teams' "Open N replies from X, Y" link (names once each, at most three, then "and N others") over the latest reply only (it showed two under "Show N earlier replies"), and Teams' "Reply in thread" footer with our avatar (was "↩ Reply"). Matches `teams-thread-dark-2.png`. Test `thread_summary_names_repliers`.
+- Opened threads: a date divider inside the card where a reply starts a new day; the header under it shows only the time. Collapsed threads have none. Test `opened_threads_have_day_dividers`.
+- Numbered lists split for their inline code keep their numbers: `Block::Numbered` items, the app draws the number in a hanging column (honours `<ol start>`). The `shortcut:` in `split_list` is gone. Found live: Teams puts `\r\n` before `<ol>`/`<ul>`, so `split_list` never saw the list and it stayed whole, where the HTML view drew items with inline code as empty grey bars (DevOps Chat, Marius 05/11 "Shell CCTV pilot": bullets 1 and list items 1–2 were blank). Now trimmed. Test `split_numbered_list_keeps_its_numbers` (with that live shape, anonymised).
+- Selection across split pieces: works with no change. gpui-component's `Root` gives the whole window one text-selection scope, so one drag selects across the paragraph, bullet and numbered views of a message (`selection-across-views-light.png`). This corrects the earlier note "across pieces it doesn't". Not checked: the copied text (the drawn list numbers aren't selectable, so a copy has no "1." markers).
+- Chat list preview of an Adaptive Card message (Workflows posts: an empty `InputExtension` span in the body, the card in `properties.cards`): card title then summary, not blank. Test in `message_preview` (live shape, anonymised).
+- Code blocks: numeric HTML entities (`&#9532;`, `&#x2500;`) and more named ones are decoded (RouterOS box drawing came through as text). Test `code_block_entities_decoded`.
+- Dev aid: `PARLEY_DEBUG_CLICKS` gains `drag:x1,y1,x2,y2` and `scroll:x,y,dy`.
+- Verified (private debug instance, `target/tmp/shots-threadpolish/`): `summary-{light,dark}`, `dividers-{light,dark}`, `numbered-fixed-{light,dark}` (`numbered-before-fix-*` show the blank items), `selection-across-views-light`. Read-only; nothing was posted. No new endpoints.
+- Not verified: a card preview in the live chat list (unit test on the live shape only, no screenshot); the divider shots predate the time-only header under a divider.
+
+## 2026-11-19: chat management (mute, hide, pin, rename, people)
+- **Row menu** (chats): Pin / Unpin (the Favorites folder, already the first section), Move to <custom section>, Mute / Unmute, Mark as read/unread, Hide / Unhide, Copy link. Channels get Pin / Unpin too.
+- **Header** (`app/src/chat_manage.rs`, a small entity the conversation view draws): a pencil after a group chat's title (inline rename box, Enter saves, focus loss cancels), the member count button (Teams' people icon + number), and "…" with the same menu as the row. The count opens a People panel: members (you marked "(You)"), a remove ✕ on the others (asks first), Add people (Substrate people search, click to add), Leave (asks first; the conversation closes).
+- **Muted chats** keep their unread state but show it quietly (no tint, bold or dot) and have a bell-off icon; they already didn't notify or count in the badge.
+- **Hidden chats** (Hide) leave the Chats list until a newer message arrives; "Show hidden chats" in Settings shows them, with Unhide in the menu.
+- Verified live (per-user, restored): hide/unhide on `48:notes` and on an old quiet group chat (`unpinnedTime` set, CSA `hiddenTime` appears; after unhide the property and CSA fields are gone, exactly as before). Mute, pin, mark unread were verified earlier (M7).
+- **Not verified live** (others would see them, and the requests are not in the HARs): rename (`threads/{id}/properties?name=topic`), add/remove member and leave (`threads/{id}/members/{mri}`). Built from the skypeweb API shape; see `docs/protocol.md`. Teams' "Include chat history" choice when adding people is not offered (we send no `shareHistoryTime`).
+- Screenshots (private instance): `target/tmp/shots-chatmgmt/` (header, people panel light/dark, row menu dark, rename box).
+- Tests: `csa::tests::hidden_until_the_next_message`.
 
 ## 2026-11-19: message text no longer lost, spacing like Teams, "Edited" in the header, video tiles
 

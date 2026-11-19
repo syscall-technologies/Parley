@@ -85,6 +85,7 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
 - [ ] **Files:** upload and download, inline previews (images, PDFs, Office files open in the browser or Office), OneDrive and SharePoint browser, Loop component display.
 - [ ] **Activity feed:** mentions, replies, reactions, missed calls, with filters.
 - [ ] **Notifications:** native OS notifications, per-chat and per-channel settings, Do Not Disturb, quiet hours, dock and tray badges.
+  - [ ] Rework macOS notifications (Boss, 2026-11-19): styled like Teams, with the Parley app icon, the sender's avatar, chat or channel name, a message preview, and click-through to the message.
 - [ ] **Presence:** status, status message with expiry, automatic Away and Busy (In a call / In a meeting), out-of-office display.
 - [ ] **People:** search, profile cards, org chart, contacts and favourites.
 - [ ] **Search:** messages, people and files across chats and channels.
@@ -97,6 +98,7 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
   - [ ] Recording and transcription controls and consent; viewing captions; breakout rooms.
   - [ ] Spotlight and pin, gallery and speaker layouts.
   - [ ] Present and give or take control.
+  - [ ] Meeting in its own window (Boss, 2026-11-19): a call can run in a separate window, so you can Cmd-Tab between the call and your chats and keep reading messages during a meeting.
 - [ ] **Calls:**
   - [ ] 1:1 and group VoIP calls.
   - [ ] Call history, voicemail.
@@ -231,11 +233,13 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
   - Layouts, spotlight and pin.
   - Captions, recording and transcription controls, breakout rooms, PowerPoint Live viewing.
   - Give or take control.
+  - Call in a separate window, next to the main window (Cmd-Tab between them).
   - Background blur and replace (Apple Vision or Core ML segmentation on macOS).
 - Calls:
   - 1:1 and group calls, incoming call UI, call history, voicemail.
   - Hold and transfer, plus PSTN if your tenant has it.
 - Devices: device selection, test call, headset keys.
+- Notifications: macOS notifications reworked with the app icon, sender avatar, chat name, preview and click-through.
 - Verify:
   - Every remaining parity checklist item is ticked.
   - **Milestone: official Teams is uninstalled from your Mac.**

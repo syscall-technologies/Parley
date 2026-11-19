@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{Image, ImageFormat, ImageSource};
 use teams_core::chat::{self, Message};
@@ -13,7 +13,7 @@ use teams_core::csa::Sidebar;
 use teams_core::presence::{self, Availability, PresenceBatch};
 use teams_core::trouter::{self, Event};
 use teams_core::session::SignOut;
-use teams_core::{Session, ams, calling};
+use teams_core::{Session, ams, calling, funstuff};
 use teams_media::audio::AudioConfig;
 use teams_media::share::Quality;
 use teams_store::{Store, sync};
@@ -44,6 +44,19 @@ pub struct Backend {
     avatars: Arc<AvatarCache>,
     /// The running call's commands, for leaving on SIGTERM/SIGINT.
     active_call: Arc<Mutex<Option<mpsc::UnboundedSender<CallCmd>>>>,
+    /// The tenant's messaging policy (GIFs, stickers, translation), once fetched.
+    policy: Arc<OnceLock<funstuff::Policy>>,
+}
+
+/// A change to one chat, from its list row or header (`Backend::manage_chat`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChatOp {
+    Mute(bool),
+    Hide(bool),
+    /// New group chat name.
+    Rename(String),
+    /// Adds (`true`) or removes a member (MRI); removing ourselves leaves the chat.
+    Member(String, bool),
 }
 
 /// A change to the chat list sections (CSA conversation folders).
@@ -94,8 +107,10 @@ impl FolderOp {
 #[derive(Default)]
 pub struct Draft {
     pub text: String,
-    /// People picked with `@`: (mri, display name). Their `@Name` in `text` becomes a mention.
-    pub mentions: Vec<(String, String)>,
+    /// People, tags, the team or a channel picked with `@`: their `@Name` in `text` becomes a mention.
+    pub mentions: Vec<chat::Mention>,
+    /// Raw HTML appended after the text (a GIF or a sticker).
+    pub html: String,
     pub images: Vec<PastedImage>,
     /// Channel post to reply to.
     pub reply_to: Option<String>,
@@ -115,6 +130,8 @@ pub enum Action {
     Edit(String),
     Delete,
     React { key: String, add: bool },
+    /// "Save this message" / "Unsave this message" (our hidden `star` reaction).
+    Save(bool),
 }
 
 /// Real-time changes for the UI, after the cache has been updated.
@@ -152,6 +169,14 @@ impl Backend {
         let session = Arc::new(session);
         let avatars = Arc::new(AvatarCache::new(session.clone(), rt.handle().clone(), image_ready.clone(), me.clone()));
         let images = Arc::new(ImageCache::new(session.clone(), rt.handle().clone(), image_ready));
+        let policy: Arc<OnceLock<funstuff::Policy>> = Arc::default();
+        let (s, p) = (session.clone(), policy.clone());
+        rt.spawn(async move {
+            match funstuff::policy(&s).await {
+                Ok(v) => _ = p.set(v),
+                Err(e) => log::warn!("messaging policy: {e}"),
+            }
+        });
         Ok(Arc::new(Self {
             handle: rt.handle().clone(),
             rt: Mutex::new(Some(rt)),
@@ -165,6 +190,7 @@ impl Backend {
             images,
             avatars,
             active_call: Arc::default(),
+            policy,
         }))
     }
 
@@ -185,13 +211,14 @@ impl Backend {
             let mut html = teams_core::richtext::compose_html(&draft.text);
             // Picked people whose `@Name` is still in the text become mentions; item ids
             // are numbered by what's actually present so they stay contiguous.
-            for (mri, name) in &draft.mentions {
-                let needle = format!("@{}", escape_html(name));
+            for m in draft.mentions {
+                let needle = format!("@{}", escape_html(&m.display_name));
                 if html.contains(&needle) {
-                    html = html.replacen(&needle, &chat::mention_html(out.mentions.len(), name), 1);
-                    out.mentions.push(chat::Mention { mri: mri.clone(), display_name: name.clone(), mention_type: "person".into() });
+                    html = html.replacen(&needle, &chat::mention_html(out.mentions.len(), &m.display_name), 1);
+                    out.mentions.push(m);
                 }
             }
+            html.push_str(&draft.html);
             // Dev aid for private instances: log what would be posted, post (and upload) nothing.
             if std::env::var_os("PARLEY_DEBUG_SEND_DRY").is_some() {
                 log::info!("send (dry run) to {conv}: {html} ({} images)", draft.images.len());
@@ -214,6 +241,36 @@ impl Backend {
     }
 
     /// Edits, deletes or reacts to a message, then re-fetches it into the cache.
+    /// What the messaging policy allows; everything off until it's known.
+    pub fn policy(&self) -> funstuff::Policy {
+        self.policy.get().copied().unwrap_or_default()
+    }
+
+    pub fn search_gifs(&self, query: String) -> JoinHandle<Result<Vec<funstuff::Gif>>> {
+        let (session, rating) = (self.session.clone(), self.policy().gif_rating);
+        self.spawn(async move { funstuff::search_gifs(&session, &query, rating).await.map_err(|e| e.to_string()) })
+    }
+
+    /// A team's tags, for `@tag` mentions.
+    pub fn tags(&self, team_id: String) -> JoinHandle<Result<Vec<(String, String)>>> {
+        let session = self.session.clone();
+        self.spawn(async move { funstuff::tags(&session, &team_id).await.map_err(|e| e.to_string()) })
+    }
+
+    /// Translates a message into English (`team`: the channel's team id, for channel messages).
+    /// `root`: the channel post the message belongs to (itself for a post).
+    pub fn translate(&self, conv: String, id: String, root: String, team: Option<String>) -> JoinHandle<Result<String>> {
+        let session = self.session.clone();
+        self.spawn(async move {
+            let place = match &team {
+                Some(team_id) => funstuff::Place::Channel { team_id, channel_id: &conv, root: &root },
+                None => funstuff::Place::Chat { conversation_id: &conv },
+            };
+            // shortcut: always into English (the UI's language); use the user's locale once there are others.
+            funstuff::translate(&session, place, &id, "en").await.map(|t| t.content).map_err(|e| e.to_string())
+        })
+    }
+
     pub fn act(&self, message: Message, action: Action) -> JoinHandle<Result<()>> {
         let (session, store) = (self.session.clone(), self.store.clone());
         self.spawn(async move {
@@ -222,6 +279,8 @@ impl Backend {
                 Action::Edit(text) => chat::edit(&session, &message, &chat::edited(&message, &text)).await,
                 Action::Delete => chat::delete(&session, &conv, &message.id).await,
                 Action::React { key, add } => chat::set_reaction(&session, &conv, &message.id, &key, add).await,
+                Action::Save(true) => chat::save(&session, &message).await,
+                Action::Save(false) => chat::unsave(&session, &conv, &message.id).await,
             };
             res.map_err(|e| e.to_string())?;
             let fresh = chat::get_message(&session, &conv, &message.id).await.map_err(|e| e.to_string())?;
@@ -231,6 +290,10 @@ impl Backend {
 
     /// Fire-and-forget "is typing" notification.
     pub fn typing(&self, conv: String) {
+        // The dry run (screenshots in real chats) must not show us typing either.
+        if std::env::var_os("PARLEY_DEBUG_SEND_DRY").is_some() {
+            return;
+        }
         let session = self.session.clone();
         self.spawn(async move {
             if let Err(e) = chat::send_typing(&session, &conv).await {
@@ -474,7 +537,7 @@ impl Backend {
         &self,
         conv: String,
         section: Option<(Option<String>, Option<String>)>,
-        mute: Option<bool>,
+        op: Option<ChatOp>,
         folders: Option<teams_core::csa::ConversationFolders>,
     ) -> JoinHandle<Result<SidebarData>> {
         let (session, store) = (self.session.clone(), self.store.clone());
@@ -482,9 +545,14 @@ impl Backend {
             if let (Some((from, to)), Some(folders)) = (section, folders.as_ref()) {
                 teams_core::csa::move_item(&session, folders, &conv, from.as_deref(), to.as_deref()).await.map_err(|e| e.to_string())?;
             }
-            if let Some(mute) = mute {
-                chat::set_muted(&session, &conv, mute).await.map_err(|e| e.to_string())?;
-            }
+            let done = match &op {
+                Some(ChatOp::Mute(mute)) => chat::set_muted(&session, &conv, *mute).await,
+                Some(ChatOp::Hide(hide)) => chat::set_hidden(&session, &conv, *hide).await,
+                Some(ChatOp::Rename(topic)) => chat::set_topic(&session, &conv, topic).await,
+                Some(ChatOp::Member(mri, add)) => chat::set_member(&session, &conv, mri, *add).await,
+                None => Ok(()),
+            };
+            done.map_err(|e| e.to_string())?;
             let sidebar = sync::sync_sidebar(&session, &store).await.map_err(|e| e.to_string())?;
             Ok(with_names(&store.lock().unwrap(), sidebar))
         })
@@ -547,6 +615,28 @@ impl Backend {
         })
     }
 
+    /// Runs a teams-core call on the runtime (team pages: files, members, join/leave).
+    pub fn call<T, F>(&self, f: impl FnOnce(Arc<Session>) -> F) -> JoinHandle<Result<T>>
+    where
+        F: Future<Output = teams_core::Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let fut = f(self.session.clone());
+        self.spawn(async move { fut.await.map_err(|e| e.to_string()) })
+    }
+
+    /// Downloads a channel file to ~/Downloads as `name`, or `name (1)`… if taken.
+    pub fn save_drive_item(&self, drive: String, item: String, name: String) -> JoinHandle<Result<std::path::PathBuf>> {
+        let session = self.session.clone();
+        self.spawn(async move {
+            let bytes = teams_core::teams::download(&session, &drive, &item).await.map_err(|e| e.to_string())?;
+            let dir = dirs::download_dir().ok_or("no Downloads folder")?;
+            let path = (0..).map(|n| dir.join(numbered_name(&name, n))).find(|p| !p.exists()).expect("unbounded range");
+            write_quarantined(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(path)
+        })
+    }
+
     /// Marks a chat unread from its newest cached message (or clears the unread bookmark).
     pub fn set_unread(&self, conv: String, unread: bool) -> JoinHandle<Result<()>> {
         let (session, store) = (self.session.clone(), self.store.clone());
@@ -561,6 +651,56 @@ impl Backend {
             };
             chat::mark_unread(&session, &conv, &newest).await.map_err(|e| e.to_string())
         })
+    }
+
+    /// "Mark as unread" from one message on (the message "…" menu).
+    pub fn mark_unread_from(&self, message: Message) -> JoinHandle<Result<()>> {
+        let session = self.session.clone();
+        self.spawn(async move { chat::mark_unread(&session, &message.conversation_id, &message).await.map_err(|e| e.to_string()) })
+    }
+
+    /// Forwards `message` into `target` (a chat or channel) under an optional note.
+    pub fn forward(&self, message: Message, target: String, note: String) -> JoinHandle<Result<()>> {
+        let session = self.session.clone();
+        self.spawn(async move { chat::forward(&session, &message, &target, &note).await.map_err(|e| e.to_string()) })
+    }
+
+    /// Saved messages (copies; `Starred::of` points at each original), newest save first.
+    pub fn saved(&self) -> JoinHandle<Result<Vec<Message>>> {
+        let session = self.session.clone();
+        self.spawn(async move { chat::saved(&session).await.map_err(|e| e.to_string()) })
+    }
+
+    /// Unsaves a message from the Saved list (no need to have it loaded).
+    pub fn unsave(&self, conv: String, id: String) -> JoinHandle<Result<()>> {
+        let session = self.session.clone();
+        self.spawn(async move { chat::unsave(&session, &conv, &id).await.map_err(|e| e.to_string()) })
+    }
+
+    /// A chat's pinned messages, newest pin first (from the cache when we have them).
+    pub fn pinned(&self, conv: String) -> JoinHandle<Result<Vec<Message>>> {
+        let (session, store) = (self.session.clone(), self.store.clone());
+        self.spawn(async move {
+            let ids = teams_core::csa::pinbar(&session, &conv).await.map_err(|e| e.to_string())?.pinned_messages();
+            let mut out = Vec::new();
+            for id in ids {
+                let cached = store.lock().unwrap().message(&conv, &id).ok().flatten();
+                let message = match cached {
+                    Some(m) => m,
+                    None => chat::get_message(&session, &conv, &id).await.map_err(|e| e.to_string())?,
+                };
+                if !message.is_deleted() {
+                    out.push(message);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Pins a message in a chat for everyone in it, or unpins it.
+    pub fn set_message_pinned(&self, conv: String, id: String, pin: bool) -> JoinHandle<Result<()>> {
+        let session = self.session.clone();
+        self.spawn(async move { teams_core::csa::set_message_pinned(&session, &conv, &id, pin).await.map_err(|e| e.to_string()) })
     }
 
     pub fn search_people(&self, query: String) -> JoinHandle<Result<Vec<teams_core::search::PersonHit>>> {
