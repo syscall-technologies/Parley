@@ -18,7 +18,10 @@ use gpui_component::{ActiveTheme, Disableable, Icon, Sizable, avatar::Avatar};
 use gpui_kit_assets::IconName;
 use teams_core::Session;
 use teams_core::activity::{self, Activity, Kind};
+use teams_core::chat::Message;
 use teams_core::csa::Chat;
+use teams_core::richtext::{self, Display};
+use teams_core::cards;
 use teams_core::presence::{self, Availability};
 use teams_core::search::{MessageHit, PersonHit};
 
@@ -1539,8 +1542,9 @@ impl Shell {
                     Some(ix) => {
                         let mut row = self.chats.remove(ix);
                         let real = !message.is_deleted() && !message.message_type.starts_with("ThreadActivity");
-                        if real {
-                            row.preview = preview(&message.content).into();
+                        if !message.is_deleted() {
+                            let names = self.data.as_ref().map(|d| &d.names);
+                            row.preview = message_preview(&message, &|mri| names.and_then(|n| n.get(mri).cloned())).into();
                             row.time = format_time(message.arrival_ms()).into();
                         }
                         let looking = open.is_some() && self.window_active;
@@ -3105,7 +3109,15 @@ fn chat_row(c: &Chat, data: &SidebarData, me: &str, favorite: bool) -> ChatRow {
         id: c.id.clone(),
         title: name.clone(),
         name,
-        preview: c.last_message.as_ref().map(|m| preview(&m.content)).unwrap_or_default().into(),
+        preview: c
+            .last_message
+            .as_ref()
+            .map(|m| {
+                let m = Message { message_type: m.message_type.clone(), content: m.content.clone(), ..Default::default() };
+                message_preview(&m, &|mri| data.names.get(mri).cloned())
+            })
+            .unwrap_or_default()
+            .into(),
         time: chrono::DateTime::parse_from_rfc3339(last_activity(c))
             .map(|t| format_time(t.timestamp_millis()))
             .unwrap_or_default()
@@ -3227,6 +3239,17 @@ fn chat_name(c: &Chat, data: &SidebarData, me: &str) -> String {
     }
     let names: Vec<&str> = others(c, me).into_iter().filter_map(|m| data.names.get(m).map(String::as_str)).collect();
     if names.is_empty() { "Unnamed chat".into() } else { names.join(", ") }
+}
+
+/// The chat list's one line for a message, as the conversation shows it: system events
+/// and recordings as their notice text, cards as their text.
+fn message_preview(m: &Message, name: &dyn Fn(&str) -> Option<String>) -> String {
+    match richtext::display(m, name) {
+        Display::Html(html) if html.is_empty() => cards::cards(m).first().map(cards::plain_text).map(|t| preview(&t)).unwrap_or_default(),
+        Display::Html(html) => preview(&html),
+        Display::Notice(text) => text,
+        Display::Deleted => "This message has been deleted.".into(),
+    }
 }
 
 /// One-line plain-text preview of a message's HTML.
@@ -3381,6 +3404,17 @@ fn reorder(order: &mut Vec<String>, dragged: &str, target: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chat's last message can be a system event (seen live as raw "<eventtime> <mri>…").
+    #[test]
+    fn previews_match_the_conversation() {
+        let m = |t: &str, content: &str| Message { message_type: t.into(), content: content.into(), ..Default::default() };
+        let names = |mri: &str| (mri == "8:orgid:aaaa").then(|| "Ann Lee".to_string());
+        let added = "<addmember><eventtime>1</eventtime><initiator>8:orgid:aaaa</initiator><target>8:orgid:bbbb</target></addmember>";
+        assert_eq!(message_preview(&m("ThreadActivity/AddMember", added), &names), "Ann Lee added Someone to the chat.");
+        assert_eq!(message_preview(&m("RichText/Media_CallRecording", "<URIObject>x</URIObject>"), &names), "Meeting recording available");
+        assert_eq!(message_preview(&m("RichText/Html", "<p>hi&nbsp;<b>there</b></p>"), &names), "hi there");
+    }
 
     #[test]
     fn drag_can_move_down_one_and_to_the_end() {

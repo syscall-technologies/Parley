@@ -122,6 +122,13 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-19: chat list previews, sync gap after outages, date dividers
+- Previews: the CSA `lastMessage` of meeting chats is often a system event or recording, which the list stripped to raw text (Boss saw "1793696778387 8:orgid:…" for an `AddMember`). `shell::message_preview` now goes through `richtext::display` like the conversation: notices as their text ("Tyron … added … to the chat.", "Meeting recording available"), cards as their text, HTML stripped. Live pushes use it too (system events now update the preview; notifications are still only for real messages).
+- Sync gap: `sync_messages` now asks the server for messages since a `synced:{conv}` mark (kv), the newest message *fetched from the server*; Trouter pushes are still cached but no longer move it, so a push right after an outage or reconnect can't hide the messages missed before it. Caches without the mark fall back to the newest cached message once a first fetch happened (as before), else a first fetch.
+- Date dividers: chats get Teams' centred divider ("Today", "Yesterday", "9 November", "31 December 2025" for other years) above the first message of each day, which also starts a new header; the header then shows only the time, like Teams. Channels are unchanged.
+- Verified: unit tests `previews_match_the_conversation`, `pushes_dont_move_the_sync_mark`, `day_dividers`; `cargo test --workspace` and `cargo build -p parley` clean. Private instance screenshots in `target/tmp/shots-groupmsgs2/`: `unread.png` (US Cluster preview now reads "Tyron Jardine added … to the chat.", recordings read "Meeting recording available"), `group.png` (Today divider), `days2.png` (9 November divider, times only).
+- Not verified live: an actual Trouter outage (covered by the unit test only). Not done: dividers in channel threads.
+
 ## 2026-11-19: quoted replies and code blocks drawn like Teams
 - Boss: "we are missing some UI design eg: on quoted messages, code blocks".
 - Found (cache, read-only): the official client can send a literal `Display Name` in a quote's `<strong itemprop="mri">`; the MRI is in its `itemid` and the quoted time (ms) in the `time` span's `itemid`. Teams code blocks are `<pre class="language-scss …"><code>` with `<br>` lines, `&nbsp;` spaces and the sender's highlight.js spans (`hljs-keyword`, `hljs-string`…), so colouring needs no new dependency. Details in docs/protocol.md.
