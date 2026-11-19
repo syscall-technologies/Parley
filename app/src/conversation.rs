@@ -1370,8 +1370,6 @@ impl ConversationView {
             .pb(pad_bottom)
             .pr(side)
             .pl(if card.is_some() { (px(CARD_PADDING) + indent).into() } else { side })
-            // Teams: the bar pinned to the row's top-right, over its top edge, on the content's trailing edge.
-            .children(row_bar.map(|bar| div().absolute().top(-SPACE_4).right(side).child(bar)))
             .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                 if *hovered {
                     view.hovered = Some(ix);
@@ -1450,6 +1448,9 @@ impl ConversationView {
                     .children(reactions)
                     .children(receipt.map(|r| div().flex().justify_end().child(r))),
             )
+            // Teams: the bar pinned to the row's top-right, over its top edge, on the content's
+            // trailing edge. Last child, so it paints over the row's content (a code block's box).
+            .children(row_bar.map(|bar| div().absolute().top(-SPACE_4).right(side).child(bar)))
             .map(|row| div().pt(gap).child(row))
             .into_any_element();
         let day = self.rows.get(ix).and_then(|r| r.day.clone());

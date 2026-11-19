@@ -124,6 +124,13 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-19: applelook accents and backdrop (Boss: "try different color accents etc and grading")
+- **Accent colour** (Settings › Appearance, now the first section): a row of macOS-style dots: System (macOS's accent, indigo on Multicolor; the default), Parley indigo, Blue, Purple, Pink, Red, Orange, Yellow, Green, Graphite. Saved in `Settings.accent`; `theme::accent_colors` works out the readable variants: text/links/dots/ring/primary buttons ≥ 4.5:1 on the window and own bubbles, selected rows keep bright accents under a dark label and darken the others for white. Primary buttons now use the accent (`button_primary`; gpui-component's default was black/white). Tested for every accent, light and dark (`theme::tests`).
+- **Background** (Plain/Tinted/Gradient, `Settings.backdrop`): a faint accent wash or gradient on the sidebar, toolbar and (Tinted) list pane; messages and composer stay neutral.
+- Selected rows' secondary text is now the full label (85 % white fell under 4.5:1 on blue).
+- Fix: the Teams-layout hover bar is the row's last child, so it paints over the row's own content (a code block's box covered it).
+- Shots and the contrast table: `target/tmp/shots-applelook/accents/` (`report.md`). Debug overrides: `PARLEY_DEBUG_ACCENT=<name>`, `PARLEY_DEBUG_BACKDROP=plain|tinted|gradient`.
+
 ## 2026-11-19: applelook alignment pass (Boss: "fix this ugly aligns")
 - **4 pt grid** (`theme.rs`): `SPACE_HALF`/`SPACE_1`…`SPACE_8` = 2/4/8/12/16/20/24/32 px in rems (Zoom scales them). Every gpui quarter-rem padding/margin/gap (`px_3()` = 11.25 px off the 15 px rem) became the matching token app-wide, as did the ad-hoc `px(2.)`/`px(4.)`/`px(12.)` ones.
 - **Keylines:** `PILL_INSET` 8 (selection pills, both sides), `PANE_KEYLINE` 24 (list and conversation panes: title, search field, chips, row avatars, section headers, composer, header on the leading edge; times, toolbar glyphs, search field, hover bar, receipts on the trailing one), sidebar 20 = the traffic lights' column (`TRAFFIC_LIGHTS` moved to x 20). Unread dots hang in the 16 pt gutter between pill edge and keyline (`shell::dot_gutter`). Chips are one shared capsule (`shell::chip`, 24 pt), Activity's too, 12 pt under the toolbar.
