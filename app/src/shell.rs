@@ -32,7 +32,7 @@ use tokio::sync::mpsc;
 
 use crate::backend::{Backend, CallTarget, ChatOp, FolderOp, SidebarData, UiEvent};
 use crate::calendar::{CalendarView, JoinMeeting, OpenConversation};
-use crate::call::{CallClosed, CallMinimized, CallView};
+use crate::call::{CallClosed, CallMinimized, CallSettings, CallView};
 use crate::calls::CallsView;
 use crate::chat_list::{self, Filter, Item, RowKind, Section};
 use crate::conversation::{ConversationView, ForwardMessage, JumpMissed, MarkedUnread, OpenChatWith, OpenLink, format_time};
@@ -452,17 +452,28 @@ impl Shell {
             Ok("silence") => audio = AudioConfig { source: Source::Silence, sink: Sink::Discard, processing },
             _ => {}
         }
-        // A meeting's chat, for the in-call Chat panel.
+        // A meeting's chat, for the in-call Chat panel, and its organiser.
         let chat = match &target {
-            CallTarget::Meeting(m) => Some((m.thread_id.clone(), self.members(&m.thread_id))),
+            CallTarget::Meeting(m) => Some((m.thread_id.clone(), self.members(&m.thread_id), format!("8:orgid:{}", m.organizer_id))),
             _ => None,
         };
         let (tx, rx) = mpsc::unbounded_channel();
         let handle = backend.start_call(target, audio, join.muted, self.settings.share_quality(), self.settings.camera_device.clone(), tx);
-        let view = cx.new(|cx| CallView::new(backend, handle, rx, title, join, cx));
-        if let Some((thread, members)) = chat {
-            view.update(cx, |call, _| call.set_chat(thread, members));
+        let view = cx.new(|cx| CallView::new(backend, handle, rx, title, join, self.settings.clone(), cx));
+        if let Some((thread, members, organizer)) = chat {
+            view.update(cx, |call, _| {
+                call.set_chat(thread, members);
+                call.organizer = Some(organizer);
+            });
         }
+        // Devices and audio processing picked in the call's menus.
+        cx.subscribe(&view, |shell, _, CallSettings(new): &CallSettings, cx| {
+            shell.update_settings(cx, |s| {
+                (s.mic_device, s.speaker_device, s.camera_device) = (new.mic_device.clone(), new.speaker_device.clone(), new.camera_device.clone());
+                (s.echo_cancellation, s.noise_suppression) = (new.echo_cancellation, new.noise_suppression);
+            })
+        })
+        .detach();
         cx.subscribe(&view, |shell, _, _: &CallClosed, cx| {
             shell.call = None;
             shell.call_visible = false;
@@ -1810,6 +1821,11 @@ impl Shell {
         f(&mut self.settings);
         if let Some(backend) = self.backend() {
             backend.save_settings(&self.settings);
+        }
+        // The call's Mic and Camera menus show them too.
+        if let Some(call) = &self.call {
+            let settings = self.settings.clone();
+            call.update(cx, |call, _| call.settings = settings);
         }
         cx.notify();
     }
@@ -3750,6 +3766,8 @@ impl Render for Shell {
             }
         }
         let call_screen = self.call.clone().filter(|_| self.call_visible);
+        // Teams' call window: the meeting's name in the title bar, no search bar.
+        window.set_window_title(&call_screen.as_ref().map(|c| c.read(cx).title()).unwrap_or_default());
         let prejoin = self.prejoin.as_ref().map(|(p, _)| p.clone());
         let call_bar = self.call.clone().filter(|_| !self.call_visible).map(|call| {
             let c = call.read(cx);
@@ -3809,7 +3827,7 @@ impl Render for Shell {
                 .into_any_element(),
         };
         let status_el = self.render_status(cx);
-        let top_bar = top_search.map(|input| self.render_top_bar(input, cx).into_any_element());
+        let top_bar = top_search.filter(|_| !self.call_visible || self.call.is_none()).map(|input| self.render_top_bar(input, cx).into_any_element());
         let theme = cx.theme();
         div()
             .flex()

@@ -241,7 +241,7 @@ impl CallView {
             div()
                 .id("call-raised-hands")
                 .absolute()
-                .top(px(64.))
+                .top(px(super::bar::BAR_H + 8.))
                 .left(px(16.))
                 .max_w(px(420.))
                 .px_3()

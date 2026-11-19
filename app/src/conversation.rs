@@ -206,6 +206,8 @@ pub struct ConversationView {
     body: Option<AnyView>,
     /// Header chat management (rename, people, "…"), set by the shell.
     manage: Option<Entity<crate::chat_manage::ChatManage>>,
+    /// No header: the meeting chat next to a call has the panel's own.
+    pub headerless: bool,
     /// The pointer is over that Join (gpui's hover state, for `call::join_activation`). Kept here
     /// because gpui only reports hover changes: state made in `render` would reset on every frame.
     join_hovered: bool,
@@ -302,6 +304,7 @@ impl ConversationView {
             header_extra: None,
             body: None,
             manage: None,
+            headerless: false,
             join_hovered: false,
             last_read: None,
             window_active,
@@ -1936,7 +1939,7 @@ impl ConversationView {
             });
         div()
             .absolute()
-            .top(px(-22.))
+            .top(px(-30.))
             .right(rems(0.5))
             .flex()
             .items_center()
@@ -1958,9 +1961,8 @@ impl ConversationView {
             .child(div().w(px(1.)).h(rems(1.25)).mx_1().bg(theme.border))
             .child(
                 button("bar-quote".into())
-                    .text_xl()
                     .tooltip(|window, cx| Tooltip::new("Quote").build(window, cx))
-                    .child("99")
+                    .child(Icon::empty().path("icons/quote.svg").size_4())
                     .on_click(cx.listener(move |view, _, window, cx| view.quote_or_reply(&id, window, cx))),
             )
             .child(actions)
@@ -2514,7 +2516,7 @@ impl Render for ConversationView {
             .flex_col()
             .size_full()
             .bg(theme::palette(cx).chat_bg)
-            .child(header)
+            .when(!self.headerless, |d| d.child(header))
             .children(error)
             .children(notice)
             .children(seeking)

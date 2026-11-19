@@ -16,6 +16,13 @@ use crate::self_view::SelfView;
 use crate::video_tile::{self, GAP, Layout, PAD, Person, Rect, STRIP_H};
 
 const MUTED_TEXT: u32 = 0xadadad;
+const INITIALS_BG: u32 = 0x464775;
+const INITIALS_TEXT: u32 = 0xe8e9fc;
+
+/// "Test call bot" → "TC": the first letters of the first two words.
+fn initials(name: &str) -> String {
+    crate::avatar::initials_name(name).split_whitespace().take(2).filter_map(|w| w.chars().next()).flat_map(char::to_uppercase).collect()
+}
 
 pub struct VideoStage {
     call: WeakEntity<CallView>,
@@ -106,8 +113,23 @@ impl VideoStage {
     fn tile(&self, call: &CallView, camera_on: bool, ix: usize, rect: Rect, person: &Person) -> AnyElement {
         let lines = &call.lines;
         let size = (rect.2, rect.3);
-        let avatar_size = (size.1 * 0.4).clamp(32., 96.);
-        let avatar = crate::avatar::person(&self.backend, Some(&person.mri), &person.name).with_size(gpui_component::Size::Size(px(avatar_size))).into_any_element();
+        // Teams' tiles: the photo in a circle of about a third of the tile's height.
+        let avatar_size = (size.1 * 0.38).clamp(32., 200.);
+        let avatar = match self.backend.avatar(&person.mri, &person.name) {
+            Some(image) => gpui_component::avatar::Avatar::new().src(gpui::ImageSource::Image(image)).with_size(gpui_component::Size::Size(px(avatar_size))).into_any_element(),
+            // The initials in the stage's own dark colours (the themed fallback is pale in light theme).
+            None => div()
+                .size(px(avatar_size))
+                .rounded_full()
+                .bg(rgb(INITIALS_BG))
+                .text_color(rgb(INITIALS_TEXT))
+                .text_size(px(avatar_size * 0.36))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(initials(&person.name))
+                .into_any_element(),
+        };
         let picture = if person.me { self.self_view.frame().filter(|_| camera_on) } else { self.frame(lines, person.camera) };
         div()
             .absolute()
@@ -145,8 +167,9 @@ impl Render for VideoStage {
         let people = call.people();
         let share = call.remote_share(&people);
         let (lines, camera_on) = (call.lines.clone(), call.camera_on());
-        // Everyone else on the stage and our own camera floating in the corner; alone, our tile.
-        let floating = people.iter().find(|p| p.me).filter(|_| people.len() > 1).cloned();
+        // 1:1: the other person on the stage and our own camera floating in the corner (Teams);
+        // alone, or with more people, ours is a tile like the others, first.
+        let floating = people.iter().find(|p| p.me).filter(|_| people.len() == 2).cloned();
         let tiles: Vec<Person> = people.iter().filter(|p| floating.is_none() || !p.me).cloned().collect();
         let (iw, ih) = ((w - 2. * PAD).max(1.), (h - 2. * PAD).max(1.));
         let layout = video_tile::layout(tiles.len(), share.is_some(), iw, (ih - if share.is_some() { STRIP_H } else { 0. }).max(1.));
