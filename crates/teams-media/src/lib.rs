@@ -950,6 +950,11 @@ impl Running {
         self.controls.set_processing(p);
     }
 
+    /// Another mic and speaker (cpal ids): reopened on the next frame.
+    pub fn set_devices(&self, mic: Option<String>, speaker: Option<String>) {
+        *self.controls.devices.lock().unwrap() = Some((mic, speaker));
+    }
+
     pub fn stop(mut self) -> Stats {
         self.stop.store(true, Ordering::Relaxed);
         self.thread.take().and_then(|t| t.join().ok()).unwrap_or_default()

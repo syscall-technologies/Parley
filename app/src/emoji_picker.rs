@@ -1,9 +1,10 @@
 //! Emoji picker popover (reactions and the composer), like Teams: "Find something fun"
 //! search, Recent, and category tabs along the bottom.
 
+use crate::theme::{SPACE_1, SPACE_2};
 use std::sync::Arc;
 
-use gpui::{Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui::{Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, SharedString, Subscription, Window, div, prelude::*, px, rems};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Icon, IconName};
@@ -117,7 +118,7 @@ impl Render for EmojiPicker {
         };
         let theme = cx.theme();
         let empty = shown.is_empty().then(|| {
-            div().p_2().text_sm().text_color(theme.muted_foreground).child(if query.trim().is_empty() {
+            div().p(SPACE_2).text_sm().text_color(theme.muted_foreground).child(if query.trim().is_empty() {
                 "Emoji you use show up here."
             } else {
                 "No emoji found."
@@ -127,7 +128,7 @@ impl Render for EmojiPicker {
             let active = query.trim().is_empty() && tab == self.tab;
             div()
                 .id(SharedString::from(format!("emoji-tab-{}", tab_label(tab))))
-                .size(px(32.))
+                .size(rems(2.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -149,7 +150,7 @@ impl Render for EmojiPicker {
             .w(px(CELL * COLUMNS as f32 + 24.))
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(SPACE_2)
             .child(Input::new(&self.search).suffix(Icon::new(IconName::Search).size_4().text_color(theme.muted_foreground)))
             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
             .child(
@@ -169,7 +170,7 @@ impl Render for EmojiPicker {
                             .items_center()
                             .justify_center()
                             .rounded(px(6.))
-                            .text_size(px(24.))
+                            .text_2xl()
                             .cursor_pointer()
                             .hover(|d| d.bg(theme.list_hover))
                             .tooltip(move |window, cx| Tooltip::new(e.name).build(window, cx))
@@ -177,7 +178,7 @@ impl Render for EmojiPicker {
                             .on_click(cx.listener(move |picker, _, window, cx| picker.pick(e, window, cx)))
                     })),
             )
-            .child(div().pt_1().border_t_1().border_color(theme.border).flex().justify_between().children(tabs))
+            .child(div().pt(SPACE_1).border_t_1().border_color(theme.border).flex().justify_between().children(tabs))
     }
 }
 

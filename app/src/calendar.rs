@@ -1,11 +1,12 @@
 //! Calendar tab: day / work week / week grid, like the Teams calendar.
 
+use crate::theme::{SPACE_HALF, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6};
 use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration as Days, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Timelike};
 use gpui::{
     AnyElement, Context, EventEmitter, FontWeight, Hsla, ScrollHandle, SharedString, Window, div, point, prelude::*,
-    px,
+    px, rems,
 };
 use gpui_component::ActiveTheme;
 use teams_core::calendar::Event;
@@ -144,8 +145,8 @@ impl CalendarView {
         let button = |id: &'static str, text: &'static str, active: bool| {
             div()
                 .id(id)
-                .px_3()
-                .py_1()
+                .px(SPACE_3)
+                .py(SPACE_1)
                 .rounded(px(4.))
                 .border_1()
                 .border_color(if active { theme.primary } else { theme.border })
@@ -155,19 +156,18 @@ impl CalendarView {
                 .child(text)
         };
         div()
-            .h(px(56.))
+            .h(rems(3.5))
             .flex_none()
-            .px_6()
+            .px(SPACE_6)
             .flex()
             .items_center()
-            .gap_2()
+            .gap(SPACE_2)
             .border_b_1()
             .border_color(theme.border)
-            .child(div().text_lg().font_weight(FontWeight::BOLD).mr_4().child("Calendar"))
             .child(button("cal-today", "Today", false).on_click(cx.listener(|v, _, _, cx| v.today(cx))))
             .child(button("cal-prev", "‹", false).on_click(cx.listener(|v, _, _, cx| v.shift(-1, cx))))
             .child(button("cal-next", "›", false).on_click(cx.listener(|v, _, _, cx| v.shift(1, cx))))
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).ml_2().child(label))
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).ml(SPACE_2).child(label))
             .child(div().flex_1())
             .children(self.loading.then(|| div().text_xs().text_color(theme.muted_foreground).child("Loading…")))
             .child(button("cal-day", "Day", self.span == Span::Day).on_click(cx.listener(|v, _, _, cx| v.set_span(Span::Day, cx))))
@@ -187,8 +187,8 @@ impl CalendarView {
             let is_today = *d == today;
             div()
                 .flex_1()
-                .py_2()
-                .px_2()
+                .py(SPACE_2)
+                .px(SPACE_2)
                 .text_sm()
                 .when(is_today, |x| x.text_color(primary).font_weight(FontWeight::BOLD))
                 .child(d.format("%a %e").to_string())
@@ -197,7 +197,7 @@ impl CalendarView {
         let gutter = div().w(px(GUTTER)).flex_none().children((0..24).map(|h| {
             div()
                 .h(px(HOUR_HEIGHT))
-                .pr_2()
+                .pr(SPACE_2)
                 .flex()
                 .justify_end()
                 .text_xs()
@@ -267,11 +267,11 @@ impl CalendarView {
             .h(px(height))
             .left(gpui::relative(lane as f32 * width / 100.))
             .w(gpui::relative(width / 100.))
-            .p(px(2.))
+            .p(SPACE_HALF)
             .child(
                 div()
                     .size_full()
-                    .px_1()
+                    .px(SPACE_1)
                     .rounded(px(4.))
                     .overflow_hidden()
                     .bg(bg)
@@ -307,9 +307,9 @@ impl CalendarView {
             value.filter(|v| !v.is_empty()).map(|v| {
                 div()
                     .flex()
-                    .gap_2()
+                    .gap(SPACE_2)
                     .text_sm()
-                    .child(div().w(px(80.)).flex_none().text_color(theme.muted_foreground).child(label))
+                    .child(div().w(rems(5.)).flex_none().text_color(theme.muted_foreground).child(label))
                     .child(div().min_w_0().child(v))
             })
         };
@@ -330,8 +330,8 @@ impl CalendarView {
         let button = |id: &'static str, text: &'static str, primary: bool| {
             div()
                 .id(id)
-                .px_3()
-                .py_1()
+                .px(SPACE_3)
+                .py(SPACE_1)
                 .rounded(px(4.))
                 .text_sm()
                 .cursor_pointer()
@@ -341,15 +341,15 @@ impl CalendarView {
         };
         Some(
             div()
-                .w(px(340.))
+                .w(rems(21.25))
                 .flex_none()
                 .h_full()
-                .p_4()
+                .p(SPACE_4)
                 .border_l_1()
                 .border_color(theme.border)
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap(SPACE_2)
                 .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(e.subject.clone()))
                 .child(div().text_sm().child(format!(
                     "{} {} – {}",
@@ -362,13 +362,13 @@ impl CalendarView {
                 .children(line("Response", Some(response.into())))
                 .children(e.is_cancelled.then(|| div().text_sm().text_color(theme.danger).child("Cancelled")))
                 .children(e.body_preview.clone().filter(|b| !b.trim().is_empty()).map(|b| {
-                    div().pt_2().text_sm().text_color(theme.muted_foreground).child(b.chars().take(400).collect::<String>())
+                    div().pt(SPACE_2).text_sm().text_color(theme.muted_foreground).child(b.chars().take(400).collect::<String>())
                 }))
                 .child(
                     div()
-                        .pt_2()
+                        .pt(SPACE_2)
                         .flex()
-                        .gap_2()
+                        .gap(SPACE_2)
                         .children(join_here.map(|meeting| {
                             let title = SharedString::from(e.subject.clone());
                             let hover = cx.listener(|view, h: &bool, _, _| view.join_hovered = *h);
@@ -465,7 +465,7 @@ impl Render for CalendarView {
             .flex_col()
             .bg(theme.background)
             .child(toolbar)
-            .children(self.error.clone().map(|e| div().px_6().py_1().text_xs().text_color(theme.danger).child(e)))
+            .children(self.error.clone().map(|e| div().px(SPACE_6).py(SPACE_1).text_xs().text_color(theme.danger).child(e)))
             .child(div().flex_1().min_h_0().flex().child(grid).children(details))
     }
 }

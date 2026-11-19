@@ -2,17 +2,19 @@
 //! `@` mentions (people, and the team, channels, tags or Everyone), pasted images, emoji,
 //! GIF and sticker pickers, edit mode, typing notifications.
 
+use crate::theme::{SPACE_1, SPACE_2, SPACE_3, SPACE_4};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
     Anchor, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, FontWeight, Image, SharedString,
-    Subscription, Window, div, img, prelude::*, px,
+    Subscription, Window, div, img, prelude::*, px, rems,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::popover::Popover;
 use gpui_component::{ActiveTheme, Icon, Sizable};
+use gpui_kit_assets::IconName as Lucide;
 use teams_core::chat::{Mention, Message, Quote};
 use teams_core::csa::Sidebar;
 use teams_core::richtext;
@@ -20,6 +22,7 @@ use teams_core::richtext;
 use crate::backend::{Action, Backend, Draft, PastedImage};
 use crate::emoji_picker::{EmojiPicker, Picked};
 use crate::gif_picker::{self, GifPicker};
+use crate::theme;
 
 /// Teams sends "is typing" at most this often while you type.
 const TYPING_EVERY: Duration = Duration::from_secs(4);
@@ -365,7 +368,7 @@ impl Render for Composer {
             .trigger(
                 Button::new("compose-emoji-btn")
                     .ghost()
-                    .xsmall()
+                    .with_size(theme::toolbar_button(cx))
                     .icon(Icon::empty().path("icons/face-slightly-smiling.svg"))
                     .tooltip("Emoji"),
             )
@@ -394,7 +397,7 @@ impl Render for Composer {
             Popover::new("compose-gif")
                 .anchor(Anchor::BottomLeft)
                 .open(gif_picker.is_some())
-                .trigger(Button::new("compose-gif-btn").ghost().xsmall().icon(Icon::empty().path("icons/sticker.svg")).tooltip(tip))
+                .trigger(Button::new("compose-gif-btn").ghost().with_size(theme::toolbar_button(cx)).icon(Icon::empty().path("icons/sticker.svg")).tooltip(tip))
                 .on_open_change({
                     let weak = weak.clone();
                     move |open, window, cx| {
@@ -413,12 +416,12 @@ impl Render for Composer {
 
         div()
             .flex_none()
-            .px_6()
-            .pb_4()
-            .pt_2()
+            .px(theme::PANE_KEYLINE)
+            .pb(SPACE_4)
+            .pt(SPACE_2)
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(SPACE_1)
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" && (this.editing.is_some() || this.reply_to.is_some() || this.quote.is_some()) {
                     this.cancel(window, cx);
@@ -433,15 +436,15 @@ impl Render for Composer {
                         .border_1()
                         .border_color(theme.border)
                         .bg(theme.background)
-                        .py_1()
+                        .py(SPACE_1)
                         .children(suggestions.into_iter().enumerate().map(|(i, mention)| {
                             let kind = group_label(&mention.mention_type);
                             div()
                                 .id(("mention", i))
-                                .px_3()
-                                .py_1()
+                                .px(SPACE_3)
+                                .py(SPACE_1)
                                 .flex()
-                                .gap_2()
+                                .gap(SPACE_2)
                                 .text_sm()
                                 .cursor_pointer()
                                 .hover(|d| d.bg(theme.list_hover))
@@ -453,18 +456,18 @@ impl Render for Composer {
             })
             .children(banner.map(|b| div().text_xs().text_color(theme.primary).child(b)))
             .when(!self.images.is_empty(), |d| {
-                d.child(div().flex().gap_2().children(self.images.iter().enumerate().map(|(i, (_, image))| {
+                d.child(div().flex().gap(SPACE_2).children(self.images.iter().enumerate().map(|(i, (_, image))| {
                     div()
                         .id(("pasted", i))
                         .relative()
-                        .child(img(image.clone()).h(px(64.)).rounded(px(4.)))
+                        .child(img(image.clone()).h(rems(4.)).rounded(px(4.)))
                         .child(
                             div()
                                 .id(("remove-pasted", i))
                                 .absolute()
                                 .top_0()
                                 .right_0()
-                                .px_1()
+                                .px(SPACE_1)
                                 .text_xs()
                                 .bg(theme.background)
                                 .cursor_pointer()
@@ -478,32 +481,43 @@ impl Render for Composer {
                         )
                 })))
             })
-            .child(
-                div()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
-                    .border_b_2()
-                    .when(self.editing.is_some() || self.reply_to.is_some() || self.quote.is_some(), |d| d.border_color(theme.primary))
-                    .child(Textarea::new(&self.input).on_paste(move |item, _window, cx| {
-                        paste_target.upgrade().is_some_and(|c| c.update(cx, |c, cx| c.paste(item, cx)))
-                    })),
-            )
+            // A rounded field (Messages): the actions sit inside it, at its right, so nothing clips when narrow.
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(div().flex().items_center().gap_1().child(emoji).children(gifs).child(if self.sending {
-                        "Sending…"
-                    } else {
-                        "Enter to send · Shift+Enter for a new line · **bold** _italic_ `code`"
-                    }))
-                    .children(self.error.clone().map(|e| div().text_color(theme.danger).font_weight(FontWeight::MEDIUM).child(e))),
+                    .items_end()
+                    .pl(SPACE_1)
+                    .rounded(px(18.))
+                    .border_1()
+                    .border_color(theme.input)
+                    .bg(theme.background)
+                    .when(self.editing.is_some() || self.reply_to.is_some() || self.quote.is_some(), |d| d.border_color(theme.primary))
+                    .child(div().flex_1().min_w_0().child(Textarea::new(&self.input).appearance(false).on_paste(move |item, _window, cx| {
+                        paste_target.upgrade().is_some_and(|c| c.update(cx, |c, cx| c.paste(item, cx)))
+                    })))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(SPACE_1)
+                            .p(SPACE_1)
+                            .child(emoji)
+                            .children(gifs)
+                            .child(
+                                // Send in the accent: the one primary action here.
+                                Button::new("compose-send")
+                                    .primary()
+                                    .rounded(px(16.))
+                                    .with_size(theme::toolbar_button(cx))
+                                    .icon(Lucide::SendHorizontal)
+                                    .tooltip("Send (Enter) · Shift+Enter for a new line")
+                                    .loading(self.sending)
+                                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                            ),
+                    ),
             )
+            .children(self.error.clone().map(|e| div().text_xs().text_color(theme.danger).font_weight(FontWeight::MEDIUM).child(e)))
             .on_mouse_down(gpui::MouseButton::Left, {
                 let weak = weak.clone();
                 move |_, window, cx| {

@@ -142,7 +142,7 @@ fn run(command: Command, shell: Option<Entity<Shell>>, cx: &mut App) {
         Command::SignOut => {
             crate::show_main_window(cx);
             cx.defer(move |cx| {
-                let (Some(shell), Some(window)) = (shell, cx.windows().into_iter().next()) else { return };
+                let (Some(shell), Some(window)) = (shell, crate::main_window(cx)) else { return };
                 let _ = window.update(cx, |_, window, cx| shell.update(cx, |shell, cx| shell.confirm_sign_out(window, cx)));
             });
         }

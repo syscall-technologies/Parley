@@ -2,13 +2,14 @@
 //! share on the main stage with the cameras in a strip), what to subscribe to for it, and a
 //! tile that draws a decoded frame (zero-copy `surface()`) or the participant's avatar.
 
+use crate::theme::{SPACE_2};
 use gpui::{AnyElement, Hsla, ObjectFit, Pixels, div, prelude::*, px, rgb};
-use gpui_component::{Icon, Sizable as _};
+use gpui_component::Icon;
 use teams_core::video::{FS_1080P, FS_180P, Want, camera_fs};
 
 /// Tiles are 16:9.
 const ASPECT: f32 = 16. / 9.;
-pub const GAP: f32 = 12.;
+pub const GAP: f32 = 6.;
 /// The camera strip under a share.
 pub const STRIP_H: f32 = 132.;
 
@@ -37,11 +38,11 @@ pub enum Layout {
 pub type Rect = (f32, f32, f32, f32);
 
 /// The stage's padding.
-pub const PAD: f32 = 16.;
+pub const PAD: f32 = 8.;
 
-/// The gallery (Teams' grid: 2 side by side, then 2 × 2, 3 × 3 and so on, each tile the largest
-/// 16:9 that fits its cell) for `n` people in `w` × `h`, or the share stage with as many strip
-/// tiles as fit across.
+/// The gallery for `n` people in `w` × `h`: the columns × rows that give the largest 16:9
+/// tiles (Teams' grid fills the stage, e.g. 10 on a tall stage is 3 × 4, not 4 × 3), or the
+/// share stage with as many strip tiles as fit across.
 pub fn layout(n: usize, share: bool, w: f32, h: f32) -> Layout {
     if share {
         let tile_h = STRIP_H - GAP;
@@ -50,12 +51,16 @@ pub fn layout(n: usize, share: bool, w: f32, h: f32) -> Layout {
         return Layout::Share { strip: strip.min(n), tile: (tile_w, tile_h) };
     }
     let n = n.max(1);
-    let cols = (n as f32).sqrt().ceil() as usize;
-    let rows = n.div_ceil(cols);
-    let cell_w = ((w - GAP * (cols - 1) as f32) / cols as f32).max(0.);
-    let cell_h = ((h - GAP * (rows - 1) as f32) / rows as f32).max(0.);
-    let tile = if cell_w / cell_h.max(1.) > ASPECT { (cell_h * ASPECT, cell_h) } else { (cell_w, cell_w / ASPECT) };
-    Layout::Gallery { cols, rows, tile }
+    let fit = |cols: usize| {
+        let rows = n.div_ceil(cols);
+        let cell_w = ((w - GAP * (cols - 1) as f32) / cols as f32).max(0.);
+        let cell_h = ((h - GAP * (rows - 1) as f32) / rows as f32).max(0.);
+        let tile = if cell_w / cell_h.max(1.) > ASPECT { (cell_h * ASPECT, cell_h) } else { (cell_w, cell_w / ASPECT) };
+        Layout::Gallery { cols, rows, tile }
+    };
+    let width = |l: &Layout| if let Layout::Gallery { tile, .. } = l { tile.0 } else { 0. };
+    // The first (fewest columns) of the largest wins a tie.
+    (1..=n).map(fit).fold(fit(1), |best, l| if width(&l) > width(&best) + 0.01 { l } else { best })
 }
 
 /// Where the gallery's `n` tiles go in `w` × `h`, in order: the grid centred, a short last row
@@ -132,16 +137,16 @@ pub fn tile(id: (&'static str, usize), size: (f32, f32), person: &Person, frame:
                 .left_2()
                 .bottom_2()
                 .max_w(px(size.0 - 16.))
-                .px_2()
-                .py_0p5()
+                .h(px(28.))
+                .px(SPACE_2)
                 .rounded(px(4.))
                 .bg(gpui::black().opacity(0.6))
                 .flex()
                 .items_center()
-                .gap_1()
-                .text_xs()
-                .when(person.muted, |d| d.child(Icon::empty().path("icons/mic-off.svg").small()))
-                .child(div().truncate().child(person.name.clone())),
+                .gap(SPACE_2)
+                .text_size(px(14.))
+                .child(div().truncate().child(person.name.clone()))
+                .when(person.muted, |d| d.child(Icon::empty().path("icons/mic-off.svg").size(px(16.)).flex_none())),
         )
         .into_any_element()
 }
@@ -199,11 +204,12 @@ mod tests {
         assert_eq!(layout(1, false, 1600., 900.), Layout::Gallery { cols: 1, rows: 1, tile: (1600., 900.) });
         let (_, _, r) = grid(1, 1300., 900.);
         assert_eq!(r, vec![(0., (900. - 1300. / ASPECT) / 2., 1300., 1300. / ASPECT)]);
-        // Two: side by side, also on a squarish stage (Boss's shot: two stacked full-width tiles
-        // ran over the header and the status bar).
-        let (cols, rows, r) = grid(2, 1270., 960.);
+        // Two: side by side on a wide stage, stacked on a squarish one where that is bigger
+        // (and still inside the stage: the old grid ran over the header).
+        let (cols, rows, r) = grid(2, 1600., 700.);
         assert_eq!((cols, rows), (2, 1));
         assert_eq!(r[0].1, r[1].1, "same row");
+        assert_eq!(grid(2, 1270., 960.).0, 1);
         // Then 2 × 2, 3 × 3: 3 is 2 + 1 with the last one centred, 5 is 3 + 2.
         assert_eq!(grid(3, 1600., 900.).0, 2);
         let (_, _, r) = grid(3, 1600., 900.);
@@ -213,6 +219,25 @@ mod tests {
             (cols, rows)
         };
         assert_eq!([shape(4), shape(5), shape(9), shape(10)], [(2, 2), (3, 2), (3, 3), (4, 3)]);
+        // Boss's 10-person meeting with the chat open: 3 × 4 fills the tall stage (4 × 3 left a
+        // band above and below), the last row's one tile centred.
+        let (cols, rows, r) = grid(10, 1460., 1020.);
+        assert_eq!((cols, rows), (3, 4));
+        assert!(r[0].2 > 440., "tiles {} wide", r[0].2);
+        assert!((r[9].0 + r[9].2 / 2. - 730.).abs() < 0.01, "last row centred");
+        assert!(r[0].1 < 1., "no band above");
+        // 6 on 16:9 is 3 × 2, 7 is 3 + 3 + 1.
+        assert_eq!([shape(6), shape(7)], [(3, 2), (3, 3)]);
+        // Never a smaller tile than the plain square grid.
+        for n in 1..=16 {
+            for (w, h) in [(1600., 900.), (1000., 1000.), (700., 1200.)] {
+                let Layout::Gallery { tile, .. } = layout(n, false, w, h) else { panic!() };
+                let cols = (n as f32).sqrt().ceil() as usize;
+                let rows = n.div_ceil(cols);
+                let sq = ((w - GAP * (cols - 1) as f32) / cols as f32).min((h - GAP * (rows - 1) as f32) / rows as f32 * ASPECT);
+                assert!(tile.0 >= sq - 0.01, "{n} in {w}×{h}: {} < {sq}", tile.0);
+            }
+        }
         // Any window size, tiny and tall ones too (resize).
         for n in 1..=12 {
             for (w, h) in [(1600., 900.), (700., 1200.), (300., 200.), (1270., 960.), (2400., 500.)] {

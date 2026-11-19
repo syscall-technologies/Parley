@@ -1,10 +1,11 @@
 //! Teams' "Saved" page (avatar menu → Saved): the messages we saved, newest first; a click
 //! opens the message in its chat, the bookmark unsaves it.
 
+use crate::theme::{SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5, SPACE_6, SPACE_8};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use gpui::{Context, EventEmitter, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{Context, EventEmitter, FontWeight, SharedString, Window, div, prelude::*, px, rems};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::{ActiveTheme, Icon, Sizable};
 use gpui_kit_assets::IconName as Lucide;
@@ -81,13 +82,13 @@ impl Render for SavedView {
             .id("saved-page")
             .size_full()
             .overflow_y_scroll()
-            .px_8()
-            .py_6()
+            .px(SPACE_8)
+            .py(SPACE_6)
             .flex()
             .flex_col()
             .items_center()
-            .child(div().w_full().max_w(px(900.)).text_xl().font_weight(FontWeight::BOLD).pb_3().child("Saved"));
-        let note = |t: String| div().w_full().max_w(px(900.)).py_2().text_sm().text_color(theme.muted_foreground).child(t);
+            .child(div().w_full().max_w(rems(56.25)).text_xl().font_weight(FontWeight::BOLD).pb(SPACE_3).child("Saved"));
+        let note = |t: String| div().w_full().max_w(rems(56.25)).py(SPACE_2).text_sm().text_color(theme.muted_foreground).child(t);
         let items = match &self.items {
             None => return col.child(note("Loading…".into())),
             Some(Err(e)) => return col.child(note(format!("Couldn't load your saved messages: {e}"))),
@@ -109,29 +110,29 @@ impl Render for SavedView {
                 div()
                     .id(("saved", ix))
                     .w_full()
-                    .max_w(px(900.))
+                    .max_w(rems(56.25))
                     .flex_none()
-                    .px_5()
-                    .py_4()
-                    .mb_3()
+                    .px(SPACE_5)
+                    .py(SPACE_4)
+                    .mb(SPACE_3)
                     .rounded(px(8.))
                     .bg(theme.secondary)
                     .cursor_pointer()
                     .hover(|d| d.bg(theme.list_hover))
                     .flex()
-                    .gap_3()
-                    .child(crate::avatar::person(&self.backend, Some(&s.mri).filter(|m| !m.is_empty()).map(String::as_str), &name))
+                    .gap(SPACE_3)
+                    .child(crate::avatar::sized(crate::avatar::person(&self.backend, Some(&s.mri).filter(|m| !m.is_empty()).map(String::as_str), &name), crate::theme::AVATAR_MD))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap(SPACE_1)
                             .child(
                                 div()
                                     .flex()
-                                    .gap_2()
+                                    .gap(SPACE_2)
                                     .text_sm()
                                     .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
                                     .child(div().text_color(theme.muted_foreground).child(when)),

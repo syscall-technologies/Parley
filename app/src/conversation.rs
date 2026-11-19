@@ -1,5 +1,6 @@
 //! Conversation pane: message history of one chat or channel, plus the composer.
 
+use crate::theme::{SPACE_HALF, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6, SPACE_8};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -39,10 +40,6 @@ const TYPING_TIMEOUT: Duration = Duration::from_secs(6);
 const REPLY_INDENT: f32 = 40.;
 /// Inner side padding of a channel thread card.
 const CARD_PADDING: f32 = 16.;
-/// Chat message text size in the Teams layout, in rems (15 px at 100 %; bubbles use the default).
-const TEAMS_TEXT_SIZE: f32 = 15. / 16.;
-/// Width of the accent bar marking our messages in the Teams layout.
-const ACCENT_BAR: f32 = 3.;
 
 /// Teams only shows read receipts in chats up to this many members.
 const READ_RECEIPT_MAX_MEMBERS: usize = 20;
@@ -208,6 +205,8 @@ pub struct ConversationView {
     body: Option<AnyView>,
     /// Header chat management (rename, people, "…"), set by the shell.
     manage: Option<Entity<crate::chat_manage::ChatManage>>,
+    /// No header: the meeting chat next to a call has the panel's own.
+    pub headerless: bool,
     /// The pointer is over that Join (gpui's hover state, for `call::join_activation`). Kept here
     /// because gpui only reports hover changes: state made in `render` would reset on every frame.
     join_hovered: bool,
@@ -304,6 +303,7 @@ impl ConversationView {
             header_extra: None,
             body: None,
             manage: None,
+            headerless: false,
             join_hovered: false,
             last_read: None,
             window_active,
@@ -422,7 +422,7 @@ impl ConversationView {
                 .id(SharedString::from(format!("seen-{}", message.id)))
                 .flex()
                 .items_center()
-                .gap_1()
+                .gap(SPACE_1)
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(Icon::new(IconName::Eye).size_3())
@@ -792,11 +792,11 @@ impl ConversationView {
             div()
                 .id("pinned-bar")
                 .flex_none()
-                .px_6()
-                .py_2()
+                .px(theme::PANE_KEYLINE)
+                .py(SPACE_2)
                 .flex()
                 .items_center()
-                .gap_3()
+                .gap(SPACE_3)
                 .border_b_1()
                 .border_color(theme.border)
                 .bg(theme.background)
@@ -868,10 +868,10 @@ impl ConversationView {
         Some(
             div()
                 .absolute()
-                .top(px(64.))
-                .right(px(24.))
-                .w(px(320.))
-                .p_4()
+                .top(rems(4.))
+                .right(rems(1.5))
+                .w(rems(20.))
+                .p(SPACE_4)
                 .rounded(px(8.))
                 .border_1()
                 .border_color(theme.border)
@@ -879,13 +879,13 @@ impl ConversationView {
                 .shadow_lg()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(SPACE_1)
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_3()
-                        .child(crate::avatar::person(&self.backend, Some(&card.mri), &card.name))
+                        .gap(SPACE_3)
+                        .child(crate::avatar::sized(crate::avatar::person(&self.backend, Some(&card.mri), &card.name), theme::AVATAR_LG))
                         .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(card.name.clone())),
                 )
                 .children(line(p.and_then(|p| p.job_title.clone())))
@@ -903,14 +903,14 @@ impl ConversationView {
                 .when(p.is_none(), |d| d.child(div().text_xs().text_color(theme.muted_foreground).child("Loading profile…")))
                 .child(
                     div()
-                        .pt_2()
+                        .pt(SPACE_2)
                         .flex()
-                        .gap_2()
+                        .gap(SPACE_2)
                         .child(
                             div()
                                 .id("profile-chat")
-                                .px_3()
-                                .py_1()
+                                .px(SPACE_3)
+                                .py(SPACE_1)
                                 .rounded(px(4.))
                                 .bg(theme.primary)
                                 .text_color(theme.primary_foreground)
@@ -925,8 +925,8 @@ impl ConversationView {
                         .child(
                             div()
                                 .id("profile-close")
-                                .px_3()
-                                .py_1()
+                                .px(SPACE_3)
+                                .py(SPACE_1)
                                 .rounded(px(4.))
                                 .border_1()
                                 .border_color(theme.border)
@@ -1014,11 +1014,11 @@ impl ConversationView {
             .w_full()
             .child(
                 div()
-                    .px(px(24.))
-                    .pt(px(16.))
+                    .px(theme::PANE_KEYLINE)
+                    .pt(SPACE_4)
                     .flex()
                     .items_center()
-                    .gap_4()
+                    .gap(SPACE_4)
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(rule())
@@ -1036,7 +1036,7 @@ impl ConversationView {
             let theme = cx.theme();
             let link = div()
                 .px(px(CARD_PADDING))
-                .pt_3()
+                .pt(SPACE_3)
                 .child(
                     div()
                         .id(SharedString::from(format!("expand-{root}")))
@@ -1093,37 +1093,44 @@ impl ConversationView {
         let palette = theme::palette(cx);
         let theme = cx.theme();
         let card = row.card;
-        // Teams layout (chats): everyone on the left without bubbles, ours marked by an accent bar.
+        // Teams layout (chats): everyone on the left without bubbles.
         let teams = card.is_none() && MessageLayout::current(cx) == MessageLayout::Teams;
-        let top = match (row.show_header, teams) {
-            (true, true) => px(16.),
-            (true, false) => px(14.),
-            (false, _) => px(2.),
+        // Vertical rhythm: every chat row has `SPACE_1` above and below its content (the hover
+        // fill's edges), a new sender's group `SPACE_4` more above, reactions or not. Card rows
+        // keep their own spacing inside the card.
+        let (gap, pad_top, pad_bottom) = match (card.is_some(), row.show_header) {
+            (true, true) => (gpui::rems(0.), SPACE_3, gpui::rems(0.)),
+            (true, false) => (gpui::rems(0.), SPACE_HALF, gpui::rems(0.)),
+            (false, true) => (SPACE_4, SPACE_1, SPACE_1),
+            (false, false) => (gpui::rems(0.), SPACE_1, SPACE_1),
         };
         let indent = if row.thread_reply { px(REPLY_INDENT) } else { px(0.) };
-        let side = if card.is_some() { px(CARD_PADDING) } else { px(24.) };
+        let side: gpui::DefiniteLength = if card.is_some() { px(CARD_PADDING).into() } else { theme::PANE_KEYLINE.into() };
 
         let body = match &row.display {
-            // Membership and renames: Teams draws these as muted rows with an icon, no time.
-            Display::Notice(text) if card.is_none() && let Some(icon) = notice_icon(&message.message_type) => {
+            // Like Teams: system lines sit left, an icon in the avatar column, then the time (calls and
+            // recordings; membership lines have none) and the text.
+            Display::Notice(text) if card.is_none() => {
+                let time = notice_icon(&message.message_type).is_none().then(|| div().flex_none().child(row.time.clone()));
                 return div()
                     .w_full()
                     .px(side)
-                    .pt(px(6.))
+                    .pt(SPACE_2)
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap(SPACE_3)
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(Icon::empty().path(icon).small())
+                    .child(div().w(rems(theme::AVATAR_MD)).flex_none().flex().justify_center().child(notice_icon_for(&message.message_type).size_5()))
+                    .children(time)
                     .child(text.clone())
                     .into_any_element();
             }
             Display::Notice(text) => {
                 let notice = div()
                     .w_full()
-                    .pt(px(10.))
-                    .pb(px(4.))
+                    .pt(SPACE_2)
+                    .pb(SPACE_1)
                     .flex()
                     .justify_center()
                     .text_xs()
@@ -1146,13 +1153,16 @@ impl ConversationView {
                     Some((id, query)) if *id == message.id => (format!("{id}-marked"), crate::search::mark_terms(html, query, palette.mark)),
                     _ => (message.id.clone(), html.clone()),
                 };
+                let fg = theme.foreground;
                 let text_view = |key: String, html: String| {
                     let (images, view, tenant, msg) = (images.clone(), view.clone(), tenant.clone(), message.id.clone());
                     TextView::html(ElementId::Name(key.into()), html)
-                        .when(teams, |t| t.text_size(rems(TEAMS_TEXT_SIZE)))
+                        .text_size(rems(theme::TEXT_BODY))
                         // Like Teams: paragraphs and lists sit line to line (its blank `<p>`s make the gaps).
                         .line_height(relative(1.43))
                         .style(TextViewStyle { paragraph_gap: gpui::rems(0.), ..Default::default() })
+                        // Teams' bullets are body-coloured; the default muted ones read faint.
+                        .list_style(gpui::StyleRefinement::default().text_color(fg))
                         .selectable(true)
                         .image_source(move |uri| images.resolve(uri))
                         .on_link_click(move |url, _, window, cx| {
@@ -1194,7 +1204,7 @@ impl ConversationView {
                                     .flex_none()
                                     .min_w(rems(1.4))
                                     .pr(rems(0.42))
-                                    .when(teams, |d| d.text_size(rems(TEAMS_TEXT_SIZE)))
+                                    .text_size(rems(theme::TEXT_BODY))
                                     .line_height(relative(1.43))
                                     .text_right()
                                     .text_color(theme.muted_foreground)
@@ -1217,6 +1227,11 @@ impl ConversationView {
         };
         if tint.is_some() {
             window.request_animation_frame();
+        } else if self.highlight.as_ref().is_some_and(|(id, _)| *id == message.id) {
+            // The fade is over: drop the search marks with it (Boss asked for them to clear).
+            self.highlight = None;
+            self.marked = None;
+            window.request_animation_frame(); // this frame still drew the marks
         }
         // In a card, messages sit on the card itself (no bubble), ours like everyone else's.
         let bubble_bg = if card.is_some() {
@@ -1226,16 +1241,17 @@ impl ConversationView {
         } else {
             palette.other_bubble
         };
+        let (bubble_bar, row_bar) = if teams { (None, toolbar) } else { (toolbar, None) };
         let bubble = div()
             .relative()
             .when(!teams, |d| {
-                d.when(card.is_none(), |d| d.max_w(px(720.)).px_3().py_2())
+                // Messages-like bubbles: 16 px corners, 12 × 8 px insets.
+                d.when(card.is_none(), |d| d.max_w(rems(42.)).px(SPACE_3).py(SPACE_2).rounded(px(16.)))
                     // Card width, so the hover bar sits at the card's top-right like Teams.
-                    .when(card.is_some(), |d| d.w_full().py(px(2.)))
-                    .rounded(px(6.))
+                    .when(card.is_some(), |d| d.w_full().py(SPACE_HALF).rounded(px(6.)))
                     .bg(tint.map_or(bubble_bg, |a| bubble_bg.blend(theme.primary.opacity(a))))
             })
-            .when(teams, |d| d.w_full().py(px(1.)))
+            .when(teams, |d| d.w_full())
             .children(edited)
             .child(body)
             .when(translated, |d| {
@@ -1243,7 +1259,7 @@ impl ConversationView {
                 d.child(
                     div()
                         .flex()
-                        .gap_1()
+                        .gap(SPACE_1)
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child("Translated ·")
@@ -1259,7 +1275,8 @@ impl ConversationView {
             })
             .children(thumbnails)
             .children(crate::cards::render(&message.id, &row.app_cards, &self.backend.images(), cx))
-            .children(toolbar);
+            // Bubbles: the bar floats over the bubble's top-right corner (Messages' tapbacks).
+            .children(bubble_bar.map(|bar| div().absolute().top(-SPACE_8).right(SPACE_2).child(bar)));
         let bubble = if !can_act {
             bubble.into_any_element()
         } else {
@@ -1272,27 +1289,27 @@ impl ConversationView {
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap_1()
-                .when(teams, |d| d.pt_1())
+                .gap(SPACE_1)
+                .when(teams, |d| d.pt(SPACE_2).gap(SPACE_2))
                 .children(row.reactions.iter().map(|r| {
                     let key = r.key.clone();
                     let emoji = reaction_emoji(&r.key);
                     div()
                         .id(SharedString::from(format!("rx-{}-{}", message.id, r.key)))
-                        .px_2()
+                        .px(SPACE_2)
                         .rounded(px(10.))
                         .border_1()
                         .border_color(if r.mine { theme.primary } else { theme.border })
                         .bg(theme.background)
                         .cursor_pointer()
                         .when(!teams, |d| d.text_xs().child(format!("{emoji} {}", r.count)))
-                        // Like Teams: bigger pills, the count only when someone else joined in.
+                        // Like Teams: emoji-sized pills (24 pt), the count only when someone else joined in.
                         .when(teams, |d| {
-                            d.h(rems(1.75))
+                            d.h(SPACE_6)
                                 .flex()
                                 .items_center()
-                                .rounded(px(14.))
-                                .text_size(rems(1.))
+                                .rounded_full()
+                                .text_sm()
                                 .when(r.mine, |d| d.bg(theme.primary.opacity(0.12)))
                                 .child(if r.count > 1 { format!("{emoji} {}", r.count) } else { emoji })
                         })
@@ -1306,7 +1323,7 @@ impl ConversationView {
                     d.child(
                         div()
                             .id(SharedString::from(format!("rx-add-{}", message.id)))
-                            .size(px(28.))
+                            .size(SPACE_6)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1326,9 +1343,9 @@ impl ConversationView {
                             let id = id.clone();
                             div()
                                 .id(SharedString::from(format!("rx-pick-{key}")))
-                                .px_1()
+                                .px(SPACE_1)
                                 .rounded(px(4.))
-                                .text_size(px(16.))
+                                .text_base()
                                 .cursor_pointer()
                                 .hover(|d| d.bg(theme.list_hover))
                                 .child(emoji)
@@ -1343,16 +1360,16 @@ impl ConversationView {
         // The thread's "Reply" sits at the bottom of its card (any message there replies to its post).
         let reply_to = card.filter(|c| c.bottom).map(|_| id.clone());
 
-        let accent = teams && row.mine;
         let row_el = div()
             .id(SharedString::from(format!("row-{}", message.id)))
+            .relative()
             .w_full()
             .when(teams && self.hovered == Some(ix), |d| d.bg(theme.list_hover))
             .when_some(tint, |d, a| d.bg(theme.primary.opacity(a)))
-            .pt(top)
+            .pt(pad_top)
+            .pb(pad_bottom)
             .pr(side)
-            .pl(side + indent - if accent { px(ACCENT_BAR) } else { px(0.) })
-            .when(accent, |d| d.border_l(px(ACCENT_BAR)).border_color(theme.primary))
+            .pl(if card.is_some() { (px(CARD_PADDING) + indent).into() } else { side })
             .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                 if *hovered {
                     view.hovered = Some(ix);
@@ -1367,7 +1384,7 @@ impl ConversationView {
                 .flex()
                 .flex_col()
                 .items_end()
-                .gap_1()
+                .gap(SPACE_1)
                 .when(row.show_header, |d| {
                     let time = if row.edited { format!("{} · Edited", row.time) } else { row.time.to_string() };
                     d.child(div().text_xs().text_color(theme.muted_foreground).child(time))
@@ -1375,20 +1392,20 @@ impl ConversationView {
                 .child(bubble)
                 .children(reactions)
                 .children(receipt)
+                .map(|row| div().pt(gap).child(row))
                 .into_any_element();
         }
 
         // Thread cards: a full-size avatar on the post, smaller ones on replies (as in Teams).
-        let avatar = if row.thread_root || teams { px(32.) } else { px(24.) };
-        let (avatar_w, avatar_size) =
-            if card.is_some() || teams { (avatar, gpui_component::Size::Size(avatar)) } else { (px(32.), gpui_component::Size::Small) };
+        let avatar = if card.is_some() && !row.thread_root { theme::AVATAR_SM } else { theme::AVATAR_MD };
         let avatar_col = div()
             .id(SharedString::from(format!("avatar-{}", message.id)))
-            .w(avatar_w)
+            .w(rems(avatar))
             .flex_none()
+            .when(teams, |d| d.pt(SPACE_1))
             .cursor_pointer()
             .when(row.show_header, |d| {
-                d.child(crate::avatar::person(&self.backend, Some(&row.sender_mri), &row.sender).with_size(avatar_size))
+                d.child(crate::avatar::sized(crate::avatar::person(&self.backend, Some(&row.sender_mri), &row.sender), avatar))
             })
             .on_click(cx.listener({
                 let id = id.clone();
@@ -1397,8 +1414,9 @@ impl ConversationView {
         let header = row.show_header.then(|| {
             div()
                 .flex()
-                .gap_2()
-                .when(teams, |d| d.items_baseline().text_sm())
+                .gap(SPACE_2)
+                // An 18 px line puts the name's cap height 4 px down: the avatar's `SPACE_1` top.
+                .when(teams, |d| d.items_baseline().text_sm().line_height(rems(18. / 15.)))
                 .when(!teams, |d| d.text_xs())
                 .child(
                     div()
@@ -1414,15 +1432,15 @@ impl ConversationView {
         });
         let row_el = row_el
             .flex()
-            .gap_2()
-            .when(card.is_some_and(|c| c.bottom), |d| d.pb_2())
+            .gap(SPACE_2)
+            .when(card.is_some_and(|c| c.bottom), |d| d.pb(SPACE_2))
             .child(avatar_col)
-            .when(teams, |d| d.gap_3())
+            .when(teams, |d| d.gap(SPACE_3))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .when(!teams, |d| d.gap_1())
+                    .when(!teams, |d| d.gap(SPACE_1))
                     .when(teams || card.is_some(), |d| d.flex_1())
                     .min_w_0()
                     .children(header)
@@ -1430,6 +1448,10 @@ impl ConversationView {
                     .children(reactions)
                     .children(receipt.map(|r| div().flex().justify_end().child(r))),
             )
+            // Teams: the bar pinned to the row's top-right, over its top edge, on the content's
+            // trailing edge. Last child, so it paints over the row's content (a code block's box).
+            .children(row_bar.map(|bar| div().absolute().top(-SPACE_4).right(side).child(bar)))
+            .map(|row| div().pt(gap).child(row))
             .into_any_element();
         let day = self.rows.get(ix).and_then(|r| r.day.clone());
         self.card_frame(row_el, card, day, reply_to, cx)
@@ -1452,7 +1474,7 @@ impl ConversationView {
         let radius = px(8.);
         let day = day.map(|day| {
             let rule = || div().flex_1().h(px(1.)).bg(palette.card_border);
-            div().px(px(CARD_PADDING)).pt_3().flex().items_center().gap_4().text_xs().text_color(muted).child(rule()).child(day).child(rule())
+            div().px(px(CARD_PADDING)).pt(SPACE_3).flex().items_center().gap(SPACE_4).text_xs().text_color(muted).child(rule()).child(day).child(rule())
         });
         let footer = reply_to.map(|id| {
             div()
@@ -1460,25 +1482,26 @@ impl ConversationView {
                 .border_t_1()
                 .border_color(palette.card_border)
                 .px(px(CARD_PADDING))
-                .py_3()
+                .py(SPACE_3)
                 .flex()
                 .items_center()
-                .gap_3()
+                .gap(SPACE_3)
                 .text_sm()
                 .text_color(muted)
                 .cursor_pointer()
                 .hover(|d| d.text_color(cx.theme().foreground))
                 .child(
-                    crate::avatar::person(&self.backend, Some(&format!("8:orgid:{}", self.backend.me)), &self.backend.my_name)
-                        .with_size(gpui_component::Size::Size(px(32.))),
+                    crate::avatar::sized(
+                        crate::avatar::person(&self.backend, Some(&format!("8:orgid:{}", self.backend.me)), &self.backend.my_name),
+                        theme::AVATAR_SM),
                 )
                 .child("Reply in thread")
                 .on_click(cx.listener(move |view, _, window, cx| view.reply(&id, window, cx)))
         });
         // Padding, not margins, around the card: the list measures rows without their margins.
         div()
-            .px_6()
-            .when(card.top, |d| d.pt_4())
+            .px(theme::PANE_KEYLINE)
+            .when(card.top, |d| d.pt(SPACE_4))
             .child(
                 div()
                     .bg(palette.card)
@@ -1529,7 +1552,7 @@ impl ConversationView {
                 }))
                 .on_click(cx.listener(move |view, _, window, cx| view.open_image(msg.clone(), full.clone(), window, cx)))
         });
-        Some(div().pt_1().flex().flex_wrap().gap_2().children(thumbs).into_any_element())
+        Some(div().pt(SPACE_1).flex().flex_wrap().gap(SPACE_2).children(thumbs).into_any_element())
     }
 
     /// Overlay at an inline image's top-right, like Teams: Share and a "…" menu.
@@ -1546,8 +1569,8 @@ impl ConversationView {
             .right_1()
             .flex()
             .items_center()
-            .gap_1()
-            .p(px(2.))
+            .gap(SPACE_1)
+            .p(SPACE_HALF)
             .rounded(px(6.))
             .border_1()
             .border_color(theme.border)
@@ -1556,7 +1579,7 @@ impl ConversationView {
             .child(
                 div()
                     .id(("image-share", i))
-                    .p_1()
+                    .p(SPACE_1)
                     .text_color(theme.muted_foreground)
                     .opacity(0.5)
                     .child(Icon::new(Lucide::Share).size_4())
@@ -1703,15 +1726,15 @@ impl ConversationView {
         let (url, msg, zoom) = (viewer.url.clone(), viewer.msg.clone(), viewer.zoom);
         let accent = cx.theme().primary;
         let button = |id: &'static str, icon: Icon| {
-            div().id(id).p_2().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(gpui::white().opacity(0.1))).child(icon.size_5())
+            div().id(id).p(SPACE_2).rounded(px(4.)).cursor_pointer().hover(|d| d.bg(gpui::white().opacity(0.1))).child(icon.size_5())
         };
         let header = div()
-            .h(px(64.))
+            .h(rems(4.))
             .flex_none()
-            .px_4()
+            .px(SPACE_4)
             .flex()
             .items_center()
-            .gap_3()
+            .gap(SPACE_3)
             .bg(rgb(0x1f1f1f))
             .child(button("viewer-back", Icon::new(IconName::ArrowLeft)).on_click(cx.listener(|view, _, window, cx| view.close_viewer(window, cx))))
             .child(
@@ -1724,7 +1747,7 @@ impl ConversationView {
                     .child(
                         div()
                             .flex()
-                            .gap_2()
+                            .gap(SPACE_2)
                             .text_sm()
                             .text_color(gpui::white().opacity(0.8))
                             .child(div().min_w_0().truncate().child(name.clone()))
@@ -1745,7 +1768,7 @@ impl ConversationView {
             )
             .child(button("viewer-zoom-out", Icon::new(Lucide::ZoomOut)).on_click(cx.listener(|view, _, _, cx| view.zoom(false, cx))))
             .child(button("viewer-zoom-in", Icon::new(Lucide::ZoomIn)).on_click(cx.listener(|view, _, _, cx| view.zoom(true, cx))))
-            .child(div().w(px(1.)).h(px(24.)).bg(gpui::white().opacity(0.3)))
+            .child(div().w(px(1.)).h(rems(1.5)).bg(gpui::white().opacity(0.3)))
             .child(button("viewer-download", Icon::new(Lucide::Download)).on_click(cx.listener({
                 let (url, name) = (url.clone(), name.clone());
                 move |view, _, _, cx| view.download_image(url.clone(), name.clone(), cx)
@@ -1793,7 +1816,7 @@ impl ConversationView {
                     .items_center()
                     .child(
                         div()
-                            .p_2()
+                            .p(SPACE_2)
                             .rounded_full()
                             .cursor_pointer()
                             .hover(|d| d.bg(gpui::white().opacity(0.1)))
@@ -1806,26 +1829,26 @@ impl ConversationView {
             .relative()
             .flex_1()
             .min_h_0()
-            .px(px(64.))
-            .py_6()
+            .px(rems(4.))
+            .py(SPACE_6)
             .child(image)
             .children(arrow("viewer-prev", IconName::ChevronLeft, -1))
             .children(arrow("viewer-next", IconName::ChevronRight, 1))
             .children(self.notice.clone().map(|n| {
                 div().absolute().bottom_2().left_0().right_0().flex().justify_center().child(
-                    div().px_3().py_1().rounded(px(6.)).bg(rgb(0x1f1f1f)).text_sm().child(n),
+                    div().px(SPACE_3).py(SPACE_1).rounded(px(6.)).bg(rgb(0x1f1f1f)).text_sm().child(n),
                 )
             }));
         // The conversation's images, the current one framed.
         let strip = (gallery.len() > 1).then(|| {
-            div().id("viewer-strip").flex_none().flex().justify_center().gap_2().pb_3().overflow_x_scroll().children(
+            div().id("viewer-strip").flex_none().flex().justify_center().gap(SPACE_2).pb(SPACE_3).overflow_x_scroll().children(
                 gallery.iter().enumerate().map(|(n, (ix, image))| {
                     let (msg, full) = (self.messages[self.rows[*ix].msg].id.clone(), image.full_url.clone());
                     div()
                         .id(("viewer-thumb", n))
                         .flex_none()
-                        .w(px(96.))
-                        .h(px(64.))
+                        .w(rems(6.))
+                        .h(rems(4.))
                         .rounded(px(4.))
                         .overflow_hidden()
                         .border_2()
@@ -1878,11 +1901,11 @@ impl ConversationView {
         let button = |name: String| {
             div()
                 .id(SharedString::from(name))
-                .size(px(32.))
+                .size(px(28.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(4.))
+                .rounded_full()
                 .cursor_pointer()
                 .hover(|d| d.bg(theme.list_hover))
         };
@@ -1894,7 +1917,7 @@ impl ConversationView {
             .trigger(
                 Button::new(SharedString::from(format!("more-rx-btn-{id}")))
                     .ghost()
-                    .size(px(32.))
+                    .size(px(28.))
                     .icon(Icon::empty().path("icons/face-slightly-smiling-plus.svg"))
                     .tooltip("More reactions"),
             )
@@ -1913,7 +1936,7 @@ impl ConversationView {
             .when_some(picker, |p, picker| p.content(move |_, _, _| picker.clone()));
         let actions = Button::new(SharedString::from(format!("bar-more-{id}")))
             .ghost()
-            .size(px(32.))
+            .size(px(28.))
             .icon(IconName::Ellipsis)
             .tooltip("More actions")
             .dropdown_menu_with_anchor(Anchor::TopRight, menu)
@@ -1926,20 +1949,19 @@ impl ConversationView {
                     });
                 }
             });
+        // A floating capsule (Messages' tapback bar): full radius, a soft shadow, 28 px targets.
         div()
-            .absolute()
-            .top(px(-22.))
-            .right(px(8.))
             .flex()
             .items_center()
-            .gap(px(2.))
-            .p(px(2.))
-            .rounded(px(6.))
+            .gap(SPACE_HALF)
+            .px(SPACE_1)
+            .py(SPACE_HALF)
+            .rounded_full()
             .border_1()
             .border_color(theme.border)
-            .bg(theme.background)
-            .shadow_sm()
-            .text_size(px(18.))
+            .bg(theme.popover)
+            .shadow_md()
+            .text_base()
             .children(QUICK_REACTIONS.iter().map(|&(key, emoji)| {
                 let id = id.clone();
                 button(format!("q-{key}"))
@@ -1947,12 +1969,11 @@ impl ConversationView {
                     .on_click(cx.listener(move |view, _, _, cx| view.toggle_reaction(&id, key, cx)))
             }))
             .child(more)
-            .child(div().w(px(1.)).h(px(20.)).mx_1().bg(theme.border))
+            .child(div().w(px(1.)).h(rems(1.25)).mx(SPACE_1).bg(theme.border))
             .child(
                 button("bar-quote".into())
-                    .text_size(px(20.))
                     .tooltip(|window, cx| Tooltip::new("Quote").build(window, cx))
-                    .child("99")
+                    .child(Icon::empty().path("icons/quote.svg").size_4())
                     .on_click(cx.listener(move |view, _, window, cx| view.quote_or_reply(&id, window, cx))),
             )
             .child(actions)
@@ -2064,6 +2085,17 @@ fn step(current: usize, len: usize, delta: isize) -> Option<usize> {
     current.checked_add_signed(delta).filter(|&n| n < len)
 }
 
+/// A system line's icon: the membership ones above, a camera for calls, a record dot for recordings.
+fn notice_icon_for(message_type: &str) -> Icon {
+    match (notice_icon(message_type), message_type) {
+        (Some(path), _) => Icon::empty().path(path),
+        (None, "RichText/Media_CallRecording") => Icon::new(Lucide::CircleDot),
+        (None, "RichText/Media_CallTranscript") => Icon::new(Lucide::FileText),
+        (None, "Event/Call") => Icon::empty().path("icons/video.svg"),
+        _ => Icon::new(Lucide::Info),
+    }
+}
+
 fn notice_icon(message_type: &str) -> Option<&'static str> {
     match message_type {
         "ThreadActivity/AddMember" | "ThreadActivity/MemberJoined" => Some("icons/user-plus.svg"),
@@ -2152,6 +2184,10 @@ fn chat_rows(messages: &[Message], me: &str, displays: &mut Displays) -> Vec<Row
             row.time = t.with_timezone(&Local).format("%H:%M").to_string().into();
         }
         prev = Some((m.sender_mri(), at, matches!(row.display, Display::Notice(_))));
+        // Teams shows a repeated system line once ("Meeting recording available" twice in a row).
+        if row.day.is_none() && matches!(row.display, Display::Notice(_)) && out.last().is_some_and(|p: &Row| p.display == row.display) {
+            continue;
+        }
         out.push(row);
     }
     out
@@ -2268,10 +2304,10 @@ fn render_quote(name: String, time_ms: Option<i64>, text: String, cx: &App) -> A
     let (theme, palette) = (cx.theme(), theme::palette(cx));
     let time = time_ms.and_then(DateTime::from_timestamp_millis).map(|t| t.with_timezone(&Local).format("%d/%m/%Y %H:%M").to_string());
     let card = div()
-        .max_w(px(560.))
+        .max_w(rems(35.))
         .flex()
-        .gap(px(10.))
-        .p(px(8.))
+        .gap(SPACE_2)
+        .p(SPACE_2)
         .rounded(px(4.))
         .border_1()
         .border_color(palette.card_border)
@@ -2281,8 +2317,8 @@ fn render_quote(name: String, time_ms: Option<i64>, text: String, cx: &App) -> A
                 .flex()
                 .flex_col()
                 .min_w_0()
-                .gap(px(2.))
-                .child(div().flex().gap(px(8.)).text_sm().text_color(theme.muted_foreground).child(name).children(time))
+                .gap(SPACE_HALF)
+                .child(div().flex().gap(SPACE_2).text_sm().text_color(theme.muted_foreground).child(name).children(time))
                 .child(div().text_color(theme.foreground).child(text)),
         );
     // Sized to its content like Teams, not stretched to the message width.
@@ -2309,7 +2345,7 @@ fn render_code(id: String, language: Option<String>, lines: Vec<Vec<(String, Opt
         }
         div()
             .flex()
-            .gap(px(16.))
+            .gap(SPACE_4)
             .child(div().w(px(8. * digits + 8.)).flex_none().text_right().text_color(theme.muted_foreground).child((n + 1).to_string()))
             .child(div().flex_none().child(gpui::StyledText::new(text).with_highlights(highlights)))
     });
@@ -2330,15 +2366,15 @@ fn render_code(id: String, language: Option<String>, lines: Vec<Vec<(String, Opt
                 .flex()
                 .items_center()
                 .justify_between()
-                .px(px(12.))
-                .py(px(4.))
+                .px(SPACE_3)
+                .py(SPACE_1)
                 .border_b_1()
                 .border_color(palette.card_border)
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(SPACE_2)
                         .text_sm()
                         .text_color(theme.muted_foreground)
                         .child(Icon::new(Lucide::SquareCode).small())
@@ -2350,8 +2386,8 @@ fn render_code(id: String, language: Option<String>, lines: Vec<Vec<(String, Opt
             div()
                 .id(ElementId::Name(id.into()))
                 .overflow_x_scroll()
-                .px(px(12.))
-                .py(px(10.))
+                .px(SPACE_3)
+                .py(SPACE_2)
                 .font_family(theme.mono_font_family.clone())
                 .text_sm()
                 .line_height(relative(1.6))
@@ -2421,18 +2457,20 @@ impl Render for ConversationView {
         let manage = self.manage.clone();
         let title = match &manage {
             Some(m) => m.update(cx, |m, cx| m.render_title(self.title.clone(), cx)),
-            None => div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()).into_any_element(),
+            None => div().min_w_0().truncate().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()).into_any_element(),
         };
         let manage_buttons = manage.as_ref().map(|m| m.update(cx, |m, cx| m.render_buttons(cx)));
         let people = manage.as_ref().and_then(|m| m.update(cx, |m, cx| m.render_panel(cx)));
         let theme = cx.theme();
+        // Leading edge on the keyline; trailing ghost buttons' glyphs (4 px in) on it too.
         let header = div()
             .h(rems(3.5))
             .flex_none()
-            .px_6()
+            .pl(theme::PANE_KEYLINE)
+            .pr(theme::PANE_KEYLINE - SPACE_1)
             .flex()
             .items_center()
-            .gap_3()
+            .gap(SPACE_3)
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.background)
@@ -2477,13 +2515,13 @@ impl Render for ConversationView {
                         (button, None)
                     }
                 };
-                div().ml_auto().flex_none().flex().items_center().gap_1().child(button).children(browser)
+                div().ml_auto().flex_none().flex().items_center().gap(SPACE_1).child(button).children(browser)
             }))
             .children(manage_buttons.map(|b| div().when(self.join.is_none(), |d| d.ml_auto()).child(b)));
-        let error = self.error.clone().map(|e| div().px_6().py_1().text_xs().text_color(theme.danger).child(e));
-        let notice = self.notice.clone().map(|n| div().px_6().py_1().text_xs().text_color(theme.muted_foreground).child(n));
+        let error = self.error.clone().map(|e| div().px(theme::PANE_KEYLINE).py(SPACE_1).text_xs().text_color(theme.danger).child(e));
+        let notice = self.notice.clone().map(|n| div().px(theme::PANE_KEYLINE).py(SPACE_1).text_xs().text_color(theme.muted_foreground).child(n));
         let seeking = self.jump.as_ref().filter(|j| j.pages > 0).map(|_| {
-            div().px_6().py_1().text_xs().text_color(theme.muted_foreground).child("Finding the message in older history…")
+            div().px(theme::PANE_KEYLINE).py(SPACE_1).text_xs().text_color(theme.muted_foreground).child("Finding the message in older history…")
         });
         div()
             .relative()
@@ -2491,13 +2529,13 @@ impl Render for ConversationView {
             .flex_col()
             .size_full()
             .bg(theme::palette(cx).chat_bg)
-            .child(header)
+            .when(!self.headerless, |d| d.child(header))
             .children(error)
             .children(notice)
             .children(seeking)
             .when_some(self.body.clone(), |d, body| d.child(div().flex_1().min_h_0().child(body)))
             .when(self.body.is_none(), |d| {
-                d.children(self.render_pinned_bar(cx)).child(list(self.list.clone(), cx.processor(Self::render_row)).flex_1().pb_4()).child(composer)
+                d.children(self.render_pinned_bar(cx)).child(list(self.list.clone(), cx.processor(Self::render_row)).flex_1().pb(SPACE_4)).child(composer)
             })
             .children(profile_card)
             .children(people)
@@ -2659,6 +2697,14 @@ mod tests {
         let m = |id: &str| Message { id: id.into(), message_type: "Text".into(), ..Default::default() };
         let rows = chat_rows(&[m("1"), m("2")], "me", &mut Displays::default());
         assert!(rows.iter().all(|r| r.card.is_none()));
+    }
+
+    #[test]
+    fn repeated_system_lines_collapse() {
+        let m = |id: &str, t: &str| Message { id: id.into(), message_type: t.into(), ..Default::default() };
+        let rec = "RichText/Media_CallRecording";
+        let rows = chat_rows(&[m("1", rec), m("2", rec), m("3", "RichText/Media_CallTranscript"), m("4", rec)], "me", &mut Displays::default());
+        assert_eq!(rows.iter().map(|r| r.msg).collect::<Vec<_>>(), [0, 2, 3]);
     }
 
     #[test]

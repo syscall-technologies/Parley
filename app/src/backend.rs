@@ -14,7 +14,7 @@ use teams_core::presence::{self, Availability, PresenceBatch};
 use teams_core::trouter::{self, Event};
 use teams_core::session::SignOut;
 use teams_core::{Session, ams, calling, funstuff};
-use teams_media::audio::AudioConfig;
+use teams_media::audio::{AudioConfig, Sink, Source};
 use teams_media::share::Quality;
 use teams_store::{Store, sync};
 use tokio::runtime::Runtime;
@@ -409,6 +409,10 @@ impl Backend {
 
     /// Fire-and-forget read receipt up to `message`.
     pub fn mark_read(&self, message: Message) {
+        // Screenshot runs open chats without marking them read on the live account.
+        if std::env::var_os("PARLEY_DEBUG_SEND_DRY").is_some() {
+            return;
+        }
         let session = self.session.clone();
         self.spawn(async move {
             if let Err(e) = chat::mark_read(&session, &message.conversation_id, &message).await {
@@ -973,6 +977,10 @@ pub enum CallUpdate {
 enum CallCmd {
     Mute(bool),
     Processing(teams_media::audio::Processing),
+    /// The mic and speaker (cpal ids, `None` = the system default).
+    Devices(Option<String>, Option<String>),
+    /// The camera used from its next start (`AVCaptureDevice.uniqueID`).
+    CameraDevice(Option<String>),
     #[cfg(target_os = "macos")]
     Share(Option<teams_media::screen::Source>),
     Camera(bool),
@@ -1019,6 +1027,16 @@ impl CallHandle {
     /// Echo cancellation and noise suppression, applied live.
     pub fn set_processing(&self, p: teams_media::audio::Processing) {
         let _ = self.cmd.send(CallCmd::Processing(p));
+    }
+
+    /// Another mic and speaker, switched live.
+    pub fn set_devices(&self, mic: Option<String>, speaker: Option<String>) {
+        let _ = self.cmd.send(CallCmd::Devices(mic, speaker));
+    }
+
+    /// The camera for its next start (turn it off and on to switch a running one).
+    pub fn set_camera_device(&self, id: Option<String>) {
+        let _ = self.cmd.send(CallCmd::CameraDevice(id));
     }
 
     /// Share a display or window (`Some`), or stop sharing (`None`).
@@ -1100,7 +1118,7 @@ async fn run_call(
     muted: bool,
     quality: Quality,
     video: Arc<teams_media::video::VideoFrames>,
-    webcam: Webcam,
+    mut webcam: Webcam,
     mut cmds: mpsc::UnboundedReceiver<CallCmd>,
     updates: &mpsc::UnboundedSender<CallUpdate>,
 ) -> Result<()> {
@@ -1109,7 +1127,7 @@ async fn run_call(
     let trouter_task = tokio::spawn(trouter::run_as(session.clone(), epid.clone(), &calling::TROUTER, tr_tx));
     let mut call = None;
     let mut running = None;
-    let r = call_loop(&session, me, target, audio, muted, quality, video, &webcam, &mut cmds, &mut tr_rx, &mut call, &mut running, updates).await;
+    let r = call_loop(&session, me, target, audio, muted, quality, video, &mut webcam, &mut cmds, &mut tr_rx, &mut call, &mut running, updates).await;
     if let Some(c) = call.as_ref().filter(|c: &&calling::Call| c.conversation.is_some()) {
         match c.leave(&session).await {
             Ok(()) => log::info!("call: left"),
@@ -1135,7 +1153,7 @@ async fn call_loop(
     mut muted: bool,
     #[allow(unused_variables)] quality: Quality,
     video: Arc<teams_media::video::VideoFrames>,
-    webcam: &Webcam,
+    webcam: &mut Webcam,
     cmds: &mut mpsc::UnboundedReceiver<CallCmd>,
     tr_rx: &mut mpsc::UnboundedReceiver<Event>,
     call: &mut Option<calling::Call>,
@@ -1224,6 +1242,21 @@ async fn call_loop(
                     }
                     log::info!("call: audio processing {p:?}");
                 }
+                Some(CallCmd::Devices(mic, speaker)) => {
+                    match (running.as_ref(), audio.as_mut()) {
+                        (Some(m), _) => m.set_devices(mic, speaker),
+                        (None, Some(a)) => {
+                            if let Source::Mic(_) = a.source {
+                                a.source = Source::Mic(mic);
+                            }
+                            if let Sink::Speaker(_) = a.sink {
+                                a.sink = Sink::Speaker(speaker);
+                            }
+                        }
+                        (None, None) => {}
+                    }
+                }
+                Some(CallCmd::CameraDevice(id)) => webcam.device = id,
                 #[cfg(target_os = "macos")]
                 Some(CallCmd::Share(Some(source))) => {
                     let started = match running.as_ref() {
