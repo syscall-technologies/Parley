@@ -22,7 +22,7 @@ pub enum Filter {
 
 impl Filter {
     pub const CHIPS: [(Filter, &'static str); 4] =
-        [(Filter::Unread, "Unread"), (Filter::Channels, "Channels"), (Filter::Chats, "Chats"), (Filter::Meetings, "Meeting chats")];
+        [(Filter::Unread, "Unread"), (Filter::Channels, "Channels"), (Filter::Chats, "Chats"), (Filter::Meetings, "Meetings")];
 }
 
 /// A user section (CSA conversation folder).

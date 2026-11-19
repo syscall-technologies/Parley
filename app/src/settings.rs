@@ -126,9 +126,9 @@ pub enum ThemePref {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub enum MessageLayout {
     /// Like Teams: everyone left-aligned, no bubbles, ours marked by an accent bar.
-    #[default]
     Teams,
-    /// Ours right-aligned, everyone in bubbles.
+    /// Ours right-aligned, everyone in bubbles (Messages); the Mac look's default.
+    #[default]
     Bubbles,
 }
 

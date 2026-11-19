@@ -163,7 +163,6 @@ impl CalendarView {
             .gap_2()
             .border_b_1()
             .border_color(theme.border)
-            .child(div().text_lg().font_weight(FontWeight::BOLD).mr_4().child("Calendar"))
             .child(button("cal-today", "Today", false).on_click(cx.listener(|v, _, _, cx| v.today(cx))))
             .child(button("cal-prev", "‹", false).on_click(cx.listener(|v, _, _, cx| v.shift(-1, cx))))
             .child(button("cal-next", "›", false).on_click(cx.listener(|v, _, _, cx| v.shift(1, cx))))

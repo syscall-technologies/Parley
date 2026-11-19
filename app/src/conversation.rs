@@ -1154,7 +1154,7 @@ impl ConversationView {
                 let text_view = |key: String, html: String| {
                     let (images, view, tenant, msg) = (images.clone(), view.clone(), tenant.clone(), message.id.clone());
                     TextView::html(ElementId::Name(key.into()), html)
-                        .when(teams, |t| t.text_size(rems(theme::TEXT_BODY)))
+                        .text_size(rems(theme::TEXT_BODY))
                         // Like Teams: paragraphs and lists sit line to line (its blank `<p>`s make the gaps).
                         .line_height(relative(1.43))
                         .style(TextViewStyle { paragraph_gap: gpui::rems(0.), ..Default::default() })
@@ -1201,7 +1201,7 @@ impl ConversationView {
                                     .flex_none()
                                     .min_w(rems(1.4))
                                     .pr(rems(0.42))
-                                    .when(teams, |d| d.text_size(rems(theme::TEXT_BODY)))
+                                    .text_size(rems(theme::TEXT_BODY))
                                     .line_height(relative(1.43))
                                     .text_right()
                                     .text_color(theme.muted_foreground)
@@ -1241,10 +1241,10 @@ impl ConversationView {
         let bubble = div()
             .relative()
             .when(!teams, |d| {
-                d.when(card.is_none(), |d| d.max_w(rems(45.)).px_3().py_2())
+                // Messages-like bubbles: 16 px corners, 12 × 7 px insets.
+                d.when(card.is_none(), |d| d.max_w(rems(42.)).px(px(12.)).py(px(7.)).rounded(px(16.)))
                     // Card width, so the hover bar sits at the card's top-right like Teams.
-                    .when(card.is_some(), |d| d.w_full().py(px(2.)))
-                    .rounded(px(6.))
+                    .when(card.is_some(), |d| d.w_full().py(px(2.)).rounded(px(6.)))
                     .bg(tint.map_or(bubble_bg, |a| bubble_bg.blend(theme.primary.opacity(a))))
             })
             .when(teams, |d| d.w_full().py(px(1.)))
@@ -1889,11 +1889,11 @@ impl ConversationView {
         let button = |name: String| {
             div()
                 .id(SharedString::from(name))
-                .size(rems(2.))
+                .size(px(28.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(4.))
+                .rounded_full()
                 .cursor_pointer()
                 .hover(|d| d.bg(theme.list_hover))
         };
@@ -1905,7 +1905,7 @@ impl ConversationView {
             .trigger(
                 Button::new(SharedString::from(format!("more-rx-btn-{id}")))
                     .ghost()
-                    .size(rems(2.))
+                    .size(px(28.))
                     .icon(Icon::empty().path("icons/face-slightly-smiling-plus.svg"))
                     .tooltip("More reactions"),
             )
@@ -1924,7 +1924,7 @@ impl ConversationView {
             .when_some(picker, |p, picker| p.content(move |_, _, _| picker.clone()));
         let actions = Button::new(SharedString::from(format!("bar-more-{id}")))
             .ghost()
-            .size(rems(2.))
+            .size(px(28.))
             .icon(IconName::Ellipsis)
             .tooltip("More actions")
             .dropdown_menu_with_anchor(Anchor::TopRight, menu)
@@ -1937,6 +1937,7 @@ impl ConversationView {
                     });
                 }
             });
+        // A floating capsule (Messages' tapback bar): full radius, a soft shadow, 28 px targets.
         div()
             .absolute()
             .top(px(-30.))
@@ -1944,13 +1945,14 @@ impl ConversationView {
             .flex()
             .items_center()
             .gap(px(2.))
-            .p(px(2.))
-            .rounded(px(6.))
+            .px(px(4.))
+            .py(px(2.))
+            .rounded_full()
             .border_1()
             .border_color(theme.border)
-            .bg(theme.background)
-            .shadow_sm()
-            .text_lg()
+            .bg(theme.popover)
+            .shadow_md()
+            .text_base()
             .children(QUICK_REACTIONS.iter().map(|&(key, emoji)| {
                 let id = id.clone();
                 button(format!("q-{key}"))

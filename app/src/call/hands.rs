@@ -198,10 +198,10 @@ impl CallView {
                     .on_click(cx.listener(move |view, _, _, cx| view.react(name, cx)))
             });
             gpui::deferred(
-                gpui::anchored().snap_to_window_with_margin(px(8.)).child(
+                gpui::anchored().anchor(gpui::Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(
                     div()
                         .id("call-react-menu")
-                        .mt_2()
+                        .mb_2()
                         .flex()
                         .gap_1()
                         .p_1()
@@ -241,7 +241,7 @@ impl CallView {
             div()
                 .id("call-raised-hands")
                 .absolute()
-                .top(px(super::bar::BAR_H + 8.))
+                .top(px(8.))
                 .left(px(16.))
                 .max_w(px(420.))
                 .px_3()

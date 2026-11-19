@@ -91,9 +91,8 @@ pub fn join_activation(event: &gpui::ClickEvent, pointer_over: bool) -> Option<&
     }
 }
 
-// Teams' meeting stage is dark in both themes.
-const STAGE: u32 = 0x141414;
-const BAR: u32 = 0x1f1f1f;
+// The meeting stage is dark in both themes (FaceTime, Teams).
+const STAGE: u32 = 0x1c1c1e;
 const TILE: u32 = 0x292929;
 const TEXT: u32 = 0xffffff;
 const MUTED_TEXT: u32 = 0xadadad;
@@ -845,20 +844,22 @@ impl Render for CallView {
             .flex_col()
             .bg(rgb(STAGE))
             .text_color(rgb(TEXT))
-            .child(self.top.clone().cached(StyleRefinement::default().w_full().h(px(bar::BAR_H)).flex_none()))
             .children(status.map(|s| div().px_4().py_1().bg(rgb(ERROR_STRIP)).text_sm().child(s)))
             .children(self.share_status())
             .children(self.sharing_banner(cx))
             .children(self.lobby_banner(cx));
+        // The capsule floats over the stage's bottom edge, centred on it; the stage keeps clear of it.
+        let capsule = div().absolute().left_0().right_0().bottom(px(bar::BAR_GAP)).child(self.top.clone().cached(StyleRefinement::default().w_full().h(px(bar::BAR_H))));
+        let clearance = px(bar::BAR_H + 2. * bar::BAR_GAP);
         let root = if self.in_lobby && !self.ended() {
-            root.child(self.lobby_wait(cx))
+            root.child(div().relative().flex_1().min_h_0().flex().flex_col().pb(clearance).child(self.lobby_wait(cx)).child(capsule))
         } else {
             root.child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(self.stage.clone())
+                    .child(div().relative().flex_1().min_w_0().h_full().flex().pb(clearance).child(self.stage.clone()).child(capsule))
                     .when(self.side == Side::People, |d| d.child(self.panel.clone().cached(StyleRefinement::default().w(px(PANEL_W)).h_full().flex_none())))
                     .children(self.chat_panel(cx)),
             )

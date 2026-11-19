@@ -37,6 +37,35 @@ pub fn set_app_icon() {
 #[cfg(not(target_os = "macos"))]
 pub fn set_app_icon() {}
 
+/// The accent colour chosen in System Settings as `0xRRGGBB`, or `None` for "Multicolor" (no
+/// `AppleAccentColor` default), where the app picks its own. Must run on the main thread.
+#[cfg(target_os = "macos")]
+pub fn system_accent() -> Option<u32> {
+    use objc2_app_kit::{NSColor, NSColorSpace};
+    use objc2_foundation::{NSString, NSUserDefaults};
+
+    NSUserDefaults::standardUserDefaults().objectForKey(&NSString::from_str("AppleAccentColor"))?;
+    let c = NSColor::controlAccentColor().colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())?;
+    let byte = |v: f64| (v.clamp(0., 1.) * 255.).round() as u32;
+    Some(byte(c.redComponent()) << 16 | byte(c.greenComponent()) << 8 | byte(c.blueComponent()))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn system_accent() -> Option<u32> {
+    None
+}
+
+/// Accessibility's Reduce Transparency: the window stays opaque.
+#[cfg(target_os = "macos")]
+pub fn reduce_transparency() -> bool {
+    objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn reduce_transparency() -> bool {
+    true
+}
+
 /// Seconds since the last keyboard/mouse input anywhere on the system.
 #[cfg(target_os = "macos")]
 pub fn idle_seconds() -> f64 {

@@ -1,4 +1,5 @@
-//! Teams look: brand purple accent and chat surfaces, light and dark.
+//! Mac look (applelook): semantic surfaces and text in light and dark, the system accent colour
+//! (Parley indigo when the Mac is on "Multicolor"), and a type scale on the macOS text styles.
 
 use gpui::{App, Global, Hsla, Window, WindowAppearance, px, rgb};
 use gpui_component::{Theme, ThemeMode};
@@ -6,21 +7,25 @@ use gpui_component::{Theme, ThemeMode};
 use crate::settings::ThemePref;
 
 pub const BRAND: u32 = 0x5b5fc7;
-const BRAND_HOVER: u32 = 0x4f52b2;
-const BRAND_DARK: u32 = 0x7f85f5;
+const BRAND_DARK: u32 = 0x8f94ff;
+/// Selected list rows (white text on it: 5.4:1 light, 6.6:1 dark).
+const SELECTION_DARK: u32 = 0x4f52b2;
 
-// The app's size scale, in rems (px at 100 % / 16) so ⌘= / ⌘- scales it. Text uses gpui's steps:
-// `text_xs` 12 (captions, times), `text_sm` 14 (secondary), `TEXT_BODY` 15 (messages), `text_base` 16
-// (titles), `text_lg` 18 (headers), `text_xl` 20 (page titles); spacing `gap_1`/`_2`/`_3`/`_4`/`_6`
-// (4/8/12/16/24); icons `size_4` 16 (inline), `ICON_TOOLBAR` 20 (toolbars, composer), `size_6` 24 (rail).
-/// Message text, like Teams' (15 px at 100 %).
-pub const TEXT_BODY: f32 = 15. / 16.;
+// The app's size scale, in rems (px at 100 % / 15) so ⌘= / ⌘- scales it. A 15 px rem puts gpui's text
+// steps on the macOS text styles: `text_xs` 11.25 (Subheadline: captions, times), `text_sm` 13.1 (Body:
+// rows, UI), `TEXT_BODY` 14 (message text, one step up because it is read all day), `text_base` 15
+// (Title 3: pane titles), `text_lg` 16.9 (Title 2: page titles); spacing `gap_1`/`_2`/`_3`/`_4`/`_6`
+// (≈4/8/11/15/23); icons `size_4` (inline), `ICON_TOOLBAR` (toolbars, composer).
+/// Root rem in px at 100 %.
+const REM: f32 = 15.;
+/// Message text: 14 px at 100 %.
+pub const TEXT_BODY: f32 = 14. / REM;
 /// Avatars: thread replies and reactions (24), chat list and messages (32), profile cards (40).
 pub const AVATAR_SM: f32 = 1.5;
 pub const AVATAR_MD: f32 = 2.;
 pub const AVATAR_LG: f32 = 2.5;
-/// Toolbar and composer icons (20 px).
-pub const ICON_TOOLBAR: f32 = 1.25;
+/// Toolbar and composer icons (18 px).
+pub const ICON_TOOLBAR: f32 = 18. / REM;
 
 /// An icon-only button whose icon is `ICON_TOOLBAR` (gpui-component draws the icon at ¾ of the button).
 pub fn toolbar_button(cx: &App) -> gpui_component::Size {
@@ -31,8 +36,14 @@ pub fn toolbar_button(cx: &App) -> gpui_component::Size {
 pub struct Palette {
     /// Conversation background; messages sit on it as bubbles.
     pub chat_bg: Hsla,
-    /// Chat/Activity list pane, between the rail and the conversation (lighter than the rail in light).
+    /// Chat/Activity list pane, between the sidebar and the conversation.
     pub list_pane: Hsla,
+    /// The sidebar over the window's blur: a translucent wash (opaque when transparency is reduced).
+    pub sidebar: Hsla,
+    /// A selected row in Parley's own lists (chats, channels, sidebar): an accent fill.
+    pub selection: Hsla,
+    /// Text on `selection`.
+    pub on_selection: Hsla,
     pub own_bubble: Hsla,
     pub other_bubble: Hsla,
     /// Channel thread cards (a post and its replies) and their border and dividers.
@@ -51,13 +62,35 @@ pub fn color(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
+/// Whether the window shows the desktop through its sidebar (off with Reduce Transparency).
+pub fn vibrant() -> bool {
+    !crate::platform::reduce_transparency()
+}
+
+/// The sidebar's colour: `hex` itself when opaque, a 55 % wash of it over the window's blur.
+fn sidebar_wash(hex: u32, _cx: &App) -> Hsla {
+    if vibrant() { color(hex).opacity(0.55) } else { color(hex) }
+}
+
+/// The accent fill of selected rows, set by [`apply`].
+struct Selection(Hsla);
+
+impl Global for Selection {}
+
+fn selection(cx: &App) -> Hsla {
+    cx.try_global::<Selection>().map_or(color(BRAND), |s| s.0)
+}
+
 pub fn palette(cx: &App) -> Palette {
     if Theme::global(cx).is_dark() {
         Palette {
-            chat_bg: color(0x1f1f1f),
-            list_pane: color(0x141414),
-            own_bubble: color(0x2f2f4a),
-            other_bubble: color(0x2d2d2d),
+            chat_bg: color(0x1e1e1e),
+            list_pane: color(0x1e1e1e),
+            sidebar: sidebar_wash(0x2b2b2d, cx),
+            selection: selection(cx),
+            on_selection: gpui::white(),
+            own_bubble: color(0x34365e),
+            other_bubble: color(0x2f2f31),
             card: color(0x292929),
             card_border: color(0x3d3d3d),
             good: color(0x54b054),
@@ -67,10 +100,13 @@ pub fn palette(cx: &App) -> Palette {
         }
     } else {
         Palette {
-            chat_bg: color(0xfafafa),
-            list_pane: color(0xf5f5f5),
-            own_bubble: color(0xe8ebfa),
-            other_bubble: color(0xffffff),
+            chat_bg: color(0xffffff),
+            list_pane: color(0xffffff),
+            sidebar: sidebar_wash(0xececec, cx),
+            selection: selection(cx),
+            on_selection: gpui::white(),
+            own_bubble: color(0xe8e9fb),
+            other_bubble: color(0xececee),
             card: color(0xffffff),
             card_border: color(0xe0e0e0),
             good: color(0x107c10),
@@ -99,26 +135,58 @@ pub fn apply(pref: ThemePref, window: Option<&mut Window>, cx: &mut App) {
     };
     Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
     let zoom = Zoom::current(cx);
+    // "Multicolor" (no system accent) leaves the accent to the app: Parley's indigo.
+    let system = crate::platform::system_accent();
+    let accent = match (system, dark) {
+        (Some(c), false) => color(c),
+        (Some(c), true) => color(c).blend(gpui::white().opacity(0.2)),
+        (None, false) => color(BRAND),
+        (None, true) => color(BRAND_DARK),
+    };
+    let selection = match (system, dark) {
+        (Some(c), _) => color(c),
+        (None, false) => color(BRAND),
+        (None, true) => color(SELECTION_DARK),
+    };
+    cx.set_global(Selection(selection));
     Theme::update(cx, |theme| {
-        let (brand, hover) = if dark { (BRAND_DARK, BRAND) } else { (BRAND, BRAND_HOVER) };
-        theme.primary = color(brand);
-        theme.primary_hover = color(hover);
-        theme.link = color(brand);
-        theme.link_hover = color(hover);
-        theme.ring = color(brand);
+        theme.primary = accent;
+        theme.primary_hover = accent.opacity(0.85);
+        theme.primary_active = accent.opacity(0.75);
+        theme.link = accent;
+        theme.link_hover = accent.opacity(0.85);
+        theme.ring = accent;
+        theme.caret = accent;
+        theme.switch = color(if dark { 0x48484a } else { 0xd1d1d6 });
         set_font_sizes(theme, zoom);
-        // Teams' secondary text (times, system lines): 4.5:1 or better on every surface.
-        theme.muted_foreground = color(if dark { 0xadadad } else { 0x616161 });
+        theme.radius = px(6.);
+        theme.radius_lg = px(10.);
+        // Semantic labels: every text/surface pair is 4.5:1 or better (plan.md has the figures).
         if dark {
-            theme.sidebar = color(0x141414);
-            theme.list_active = color(0x2d2d2d);
-            theme.list_hover = color(0x262626);
+            theme.background = color(0x1e1e1e);
+            theme.foreground = color(0xf5f5f7);
+            theme.muted_foreground = color(0xa1a1a6);
+            theme.border = color(0x38383a);
+            theme.input = color(0x48484a);
+            theme.sidebar = color(0x2b2b2d);
+            theme.popover = color(0x2c2c2e);
+            // gpui-component's lists and menus: a neutral selection (their text stays `foreground`).
+            theme.list_active = color(0x3a3a3c);
+            theme.list_hover = gpui::white().opacity(0.07);
+            theme.secondary = color(0x3a3a3c);
+            theme.secondary_hover = color(0x48484a);
         } else {
-            theme.sidebar = color(0xebebeb);
-            // The default divider (#e5e5e5) vanishes against the rail and list pane.
-            theme.border = color(0xe0e0e0);
-            theme.list_active = color(0xffffff);
-            theme.list_hover = color(0xfafafa);
+            theme.background = color(0xffffff);
+            theme.foreground = color(0x1d1d1f);
+            theme.muted_foreground = color(0x636366);
+            theme.border = color(0xe5e5e7);
+            theme.input = color(0xd1d1d6);
+            theme.sidebar = color(0xececec);
+            theme.popover = color(0xffffff);
+            theme.list_active = color(0xe3e3e8);
+            theme.list_hover = gpui::black().opacity(0.05);
+            theme.secondary = color(0xf2f2f7);
+            theme.secondary_hover = color(0xe5e5ea);
         }
     });
 }
@@ -154,10 +222,10 @@ impl Zoom {
     }
 }
 
-/// gpui-component's defaults (16 px text, 13 px code), scaled by `zoom`.
+/// The Mac scale (15 px rem, 13 px code), scaled by `zoom`.
 fn set_font_sizes(theme: &mut Theme, zoom: Zoom) {
     let f = zoom.0 as f32 / 100.;
-    theme.font_size = px(16. * f);
+    theme.font_size = px(REM * f);
     theme.mono_font_size = px(13. * f);
 }
 

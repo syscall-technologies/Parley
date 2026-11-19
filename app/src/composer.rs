@@ -415,7 +415,7 @@ impl Render for Composer {
 
         div()
             .flex_none()
-            .px_6()
+            .px_5()
             .pb_4()
             .pt_2()
             .flex()
@@ -480,16 +480,16 @@ impl Render for Composer {
                         )
                 })))
             })
-            // Like Teams: the actions sit inside the box, at its right, so nothing clips when narrow.
+            // A rounded field (Messages): the actions sit inside it, at its right, so nothing clips when narrow.
             .child(
                 div()
                     .flex()
                     .items_end()
-                    .rounded(px(6.))
+                    .pl_1()
+                    .rounded(px(18.))
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(theme.input)
                     .bg(theme.background)
-                    .border_b_2()
                     .when(self.editing.is_some() || self.reply_to.is_some() || self.quote.is_some(), |d| d.border_color(theme.primary))
                     .child(div().flex_1().min_w_0().child(Textarea::new(&self.input).appearance(false).on_paste(move |item, _window, cx| {
                         paste_target.upgrade().is_some_and(|c| c.update(cx, |c, cx| c.paste(item, cx)))
@@ -503,10 +503,11 @@ impl Render for Composer {
                             .p_1()
                             .child(emoji)
                             .children(gifs)
-                            .child(div().w(px(1.)).h(rems(theme::ICON_TOOLBAR)).mx_1().bg(theme.border))
                             .child(
+                                // Send in the accent: the one primary action here.
                                 Button::new("compose-send")
-                                    .ghost()
+                                    .primary()
+                                    .rounded(px(16.))
                                     .with_size(theme::toolbar_button(cx))
                                     .icon(Lucide::SendHorizontal)
                                     .tooltip("Send (Enter) · Shift+Enter for a new line")
