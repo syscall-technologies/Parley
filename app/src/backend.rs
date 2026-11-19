@@ -46,6 +46,17 @@ pub struct Backend {
     active_call: Arc<Mutex<Option<mpsc::UnboundedSender<CallCmd>>>>,
 }
 
+/// A change to one chat, from its list row or header (`Backend::manage_chat`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChatOp {
+    Mute(bool),
+    Hide(bool),
+    /// New group chat name.
+    Rename(String),
+    /// Adds (`true`) or removes a member (MRI); removing ourselves leaves the chat.
+    Member(String, bool),
+}
+
 /// A change to the chat list sections (CSA conversation folders).
 #[derive(Clone, Debug, PartialEq)]
 pub enum FolderOp {
@@ -115,6 +126,8 @@ pub enum Action {
     Edit(String),
     Delete,
     React { key: String, add: bool },
+    /// "Save this message" / "Unsave this message" (our hidden `star` reaction).
+    Save(bool),
 }
 
 /// Real-time changes for the UI, after the cache has been updated.
@@ -222,6 +235,8 @@ impl Backend {
                 Action::Edit(text) => chat::edit(&session, &message, &chat::edited(&message, &text)).await,
                 Action::Delete => chat::delete(&session, &conv, &message.id).await,
                 Action::React { key, add } => chat::set_reaction(&session, &conv, &message.id, &key, add).await,
+                Action::Save(true) => chat::save(&session, &message).await,
+                Action::Save(false) => chat::unsave(&session, &conv, &message.id).await,
             };
             res.map_err(|e| e.to_string())?;
             let fresh = chat::get_message(&session, &conv, &message.id).await.map_err(|e| e.to_string())?;
@@ -474,7 +489,7 @@ impl Backend {
         &self,
         conv: String,
         section: Option<(Option<String>, Option<String>)>,
-        mute: Option<bool>,
+        op: Option<ChatOp>,
         folders: Option<teams_core::csa::ConversationFolders>,
     ) -> JoinHandle<Result<SidebarData>> {
         let (session, store) = (self.session.clone(), self.store.clone());
@@ -482,9 +497,14 @@ impl Backend {
             if let (Some((from, to)), Some(folders)) = (section, folders.as_ref()) {
                 teams_core::csa::move_item(&session, folders, &conv, from.as_deref(), to.as_deref()).await.map_err(|e| e.to_string())?;
             }
-            if let Some(mute) = mute {
-                chat::set_muted(&session, &conv, mute).await.map_err(|e| e.to_string())?;
-            }
+            let done = match &op {
+                Some(ChatOp::Mute(mute)) => chat::set_muted(&session, &conv, *mute).await,
+                Some(ChatOp::Hide(hide)) => chat::set_hidden(&session, &conv, *hide).await,
+                Some(ChatOp::Rename(topic)) => chat::set_topic(&session, &conv, topic).await,
+                Some(ChatOp::Member(mri, add)) => chat::set_member(&session, &conv, mri, *add).await,
+                None => Ok(()),
+            };
+            done.map_err(|e| e.to_string())?;
             let sidebar = sync::sync_sidebar(&session, &store).await.map_err(|e| e.to_string())?;
             Ok(with_names(&store.lock().unwrap(), sidebar))
         })
@@ -583,6 +603,56 @@ impl Backend {
             };
             chat::mark_unread(&session, &conv, &newest).await.map_err(|e| e.to_string())
         })
+    }
+
+    /// "Mark as unread" from one message on (the message "…" menu).
+    pub fn mark_unread_from(&self, message: Message) -> JoinHandle<Result<()>> {
+        let session = self.session.clone();
+        self.spawn(async move { chat::mark_unread(&session, &message.conversation_id, &message).await.map_err(|e| e.to_string()) })
+    }
+
+    /// Forwards `message` into `target` (a chat or channel) under an optional note.
+    pub fn forward(&self, message: Message, target: String, note: String) -> JoinHandle<Result<()>> {
+        let session = self.session.clone();
+        self.spawn(async move { chat::forward(&session, &message, &target, &note).await.map_err(|e| e.to_string()) })
+    }
+
+    /// Saved messages (copies; `Starred::of` points at each original), newest save first.
+    pub fn saved(&self) -> JoinHandle<Result<Vec<Message>>> {
+        let session = self.session.clone();
+        self.spawn(async move { chat::saved(&session).await.map_err(|e| e.to_string()) })
+    }
+
+    /// Unsaves a message from the Saved list (no need to have it loaded).
+    pub fn unsave(&self, conv: String, id: String) -> JoinHandle<Result<()>> {
+        let session = self.session.clone();
+        self.spawn(async move { chat::unsave(&session, &conv, &id).await.map_err(|e| e.to_string()) })
+    }
+
+    /// A chat's pinned messages, newest pin first (from the cache when we have them).
+    pub fn pinned(&self, conv: String) -> JoinHandle<Result<Vec<Message>>> {
+        let (session, store) = (self.session.clone(), self.store.clone());
+        self.spawn(async move {
+            let ids = teams_core::csa::pinbar(&session, &conv).await.map_err(|e| e.to_string())?.pinned_messages();
+            let mut out = Vec::new();
+            for id in ids {
+                let cached = store.lock().unwrap().message(&conv, &id).ok().flatten();
+                let message = match cached {
+                    Some(m) => m,
+                    None => chat::get_message(&session, &conv, &id).await.map_err(|e| e.to_string())?,
+                };
+                if !message.is_deleted() {
+                    out.push(message);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Pins a message in a chat for everyone in it, or unpins it.
+    pub fn set_message_pinned(&self, conv: String, id: String, pin: bool) -> JoinHandle<Result<()>> {
+        let session = self.session.clone();
+        self.spawn(async move { teams_core::csa::set_message_pinned(&session, &conv, &id, pin).await.map_err(|e| e.to_string()) })
     }
 
     pub fn search_people(&self, query: String) -> JoinHandle<Result<Vec<teams_core::search::PersonHit>>> {
