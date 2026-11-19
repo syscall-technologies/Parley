@@ -126,6 +126,14 @@ impl Store {
         rows.map(|j| Ok(serde_json::from_str(&j?)?)).collect()
     }
 
+    /// One cached message by id (= its arrival time).
+    pub fn message(&self, conv: &str, id: &str) -> Result<Option<Message>> {
+        let Ok(ms) = id.parse::<i64>() else { return Ok(None) };
+        let json: Option<String> =
+            self.conn.query_row("SELECT json FROM messages WHERE conv = ?1 AND id = ?2", params![conv, ms], |r| r.get(0)).optional()?;
+        Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
+    }
+
     /// How many cached messages arrived at or after `ms` (= the window size reaching that message).
     pub fn count_since(&self, conv: &str, ms: i64) -> Result<u32> {
         Ok(self.conn.query_row("SELECT COUNT(*) FROM messages WHERE conv = ?1 AND id >= ?2", params![conv, ms], |r| r.get(0))?)
@@ -214,6 +222,8 @@ mod tests {
         assert_eq!(s.newest_message_ms("other").unwrap(), None);
         assert_eq!(s.count_since("c", 2).unwrap(), 2);
         assert_eq!(s.count_since("c", 4).unwrap(), 0);
+        assert_eq!(s.message("c", "2").unwrap().map(|m| m.content).as_deref(), Some("b-edited"));
+        assert!(s.message("c", "9").unwrap().is_none() && s.message("c", "x").unwrap().is_none());
     }
 
     #[test]

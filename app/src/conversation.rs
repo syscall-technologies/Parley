@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Local};
 use gpui::{
-    Anchor, AnyElement, App, Context, ElementId, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, ListAlignment,
+    Anchor, AnyElement, AnyView, App, Context, ElementId, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, ListAlignment,
     ListOffset, ListState, SharedString, Hsla, WeakEntity, Window, div, img, list, prelude::*, px, relative, rems, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants};
@@ -70,6 +70,12 @@ pub struct OpenLink(pub String);
 /// The message to jump to wasn't found in the history (the view stays at the newest messages).
 pub struct JumpMissed;
 
+/// "Forward" in a message's menu: the shell asks where to (`conversation_id` is set).
+pub struct ForwardMessage(pub Message);
+
+/// "Mark as unread" went through: the shell shows the chat unread.
+pub struct MarkedUnread(pub String);
+
 /// A message to scroll to (from search or Activity), until it's found or we give up.
 struct Jump {
     id: String,
@@ -109,12 +115,13 @@ struct Row {
     thread_reply: bool,
     /// Channel post (the first message of its thread card).
     thread_root: bool,
-    /// "Show N earlier replies" for a collapsed thread: (post id, hidden count).
-    expand: Option<(String, usize)>,
+    /// A collapsed thread's summary: (post id, "Open N replies from X, Y").
+    expand: Option<(String, String)>,
     /// Channels: this row's slice of its thread card. One row per message keeps the list's
     /// measured heights, splicing and jump-to-message per message; the card is drawn by edges.
     card: Option<CardPart>,
-    /// Chats: the date divider above this row ("Today", "Yesterday", "9 November") on a new day.
+    /// The date divider above this row ("Today", "Yesterday", "9 November") on a new day:
+    /// chats, and inside opened (expanded) channel threads.
     day: Option<SharedString>,
 }
 
@@ -167,7 +174,7 @@ impl Displays {
 }
 
 /// Collapsed threads show this many of their latest replies (like Teams).
-const VISIBLE_REPLIES: usize = 2;
+const VISIBLE_REPLIES: usize = 1;
 
 pub struct ConversationView {
     backend: Arc<Backend>,
@@ -195,6 +202,12 @@ pub struct ConversationView {
     /// The channel's team id (tags and translation), and the group mentions offered.
     team: Option<String>,
     groups: Vec<chat::Mention>,
+    /// Channels: the Posts/Files tabs and the info button, drawn by the shell.
+    header_extra: Option<Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>>,
+    /// Shown instead of the messages and the compose box (a channel's Files tab).
+    body: Option<AnyView>,
+    /// Header chat management (rename, people, "…"), set by the shell.
+    manage: Option<Entity<crate::chat_manage::ChatManage>>,
     /// The pointer is over that Join (gpui's hover state, for `call::join_activation`). Kept here
     /// because gpui only reports hover changes: state made in `render` would reset on every frame.
     join_hovered: bool,
@@ -235,12 +248,16 @@ pub struct ConversationView {
     debug_emoji: Option<String>,
     /// Layout the rows were last drawn with; a change re-measures them.
     layout: MessageLayout,
+    /// Chats: pinned messages, newest pin first (the bar over the messages).
+    pinned: Vec<Message>,
 }
 
 impl EventEmitter<OpenChatWith> for ConversationView {}
 impl EventEmitter<JumpMissed> for ConversationView {}
 impl EventEmitter<OpenLink> for ConversationView {}
 impl EventEmitter<JoinMeeting> for ConversationView {}
+impl EventEmitter<ForwardMessage> for ConversationView {}
+impl EventEmitter<MarkedUnread> for ConversationView {}
 
 impl ConversationView {
     pub fn new(
@@ -284,6 +301,9 @@ impl ConversationView {
             join: None,
             team: None,
             groups: Vec::new(),
+            header_extra: None,
+            body: None,
+            manage: None,
             join_hovered: false,
             last_read: None,
             window_active,
@@ -305,9 +325,11 @@ impl ConversationView {
             bar_menu: None,
             debug_emoji: std::env::var("PARLEY_DEBUG_EMOJI").ok(),
             layout: MessageLayout::default(),
+            pinned: Vec::new(),
         };
         view.set_messages(backend.cached_messages(&conv));
         view.refresh(cx);
+        view.load_pins(cx);
         // Ends when the chat closes (the view is dropped).
         cx.spawn(async move |this, cx| {
             loop {
@@ -459,6 +481,30 @@ impl ConversationView {
             });
         })
         .detach();
+    }
+
+    pub fn set_header_extra(&mut self, extra: Option<Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>>) {
+        self.header_extra = extra;
+    }
+
+    pub fn set_body(&mut self, body: Option<AnyView>, cx: &mut Context<Self>) {
+        self.body = body;
+        cx.notify();
+    }
+
+    pub fn set_manage(&mut self, manage: Entity<crate::chat_manage::ChatManage>) {
+        self.manage = Some(manage);
+    }
+
+    pub fn manage(&self) -> Option<Entity<crate::chat_manage::ChatManage>> {
+        self.manage.clone()
+    }
+
+    pub fn set_title(&mut self, title: SharedString, cx: &mut Context<Self>) {
+        if self.title != title {
+            self.title = title;
+            cx.notify();
+        }
     }
 
     pub fn set_avatar(&mut self, avatar: Option<Rc<dyn Fn(&Window) -> AnyElement>>) {
@@ -667,6 +713,122 @@ impl ConversationView {
         self.act(id, Action::React { key: key.to_string(), add: !mine }, cx);
     }
 
+    fn toggle_saved(&mut self, id: &str, cx: &mut Context<Self>) {
+        let saved = self.message(id).is_some_and(|m| m.is_saved(&self.backend.me));
+        self.act(id, Action::Save(!saved), cx);
+    }
+
+    fn forward(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(mut message) = self.message(id).cloned() else { return };
+        message.conversation_id = self.conv.clone();
+        cx.emit(ForwardMessage(message));
+    }
+
+    /// Unread from this message on; our read receipt waits for the next new message.
+    fn mark_unread(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(mut message) = self.message(id).cloned() else { return };
+        message.conversation_id = self.conv.clone();
+        let task = self.backend.mark_unread_from(message);
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |view, cx| match result {
+                Ok(()) => cx.emit(MarkedUnread(view.conv.clone())),
+                Err(e) => {
+                    view.error = Some(format!("Could not mark as unread: {e}").into());
+                    cx.notify();
+                }
+            })
+        })
+        .detach();
+    }
+
+    /// Chats' pin bar. shortcut: read on open and after our own pin/unpin, not on others'
+    /// `ThreadActivity/PinnedItemsUpdate` pushes; re-open the chat to see theirs.
+    fn load_pins(&mut self, cx: &mut Context<Self>) {
+        if self.is_channel {
+            return;
+        }
+        let task = self.backend.pinned(self.conv.clone());
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |view, cx| match result {
+                Ok(pinned) => {
+                    view.pinned = pinned;
+                    cx.notify();
+                }
+                Err(e) => log::debug!("pinned messages: {e}"),
+            })
+        })
+        .detach();
+    }
+
+    fn toggle_pin(&mut self, id: &str, cx: &mut Context<Self>) {
+        let pin = !self.pinned.iter().any(|m| m.id == id);
+        let task = self.backend.set_message_pinned(self.conv.clone(), id.to_string(), pin);
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |view, cx| match result {
+                Ok(()) => view.load_pins(cx),
+                Err(e) => {
+                    view.error = Some(format!("Could not {} the message: {e}", if pin { "pin" } else { "unpin" }).into());
+                    cx.notify();
+                }
+            })
+        })
+        .detach();
+    }
+
+    /// Teams' bar over a chat's messages: the newest pinned message; a click goes to it.
+    fn render_pinned_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let m = self.pinned.first()?;
+        let theme = cx.theme();
+        let (id, unpin_id) = (m.id.clone(), m.id.clone());
+        let name = self.displays.1.iter().find(|(mri, _)| mri == m.sender_mri()).map(|(_, n)| n.clone())
+            .or_else(|| m.display_name.clone())
+            .unwrap_or_default();
+        let preview = richtext::html_to_plain(&m.content).split_whitespace().collect::<Vec<_>>().join(" ");
+        let more = (self.pinned.len() > 1).then(|| format!("{} pinned", self.pinned.len()));
+        Some(
+            div()
+                .id("pinned-bar")
+                .flex_none()
+                .px_6()
+                .py_2()
+                .flex()
+                .items_center()
+                .gap_3()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .text_sm()
+                .cursor_pointer()
+                .hover(|d| d.bg(theme.list_hover))
+                .child(Icon::new(Lucide::Pin).size_4().text_color(theme.primary))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+                        .child(div().truncate().text_xs().text_color(theme.muted_foreground).child(preview)),
+                )
+                .children(more.map(|t| div().flex_none().text_xs().text_color(theme.muted_foreground).child(t)))
+                .child(
+                    Button::new("unpin")
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(Lucide::PinOff))
+                        .tooltip("Unpin")
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            cx.stop_propagation();
+                            view.toggle_pin(&unpin_id, cx);
+                        })),
+                )
+                .on_click(cx.listener(move |view, _, _, cx| view.jump_to(id.clone(), None, cx)))
+                .into_any_element(),
+        )
+    }
+
     fn edit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(message), Some(composer)) = (self.message(id).cloned(), self.composer.clone()) else { return };
         let mut message = message;
@@ -842,7 +1004,8 @@ impl ConversationView {
     }
 
     fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let day = self.rows.get(ix).and_then(|r| r.day.clone());
+        // Thread cards draw their dividers inside the card (`card_frame`).
+        let day = self.rows.get(ix).filter(|r| r.card.is_none()).and_then(|r| r.day.clone());
         let row = self.render_message_row(ix, window, cx);
         let Some(day) = day else { return row };
         let line = cx.theme().border;
@@ -868,19 +1031,20 @@ impl ConversationView {
 
     fn render_message_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
-        if let Some((root, hidden)) = row.expand.clone() {
+        if let Some((root, label)) = row.expand.clone() {
             let card = row.card;
             let theme = cx.theme();
             let link = div()
-                .pl(px(CARD_PADDING + REPLY_INDENT))
-                .pt_2()
+                .px(px(CARD_PADDING))
+                .pt_3()
                 .child(
                     div()
                         .id(SharedString::from(format!("expand-{root}")))
-                        .text_xs()
+                        .text_sm()
                         .text_color(theme.primary)
                         .cursor_pointer()
-                        .child(format!("Show {hidden} earlier {}", if hidden == 1 { "reply" } else { "replies" }))
+                        .hover(|d| d.underline())
+                        .child(label)
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.expanded.insert(root.clone());
                             view.rebuild_rows();
@@ -889,7 +1053,7 @@ impl ConversationView {
                         })),
                 )
                 .into_any_element();
-            return self.card_frame(link, card, None, cx);
+            return self.card_frame(link, card, None, None, cx);
         }
         let deleted = matches!(row.display, Display::Deleted);
         let receipt = if row.mine { self.render_receipt(row.msg, cx) } else { None };
@@ -902,13 +1066,6 @@ impl ConversationView {
         let Some(message) = self.messages.get(row.msg) else { return div().into_any_element() };
         let id: SharedString = message.id.clone().into();
         let (view, mine, can_act) = (cx.entity().downgrade(), row.mine, !deleted && !matches!(row.display, Display::Notice(_)));
-        // A card message's content is only "Card - access it on …": copy the card's text.
-        let plain = match row.app_cards.first() {
-            Some(card) if message.message_type == "RichText/Media_Card" => cards::plain_text(card),
-            _ => richtext::html_to_plain(&message.content),
-        };
-        // The hover bar stays up while its picker or menu is open (the pointer is over those).
-        let bar_open = self.emoji_picker.as_ref().is_some_and(|(m, _)| *m == message.id) || self.bar_menu.as_ref() == Some(&message.id);
         let translated = self.displays.2.contains_key(&message.id);
         let translate = if translated {
             Some("See original")
@@ -917,8 +1074,22 @@ impl ConversationView {
         } else {
             None
         };
+        let state = MenuState {
+            mine,
+            chat: !self.is_channel,
+            saved: message.is_saved(&self.backend.me),
+            pinned: self.pinned.iter().any(|p| p.id == message.id),
+            translate,
+        };
+        // A card message's content is only "Card - access it on …": copy the card's text.
+        let plain = match row.app_cards.first() {
+            Some(card) if message.message_type == "RichText/Media_Card" => cards::plain_text(card),
+            _ => richtext::html_to_plain(&message.content),
+        };
+        // The hover bar stays up while its picker or menu is open (the pointer is over those).
+        let bar_open = self.emoji_picker.as_ref().is_some_and(|(m, _)| *m == message.id) || self.bar_menu.as_ref() == Some(&message.id);
         let toolbar = (can_act && (self.hovered == Some(ix) || bar_open))
-            .then(|| self.render_toolbar(id.clone(), message_menu(view.clone(), id.clone(), plain.clone(), mine, translate), cx).into_any_element());
+            .then(|| self.render_toolbar(id.clone(), message_menu(view.clone(), id.clone(), plain.clone(), state), cx).into_any_element());
         let palette = theme::palette(cx);
         let theme = cx.theme();
         let card = row.card;
@@ -959,7 +1130,7 @@ impl ConversationView {
                     .text_color(theme.muted_foreground)
                     .child(format!("{text} · {}", row.time))
                     .into_any_element();
-                return self.card_frame(notice, card, None, cx);
+                return self.card_frame(notice, card, row.day.clone(), None, cx);
             }
             Display::Deleted => div()
                 .italic()
@@ -1005,7 +1176,7 @@ impl ConversationView {
                 // split views of it following on with no gap.
                 let mut prev_html = false;
                 let parts = richtext::blocks(&html).into_iter().enumerate().map(|(i, block)| {
-                    let html_block = matches!(block, Block::Html(_));
+                    let html_block = matches!(block, Block::Html(_) | Block::Numbered { .. });
                     let gap = if i > 0 && !(html_block && prev_html) { px(6.) } else { px(0.) };
                     prev_html = html_block;
                     let part = match block {
@@ -1015,6 +1186,22 @@ impl ConversationView {
                             render_quote(name, time_ms, text, cx)
                         }
                         Block::Code { language, lines } => render_code(format!("{id}-code-{i}"), language, lines, cx),
+                        // The number hangs in a column like the HTML view's own list markers.
+                        Block::Numbered { number, html } => div()
+                            .flex()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .min_w(rems(1.4))
+                                    .pr(rems(0.42))
+                                    .when(teams, |d| d.text_size(rems(TEAMS_TEXT_SIZE)))
+                                    .line_height(relative(1.43))
+                                    .text_right()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{number}.")),
+                            )
+                            .child(div().flex_1().min_w_0().child(text_view(format!("{id}-{i}"), html)))
+                            .into_any_element(),
                     };
                     div().pt(gap).child(part)
                 });
@@ -1076,7 +1263,7 @@ impl ConversationView {
         let bubble = if !can_act {
             bubble.into_any_element()
         } else {
-            bubble.context_menu(message_menu(view.clone(), id.clone(), plain, mine, translate)).into_any_element()
+            bubble.context_menu(message_menu(view.clone(), id.clone(), plain, state)).into_any_element()
         };
 
         let reactions = (!row.reactions.is_empty()).then(|| {
@@ -1244,31 +1431,49 @@ impl ConversationView {
                     .children(receipt.map(|r| div().flex().justify_end().child(r))),
             )
             .into_any_element();
-        self.card_frame(row_el, card, reply_to, cx)
+        let day = self.rows.get(ix).and_then(|r| r.day.clone());
+        self.card_frame(row_el, card, day, reply_to, cx)
     }
 
     /// Draws `content`'s slice of its thread card: sides always, top or bottom edge and
-    /// corners at the ends, a divider under the post, and the "Reply" footer at the bottom.
-    fn card_frame(&self, content: AnyElement, card: Option<CardPart>, reply_to: Option<SharedString>, cx: &mut Context<Self>) -> AnyElement {
+    /// corners at the ends, a divider under the post, a date divider on a new day (opened
+    /// threads), and Teams' "Reply in thread" footer (our avatar) at the bottom.
+    fn card_frame(
+        &self,
+        content: AnyElement,
+        card: Option<CardPart>,
+        day: Option<SharedString>,
+        reply_to: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(card) = card else { return content };
         let palette = theme::palette(cx);
-        let primary = cx.theme().primary;
+        let muted = cx.theme().muted_foreground;
         let radius = px(8.);
+        let day = day.map(|day| {
+            let rule = || div().flex_1().h(px(1.)).bg(palette.card_border);
+            div().px(px(CARD_PADDING)).pt_3().flex().items_center().gap_4().text_xs().text_color(muted).child(rule()).child(day).child(rule())
+        });
         let footer = reply_to.map(|id| {
             div()
+                .id(SharedString::from(format!("reply-{id}")))
                 .border_t_1()
                 .border_color(palette.card_border)
                 .px(px(CARD_PADDING))
-                .py_2()
+                .py_3()
+                .flex()
+                .items_center()
+                .gap_3()
+                .text_sm()
+                .text_color(muted)
+                .cursor_pointer()
+                .hover(|d| d.text_color(cx.theme().foreground))
                 .child(
-                    div()
-                        .id(SharedString::from(format!("reply-{id}")))
-                        .text_xs()
-                        .text_color(primary)
-                        .cursor_pointer()
-                        .child("↩ Reply")
-                        .on_click(cx.listener(move |view, _, window, cx| view.reply(&id, window, cx))),
+                    crate::avatar::person(&self.backend, Some(&format!("8:orgid:{}", self.backend.me)), &self.backend.my_name)
+                        .with_size(gpui_component::Size::Size(px(32.))),
                 )
+                .child("Reply in thread")
+                .on_click(cx.listener(move |view, _, window, cx| view.reply(&id, window, cx)))
         });
         // Padding, not margins, around the card: the list measures rows without their margins.
         div()
@@ -1281,7 +1486,7 @@ impl ConversationView {
                     .border_color(palette.card_border)
                     .when(card.top, |d| d.border_t_1().rounded_t(radius))
                     .when(card.bottom, |d| d.border_b_1().rounded_b(radius))
-                    .child(div().when(card.divider, |d| d.border_t_1().border_color(palette.card_border)).child(content))
+                    .child(div().when(card.divider, |d| d.border_t_1().border_color(palette.card_border)).children(day).child(content))
                     .children(footer),
             )
             .into_any_element()
@@ -1788,13 +1993,24 @@ impl ConversationView {
     }
 }
 
+/// What a message's menu offers.
+#[derive(Clone, Copy)]
+struct MenuState {
+    mine: bool,
+    /// Chats (not channels): Pin and Mark as unread.
+    chat: bool,
+    saved: bool,
+    pinned: bool,
+    /// "Translate" or "See original", when offered.
+    translate: Option<&'static str>,
+}
+
 /// A message's actions: the right-click menu, also behind "…" on the hover bar.
 fn message_menu(
     view: WeakEntity<ConversationView>,
     id: SharedString,
     plain: String,
-    mine: bool,
-    translate: Option<&'static str>,
+    state: MenuState,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _window, _cx| {
         let item = |label: &'static str, f: fn(&mut ConversationView, &str, &mut Window, &mut Context<ConversationView>)| {
@@ -1811,10 +2027,19 @@ fn message_menu(
             .item(PopupMenuItem::new("Copy text").on_click(move |_, _, cx| {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()))
             }));
-        if let Some(label) = translate {
+        if let Some(label) = state.translate {
             menu = menu.item(item(label, |v, m, _, cx| v.toggle_translation(m, cx)));
         }
-        if mine {
+        menu = menu
+            .separator()
+            .item(item(if state.saved { "Unsave this message" } else { "Save this message" }, |v, m, _, cx| v.toggle_saved(m, cx)))
+            .item(item("Forward", |v, m, _, cx| v.forward(m, cx)));
+        if state.chat {
+            menu = menu
+                .item(item(if state.pinned { "Unpin" } else { "Pin" }, |v, m, _, cx| v.toggle_pin(m, cx)))
+                .item(item("Mark as unread", |v, m, _, cx| v.mark_unread(m, cx)));
+        }
+        if state.mine {
             menu = menu
                 .separator()
                 .item(item("Edit", |v, m, w, cx| v.edit(m, w, cx)))
@@ -1933,9 +2158,10 @@ fn chat_rows(messages: &[Message], me: &str, displays: &mut Displays) -> Vec<Row
 }
 
 /// Channels: each post followed by its replies (indented), threads ordered by the post's time,
-/// each thread one card. Threads not in `expanded` show only their latest replies, behind a
-/// "Show N earlier" link.
+/// each thread one card. Threads not in `expanded` show only their latest reply, under Teams'
+/// "Open N replies from …" link; opened ones show every reply, with date dividers between days.
 fn thread_rows(messages: &[Message], me: &str, expanded: &std::collections::HashSet<String>, displays: &mut Displays) -> Vec<Row> {
+    let today = Local::now().date_naive();
     let mut threads: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut order: Vec<&str> = Vec::new();
     for (i, m) in messages.iter().enumerate() {
@@ -1954,8 +2180,9 @@ fn thread_rows(messages: &[Message], me: &str, expanded: &std::collections::Hash
         let mut prev: Option<&str> = None;
         let members = &threads[root];
         let replies = members.iter().filter(|&&i| messages[i].id != root).count();
-        let hide = if expanded.contains(root) { 0 } else { replies.saturating_sub(VISIBLE_REPLIES) };
-        let mut skipped = 0;
+        let opened = expanded.contains(root);
+        let hide = if opened { 0 } else { replies.saturating_sub(VISIBLE_REPLIES) };
+        let (mut skipped, mut prev_day) = (0, None);
         for &i in members {
             let m = &messages[i];
             let is_root = m.id == root;
@@ -1964,22 +2191,48 @@ fn thread_rows(messages: &[Message], me: &str, expanded: &std::collections::Hash
                 if skipped == hide {
                     let anchor = out.last().map(|r: &Row| r.msg).unwrap_or(i);
                     let mut row = row_for(m, anchor, me, false, displays);
-                    row.expand = Some((root.to_string(), hide));
+                    row.expand = Some((root.to_string(), replies_summary(members.iter().map(|&i| &messages[i]).filter(|m| m.id != root))));
                     out.push(row);
                     prev = None;
                 }
                 continue;
             }
-            let show_header = is_root || prev != Some(m.sender_mri());
+            let day = day_label(m.arrival_ms(), today);
+            let new_day = opened && prev_day.as_ref().is_some_and(|d| *d != day);
+            let show_header = is_root || new_day || prev != Some(m.sender_mri());
             let mut row = row_for(m, i, me, show_header, displays);
             row.thread_reply = !is_root;
             row.thread_root = is_root;
+            row.day = new_day.then(|| day.clone().into());
+            // Under a divider the header only needs the time, as in chats.
+            if new_day && let Some(t) = DateTime::from_timestamp_millis(m.arrival_ms()) {
+                row.time = t.with_timezone(&Local).format("%H:%M").to_string().into();
+            }
+            prev_day = Some(day);
             prev = Some(m.sender_mri());
             out.push(row);
         }
         set_card(&mut out[start..]);
     }
     out
+}
+
+/// Teams' collapsed-thread link: "Open 9 replies from Ann Lee, Bo Chen, Cy Diaz and 2 others".
+fn replies_summary<'a>(replies: impl Iterator<Item = &'a Message>) -> String {
+    let (mut count, mut names) = (0, Vec::<&str>::new());
+    for m in replies {
+        count += 1;
+        let name = m.display_name.as_deref().filter(|n| !n.is_empty()).unwrap_or("Unknown");
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let shown = names.len().min(3);
+    let mut from = names[..shown].join(", ");
+    if names.len() > shown {
+        from += &format!(" and {} others", names.len() - shown);
+    }
+    format!("Open {count} {} from {from}", if count == 1 { "reply" } else { "replies" })
 }
 
 /// Marks a thread's rows as one card. Threads of only notices ("X joined") stay plain.
@@ -2164,6 +2417,14 @@ impl Render for ConversationView {
             self.list.reset(self.rows.len());
         }
         let profile_card = self.render_profile_card(cx);
+        let header_extra = self.header_extra.clone().map(|f| f(window, cx));
+        let manage = self.manage.clone();
+        let title = match &manage {
+            Some(m) => m.update(cx, |m, cx| m.render_title(self.title.clone(), cx)),
+            None => div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()).into_any_element(),
+        };
+        let manage_buttons = manage.as_ref().map(|m| m.update(cx, |m, cx| m.render_buttons(cx)));
+        let people = manage.as_ref().and_then(|m| m.update(cx, |m, cx| m.render_panel(cx)));
         let theme = cx.theme();
         let header = div()
             .h(rems(3.5))
@@ -2176,11 +2437,12 @@ impl Render for ConversationView {
             .border_color(theme.border)
             .bg(theme.background)
             .children(self.avatar.as_ref().map(|a| a(window)))
-            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
+            .child(title)
             .children(self.subtitle.clone().map(|s| div().flex_none().text_xs().text_color(theme.muted_foreground).child(s)))
             .children(self.typing.as_ref().map(|(t, _)| {
                 div().text_xs().italic().text_color(theme.muted_foreground).child(t.clone())
             }))
+            .children(header_extra)
             .children(self.join.clone().map(|join| {
                 // Teams' purple Join with a camera icon, at the right of a meeting chat's header.
                 let button = Button::new("conv-join").primary().small().icon(Icon::empty().path("icons/video.svg")).label("Join");
@@ -2216,7 +2478,8 @@ impl Render for ConversationView {
                     }
                 };
                 div().ml_auto().flex_none().flex().items_center().gap_1().child(button).children(browser)
-            }));
+            }))
+            .children(manage_buttons.map(|b| div().when(self.join.is_none(), |d| d.ml_auto()).child(b)));
         let error = self.error.clone().map(|e| div().px_6().py_1().text_xs().text_color(theme.danger).child(e));
         let notice = self.notice.clone().map(|n| div().px_6().py_1().text_xs().text_color(theme.muted_foreground).child(n));
         let seeking = self.jump.as_ref().filter(|j| j.pages > 0).map(|_| {
@@ -2232,9 +2495,12 @@ impl Render for ConversationView {
             .children(error)
             .children(notice)
             .children(seeking)
-            .child(list(self.list.clone(), cx.processor(Self::render_row)).flex_1().pb_4())
-            .child(composer)
+            .when_some(self.body.clone(), |d, body| d.child(div().flex_1().min_h_0().child(body)))
+            .when(self.body.is_none(), |d| {
+                d.children(self.render_pinned_bar(cx)).child(list(self.list.clone(), cx.processor(Self::render_row)).flex_1().pb_4()).child(composer)
+            })
             .children(profile_card)
+            .children(people)
             .children(self.render_viewer(cx))
     }
 }
@@ -2325,13 +2591,41 @@ mod tests {
                 None,                     // a notice stays plain
                 card(true, false, false), // replies without their post: no divider
                 card(false, true, false),
-                card(true, false, false),  // post 400
-                card(false, false, true),  // "Show 1 earlier reply", under the divider
-                card(false, false, false), // 402
-                card(false, true, false),  // 403
+                card(true, false, false), // post 400
+                card(false, false, true), // "Open 3 replies from …", under the divider
+                card(false, true, false), // 403, the latest
             ]
         );
-        assert_eq!(rows[7].expand, Some(("400".into(), 1)));
+        assert_eq!(rows[7].expand, Some(("400".into(), "Open 3 replies from Unknown".into())));
+    }
+
+    /// Teams' summary names the repliers once each, in order, at most three.
+    #[test]
+    fn thread_summary_names_repliers() {
+        let m = |name: &str| Message { display_name: Some(name.into()), ..Default::default() };
+        let replies = [m("Ann"), m("Bo"), m("Ann"), m("Cy"), m("Di"), m("Ed")];
+        assert_eq!(replies_summary(replies[..3].iter()), "Open 3 replies from Ann, Bo");
+        assert_eq!(replies_summary(replies.iter()), "Open 6 replies from Ann, Bo, Cy and 2 others");
+    }
+
+    /// An opened thread gets a date divider where a reply starts a new day; a collapsed one doesn't.
+    #[test]
+    fn opened_threads_have_day_dividers() {
+        let day = 86_400_000i64;
+        let t0 = Local::now().timestamp_millis() - 3 * day;
+        let m = |at: i64| Message {
+            id: at.to_string(),
+            root_message_id: Some(t0.to_string()),
+            message_type: "Text".into(),
+            ..Default::default()
+        };
+        let messages = [m(t0), m(t0 + 60_000), m(t0 + 2 * day), m(t0 + 2 * day + 60_000)];
+        let expanded = [t0.to_string()].into();
+        let rows = thread_rows(&messages, "me", &expanded, &mut Displays::default());
+        let days: Vec<_> = rows.iter().map(|r| r.day.is_some()).collect();
+        assert_eq!(days, [false, false, true, false]);
+        let rows = thread_rows(&messages, "me", &Default::default(), &mut Displays::default());
+        assert!(rows.iter().all(|r| r.day.is_none()));
     }
 
     /// Infra Alarms (2026-11-19), anonymised: a bot alert post, a later alert, then replies to the

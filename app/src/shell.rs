@@ -14,7 +14,8 @@ use gpui_component::menu::DropdownMenu;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::switch::Switch;
-use gpui_component::{ActiveTheme, Disableable, Icon, Sizable, avatar::Avatar};
+use gpui_component::{ActiveTheme, Disableable, Icon, Selectable, Sizable, avatar::Avatar};
+use gpui_kit_assets::IconName as Lucide;
 use gpui_kit_assets::IconName;
 use teams_core::Session;
 use teams_core::activity::{self, Activity, Kind};
@@ -29,17 +30,20 @@ use crate::search::{Results, SearchTab};
 use teams_core::session::http_client;
 use tokio::sync::mpsc;
 
-use crate::backend::{Backend, CallTarget, FolderOp, SidebarData, UiEvent};
+use crate::backend::{Backend, CallTarget, ChatOp, FolderOp, SidebarData, UiEvent};
 use crate::calendar::{CalendarView, JoinMeeting, OpenConversation};
 use crate::call::{CallClosed, CallMinimized, CallView};
 use crate::calls::CallsView;
 use crate::chat_list::{self, Filter, Item, RowKind, Section};
-use crate::conversation::{ConversationView, JumpMissed, OpenChatWith, OpenLink, format_time};
+use crate::conversation::{ConversationView, ForwardMessage, JumpMissed, MarkedUnread, OpenChatWith, OpenLink, format_time};
+use crate::forward::{ForwardClosed, ForwardDialog, Forwarded};
+use crate::saved::{OpenSaved, SavedView};
 use crate::platform;
 use crate::prejoin::{JoinNow, JoinOptions, PreJoinCancelled, PreJoinSettings, PreJoinView};
 use crate::settings::{MessageLayout, Settings, ShareFrameRate, ShareResolution, ThemePref};
 use crate::theme::{self, Zoom};
 use crate::stats::StatsView;
+use crate::team_pages::{CloseInfo, FilesView, InfoPanel, InfoSubject, JoinTeamsPage, TeamJoined};
 use teams_media::audio::{AudioConfig, DeviceInfo, Sink, Source};
 
 /// In rems, so rows grow with the zoom (64 px at 100 %).
@@ -137,6 +141,8 @@ struct ChatRow {
     time: SharedString,
     unread: bool,
     muted: bool,
+    /// Hidden with Hide (shown only with the "Show hidden chats" setting).
+    hidden: bool,
     /// The other person in a 1:1 chat (for the presence dot).
     partner: Option<String>,
     /// In a user section (Favorites or custom): keeps its place, doesn't jump to the top.
@@ -253,6 +259,19 @@ pub struct Shell {
     search: Option<SearchResults>,
     /// Dev aid (`PARLEY_DEBUG_OPEN=jump:<q>`): open the first message hit once results arrive.
     debug_jump: bool,
+    /// The open channel's Files tab (`None` = Posts).
+    channel_files: Option<Entity<FilesView>>,
+    /// Channel or team info at the right of the conversation.
+    info_panel: Option<Entity<InfoPanel>>,
+    /// "Join a team" in the main area.
+    join_page: Option<Entity<JoinTeamsPage>>,
+    /// Dev aid (`PARLEY_DEBUG_OPEN=tab:join`): open "Join a team" on the next frame (it needs the window).
+    debug_join: bool,
+    /// "Forward" was picked; the dialog is made at the next render (it needs the window).
+    forward_request: Option<Message>,
+    forward: Option<Entity<ForwardDialog>>,
+    /// The Saved page in the main area (avatar menu → Saved).
+    saved: Option<Entity<SavedView>>,
 }
 
 /// Full search results page (top search bar, Enter).
@@ -324,6 +343,13 @@ impl Shell {
             suggestions: Vec::new(),
             suggestions_open: false,
             debug_jump: false,
+            channel_files: None,
+            info_panel: None,
+            join_page: None,
+            debug_join: false,
+            forward_request: None,
+            forward: None,
+            saved: None,
             search: None,
         };
         // Clicking a notification opens its chat (the tag is the conversation id).
@@ -616,7 +642,8 @@ impl Shell {
         // Dev aid for screenshots without Accessibility access: real input events through gpui,
         // e.g. `PARLEY_DEBUG_CLICKS="wait:12;move:400,300;right:400,300;key:escape"` (points from the
         // top-left of the content, under the 28 pt title bar; steps are 1.5 s apart after sign-in;
-        // `press:x,y` clicks without moving the pointer there first).
+        // `press:x,y` clicks without moving the pointer there first; `drag:x1,y1,x2,y2` selects text;
+        // `scroll:x,y,dy` scrolls by dy points, positive up).
         if let Ok(spec) = std::env::var("PARLEY_DEBUG_CLICKS") {
             let spec: &'static str = spec.leak(); // `Keystroke::parse` wants 'static; read once
             cx.spawn(async move |_, cx| {
@@ -640,6 +667,26 @@ impl Shell {
                             gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button: gpui::MouseButton::Left, position, click_count: 1, ..Default::default() }),
                             gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button: gpui::MouseButton::Left, position, click_count: 1, ..Default::default() }),
                         ],
+                        ("drag", _) => match arg.split(',').map(|v| v.parse().map(px)).collect::<Result<Vec<_>, _>>().as_deref() {
+                            Ok(&[x1, y1, x2, y2]) => {
+                                let (from, to, button) = (gpui::point(x1, y1), gpui::point(x2, y2), gpui::MouseButton::Left);
+                                vec![
+                                    gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position: from, ..Default::default() }),
+                                    gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button, position: from, click_count: 1, ..Default::default() }),
+                                    gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position: to, pressed_button: Some(button), ..Default::default() }),
+                                    gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button, position: to, click_count: 1, ..Default::default() }),
+                                ]
+                            }
+                            _ => Vec::new(),
+                        },
+                        ("scroll", _) => match arg.split(',').map(|v| v.parse().map(px)).collect::<Result<Vec<_>, _>>().as_deref() {
+                            Ok(&[x, y, dy]) => vec![gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                                position: gpui::point(x, y),
+                                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), dy)),
+                                ..Default::default()
+                            })],
+                            _ => Vec::new(),
+                        },
                         ("key", _) => gpui::Keystroke::parse(arg)
                             .map(|keystroke| vec![gpui::PlatformInput::KeyDown(gpui::KeyDownEvent { keystroke, is_held: false, prefer_character_input: false })])
                             .unwrap_or_default(),
@@ -658,7 +705,7 @@ impl Shell {
             .detach();
         }
         // Dev aid for screenshots/tests: open the n-th chat, a conversation id, `tab:<name>`,
-        // `jump:<query>` (first message hit), `suggest:<query>` (results + dropdown), `activity:<n>`
+        // `tab:saved`, `jump:<query>` (first message hit), `suggest:<query>` (results + dropdown), `activity:<n>`
         // or `link:<Teams deep link>` (as if clicked in a message).
         if let Ok(target) = std::env::var("PARLEY_DEBUG_OPEN") {
             let tab = match target.as_str() {
@@ -666,8 +713,16 @@ impl Shell {
                 "tab:teams" => Some(Tab::Chat),
                 "tab:calendar" => Some(Tab::Calendar),
                 "tab:calls" => Some(Tab::Calls),
+                "tab:join" => {
+                    self.debug_join = true;
+                    None
+                }
                 "tab:settings" => {
                     self.show_settings = true;
+                    None
+                }
+                "tab:saved" => {
+                    self.open_saved(cx);
                     None
                 }
                 _ => None,
@@ -761,6 +816,26 @@ impl Shell {
             } else if let Some(q) = target.strip_prefix("jump:") {
                 self.debug_jump = true;
                 self.run_search(q.to_string(), cx);
+            } else if let Some(id) = target.strip_prefix("files:") {
+                // A channel's Files tab, `info:<channel id>` its info, `teaminfo:<team id>`, `tab:join`.
+                let title = self.data.as_ref().and_then(|d| d.sidebar.channel(id)).map_or(id.to_string(), |(_, c)| c.display_name.clone());
+                self.open(id.to_string(), title.into(), cx);
+                self.show_channel_files(true, cx);
+            } else if let Some(id) = target.strip_prefix("info:") {
+                let title = self.data.as_ref().and_then(|d| d.sidebar.channel(id)).map_or(id.to_string(), |(_, c)| c.display_name.clone());
+                self.open(id.to_string(), title.into(), cx);
+                self.toggle_channel_info(cx);
+            } else if let Some(id) = target.strip_prefix("teaminfo:") {
+                self.show_team_info(id, cx);
+            } else if let Some(name) = target.strip_prefix("expand:") {
+                // Expands the teams whose name contains `name`, under the Channels filter (Teams tree screenshots).
+                let ids: Vec<String> = self.data.iter().flat_map(|d| &d.sidebar.teams).filter(|t| t.display_name.contains(name)).map(|t| t.id.clone()).collect();
+                self.expanded_teams.extend(ids);
+                self.filter = Filter::Channels;
+                self.rebuild_list();
+                if let Some(ix) = self.list_items.iter().position(|i| matches!(i, Item::Header { key, .. } if key == chat_list::TEAMS_KEY)) {
+                    self.chat_list.scroll_to(gpui::ListOffset { item_ix: ix, offset_in_item: px(0.) });
+                }
             } else if let Some(url) = target.strip_prefix("link:") {
                 self.open_link(url, cx);
             } else if let Some(n) = target.strip_prefix("activity:") {
@@ -1207,6 +1282,62 @@ impl Shell {
         }
     }
 
+    /// Chats and channels by title (forward targets, Saved locations): the list's order, then
+    /// channels that aren't in it.
+    fn conversation_titles(&self) -> Vec<(String, SharedString)> {
+        let mut out: Vec<(String, SharedString)> = self.chats.iter().map(|r| (r.id.clone(), r.title.clone())).collect();
+        let teams = self.data.iter().flat_map(|d| &d.sidebar.teams);
+        for (team, channel) in teams.flat_map(|t| t.channels.iter().map(move |c| (t, c))) {
+            if !out.iter().any(|(id, _)| *id == channel.id) {
+                out.push((channel.id.clone(), format!("{} › {}", team.display_name, channel.display_name).into()));
+            }
+        }
+        out
+    }
+
+    fn open_saved(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        let mut titles: HashMap<_, _> = self.conversation_titles().into_iter().collect();
+        titles.entry("48:notes".to_string()).or_insert_with(|| format!("{} (You)", backend.my_name).into());
+        let view = cx.new(|cx| SavedView::new(backend, titles, cx));
+        cx.subscribe(&view, |shell, _, e: &OpenSaved, cx| {
+            let title = if e.title.is_empty() { shell.thread_title(&e.conv).unwrap_or_default() } else { e.title.clone() };
+            shell.tab = Tab::Chat;
+            shell.open(e.conv.clone(), title, cx);
+            shell.jump_to(&e.conv, e.id.clone(), None, cx);
+        })
+        .detach();
+        self.search = None;
+        self.show_settings = false;
+        self.tab = Tab::Chat; // Calendar and Calls take the whole main area.
+        self.join_page = None;
+        self.saved = Some(view);
+        cx.notify();
+    }
+
+    /// The dialog for a pending "Forward" (made here: its inputs need the window).
+    fn forward_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<ForwardDialog>> {
+        if let Some(message) = self.forward_request.take()
+            && let Some(backend) = self.backend()
+        {
+            let targets = self.conversation_titles();
+            let dialog = cx.new(|cx| ForwardDialog::new(backend, message, targets, window, cx));
+            cx.subscribe(&dialog, |shell, _, e: &Forwarded, cx| {
+                shell.forward = None;
+                shell.notify_info(format!("Forwarded to {}", e.0), cx);
+                cx.notify();
+            })
+            .detach();
+            cx.subscribe(&dialog, |shell, _, _: &ForwardClosed, cx| {
+                shell.forward = None;
+                cx.notify();
+            })
+            .detach();
+            self.forward = Some(dialog);
+        }
+        self.forward.clone()
+    }
+
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search = None;
         self.set_list_query(String::new(), cx);
@@ -1469,10 +1600,11 @@ impl Shell {
             )
     }
 
-    fn manage_chat(&mut self, conv: String, section: Option<(Option<String>, Option<String>)>, mute: Option<bool>, cx: &mut Context<Self>) {
+    fn manage_chat(&mut self, conv: String, section: Option<(Option<String>, Option<String>)>, op: Option<ChatOp>, cx: &mut Context<Self>) {
         let Some(backend) = self.backend() else { return };
         let folders = self.data.as_ref().and_then(|d| d.sidebar.conversation_folders.clone());
-        let task = backend.manage_chat(conv, section, mute, folders);
+        let left = matches!(&op, Some(ChatOp::Member(mri, false)) if mri.ends_with(&backend.me));
+        let task = backend.manage_chat(conv.clone(), section, op, folders);
         let seq = self.sidebar_results.issue();
         cx.spawn(async move |this, cx| {
             let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
@@ -1482,6 +1614,10 @@ impl Shell {
                         if let Some(b) = shell.backend().filter(|_| shell.sidebar_results.accept(seq)) {
                             shell.set_data(data, &b.me);
                         }
+                        if left && shell.selected(cx).as_deref() == Some(conv.as_str()) {
+                            shell.conversation = None;
+                        }
+                        shell.update_conversation_subtitle(cx);
                     }
                     Err(e) => shell.notify_error(format!("Could not update chat: {e}"), cx),
                 }
@@ -1992,6 +2128,7 @@ impl Shell {
     fn update_conversation_subtitle(&self, cx: &mut Context<Self>) {
         let Some(view) = &self.conversation else { return };
         let conv = view.read(cx).conv().to_string();
+        let id = conv.clone();
         let row = self.chats.iter().find(|r| r.id == conv);
         let presence = row.and_then(|r| r.partner.as_ref()).and_then(|p| self.presence.get(p)).cloned();
         let subtitle = presence.as_ref().map(|(a, activity)| status_text(*a, activity));
@@ -2008,10 +2145,45 @@ impl Shell {
                 div().relative().flex_none().child(avatar).children(dot).into_any_element()
             }) as Rc<dyn Fn(&Window) -> AnyElement>
         });
+        // Header chat management: the row's menu, and rename/people for group chats.
+        let chat = self.data.as_ref().and_then(|d| d.sidebar.chats.iter().find(|c| c.id == id));
+        let group = chat.is_some_and(|c| c.chat_type == "chat" && !c.is_one_on_one);
+        let roster = chat.zip(self.data.as_ref()).map(|(c, d)| {
+            let mut people: Vec<(String, SharedString)> = c
+                .members
+                .iter()
+                .filter(|m| m.mri.starts_with("8:"))
+                .map(|m| (m.mri.clone(), d.names.get(&m.mri).cloned().unwrap_or_else(|| "Unknown".into()).into()))
+                .collect();
+            people.sort_by_key(|(_, n)| n.to_lowercase());
+            people
+        });
+        let menu = (!id.starts_with("48:")).then(|| {
+            let (section, muted, unread, hidden) = row.map(|r| (r.section.clone(), r.muted, r.unread, r.hidden)).unwrap_or_default();
+            let is_chat = !self.is_channel(&id);
+            let menu = self.row_menu(id.clone(), section, is_chat && muted, is_chat && unread, hidden, self.conv_link(&id), cx);
+            Rc::new(menu) as crate::chat_manage::MenuFn
+        });
+        let manage = view.read(cx).manage();
+        let title = row.map(|r| r.title.clone());
         view.update(cx, |view, cx| {
             view.set_avatar(avatar);
+            if let Some(title) = title {
+                view.set_title(title, cx);
+            }
             view.set_subtitle(subtitle.map(Into::into), cx)
         });
+        if let Some(manage) = manage {
+            manage.update(cx, |m, cx| m.set(menu, group, roster.unwrap_or_default(), cx));
+        }
+    }
+
+    /// "Copy link" target of a chat or channel.
+    fn conv_link(&self, conv: &str) -> String {
+        match self.data.as_ref().and_then(|d| d.sidebar.channel(conv)) {
+            Some((team, channel)) => crate::links::channel(conv, &channel.display_name, team.group_id(), self.tenant().as_deref()),
+            None => crate::links::chat(conv, self.tenant().as_deref()),
+        }
     }
 
     pub fn set_status(&mut self, status: Option<Availability>, cx: &mut Context<Self>) {
@@ -2106,6 +2278,7 @@ impl Shell {
                     time: SharedString::default(),
                     unread: false,
                     muted: true,
+                    hidden: false,
                     partner: None,
                     favorite: true,
                     section: None,
@@ -2121,6 +2294,7 @@ impl Shell {
                     time: SharedString::default(),
                     unread: false,
                     muted: channel.is_muted,
+                    hidden: false,
                     partner: None,
                     favorite: true,
                     section: None,
@@ -2143,7 +2317,7 @@ impl Shell {
             .chats
             .iter()
             .filter(|c| !pinned.contains(&c.id) && c.last_message.as_ref().is_some_and(|m| !m.id.is_empty()))
-            .filter(|c| show_hidden || !c.hidden || c.is_one_on_one)
+            .filter(|c| show_hidden || ((!c.hidden || c.is_one_on_one) && !c.hidden_by_me()))
             .collect();
         recent.sort_by(|a, b| last_activity(b).cmp(last_activity(a)));
         // The dev meeting (a Meet now without messages) is not in the CSA sidebar, so it is
@@ -2159,6 +2333,7 @@ impl Shell {
                 time: SharedString::default(),
                 unread: false,
                 muted: false,
+                hidden: false,
                 partner: None,
                 favorite: false,
                 section: None,
@@ -2175,7 +2350,7 @@ impl Shell {
             .iter()
             .filter(|t| !t.is_archived)
             .map(|t| {
-                let mut channels: Vec<_> = t.channels.iter().filter(|c| !c.is_archived).collect();
+                let mut channels: Vec<_> = t.channels.iter().filter(|c| c.is_shown()).collect();
                 channels.sort_by_key(|c| (!c.is_general, c.display_name.to_lowercase()));
                 (t.id.clone(), channels.into_iter().map(|c| c.id.clone()).collect())
             })
@@ -2334,6 +2509,87 @@ impl Shell {
         cx.notify();
     }
 
+    /// Posts (`false`) or Files (`true`) for the open channel.
+    fn show_channel_files(&mut self, files: bool, cx: &mut Context<Self>) {
+        let (Some(backend), Some(view)) = (self.backend(), self.conversation.clone()) else { return };
+        let conv = view.read(cx).conv().to_string();
+        let ids = self.data.as_ref().and_then(|d| d.sidebar.channel(&conv)).and_then(|(t, c)| Some((t.group_id()?.to_string(), c.id.clone())));
+        self.channel_files = match (files, ids) {
+            (true, Some((group, channel))) => Some(cx.new(|cx| FilesView::new(backend, group, channel, cx))),
+            _ => None,
+        };
+        let body = self.channel_files.clone().map(gpui::AnyView::from);
+        view.update(cx, |v, cx| v.set_body(body, cx));
+        cx.notify();
+    }
+
+    fn show_info(&mut self, subject: Option<InfoSubject>, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        self.info_panel = subject.map(|subject| {
+            let panel = cx.new(|cx| InfoPanel::new(backend, subject, cx));
+            cx.subscribe(&panel, |shell, _, _: &CloseInfo, cx| shell.show_info(None, cx)).detach();
+            panel
+        });
+        cx.notify();
+    }
+
+    /// Opens or closes the open channel's info (the header's ⓘ).
+    fn toggle_channel_info(&mut self, cx: &mut Context<Self>) {
+        let Some(conv) = self.conversation.as_ref().map(|v| v.read(cx).conv().to_string()) else { return };
+        if self.info_panel.as_ref().is_some_and(|p| p.read(cx).is_about(&conv)) {
+            return self.show_info(None, cx);
+        }
+        let subject = self.data.as_ref().and_then(|d| d.sidebar.channel(&conv)).map(|(team, channel)| InfoSubject::Channel { team: team.clone(), channel_id: channel.id.clone() });
+        self.show_info(subject, cx);
+    }
+
+    fn show_team_info(&mut self, team_id: &str, cx: &mut Context<Self>) {
+        let Some(team) = self.data.as_ref().and_then(|d| d.sidebar.teams.iter().find(|t| t.id == team_id)).cloned() else { return };
+        // The panel sits beside a conversation: open the team's General channel if none is.
+        self.join_page = None;
+        self.saved = None;
+        if self.conversation.is_none() {
+            self.open(team.id.clone(), team.display_name.clone().into(), cx);
+        }
+        self.show_info(Some(InfoSubject::Team(team)), cx);
+    }
+
+    fn open_join_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        let page = cx.new(|cx| JoinTeamsPage::new(backend, window, cx));
+        cx.subscribe(&page, |shell, _, _: &TeamJoined, cx| shell.sync(cx)).detach();
+        self.join_page = Some(page);
+        self.saved = None;
+        self.tab = Tab::Chat;
+        self.show_settings = false;
+        self.search = None;
+        cx.notify();
+    }
+
+    /// Teams' "Leave team" after a confirmation. Built from the official client's bundle; not run live.
+    fn confirm_leave_team(&mut self, team_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        let Some(team) = self.data.as_ref().and_then(|d| d.sidebar.teams.iter().find(|t| t.id == team_id)).cloned() else { return };
+        let Some(group) = team.group_id().map(str::to_string) else { return };
+        let detail = "You'll no longer have access to its channels, posts and files.";
+        let answer = window.prompt(PromptLevel::Warning, &format!("Leave the team \"{}\"?", team.display_name), Some(detail), &["Leave", "Cancel"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let (id, me) = (team.id.clone(), format!("8:orgid:{}", backend.me));
+            let result = backend.call(move |s| async move { teams_core::teams::leave(&s, &id, &group, &me).await }).await;
+            let _ = this.update(cx, |shell, cx| match result.map_err(|e| e.to_string()).and_then(|r| r) {
+                Ok(()) => {
+                    shell.notify_info(format!("You left {}.", team.display_name), cx);
+                    shell.sync(cx);
+                }
+                Err(e) => shell.notify_error(format!("Couldn't leave {}: {e}", team.display_name), cx),
+            });
+        })
+        .detach();
+    }
+
     fn toggle_team(&mut self, team: usize, cx: &mut Context<Self>) {
         let Some((id, _)) = self.team_view.get(team) else { return };
         if !self.expanded_teams.remove(id) {
@@ -2447,6 +2703,7 @@ impl Shell {
         }
         cx.dismiss_system_notification(&conv);
         self.show_settings = false;
+        self.saved = None;
         let members = self.members(&conv);
         let (groups, team) = self.data.as_ref().map(|d| crate::composer::group_mentions(&d.sidebar, &conv)).unwrap_or_default();
         let (active, is_channel) = (self.window_active, self.is_channel(&conv));
@@ -2454,10 +2711,15 @@ impl Shell {
             c.meeting_information.as_ref().and_then(|m| m.meeting_join_url.clone())
         });
         let join = crate::call::meeting_join(&conv, join_url.as_deref(), crate::call::dev_meeting(&backend), &backend.tenant);
+        let manage = cx.new(|_| crate::chat_manage::ChatManage::new(backend.clone()));
+        let target = conv.clone();
+        cx.subscribe(&manage, move |shell, _, e: &crate::chat_manage::ChatCmd, cx| shell.manage_chat(target.clone(), None, Some(e.0.clone()), cx))
+            .detach();
         let view = cx.new(|cx| {
             let mut view = ConversationView::new(backend, conv, title, members, is_channel, active, cx);
             view.set_join(join);
             view.set_groups(groups, team);
+            view.set_manage(manage);
             view
         });
         cx.subscribe(&view, |shell, _, event: &OpenChatWith, cx| shell.open_chat_with(&event.0, cx)).detach();
@@ -2467,6 +2729,26 @@ impl Shell {
             shell.notify_info("Couldn't find that message in the history; showing the latest messages.", cx)
         })
         .detach();
+        cx.subscribe(&view, |shell, _, e: &ForwardMessage, cx| {
+            shell.forward_request = Some(e.0.clone());
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&view, |shell, _, e: &MarkedUnread, cx| {
+            if let Some(row) = shell.chats.iter_mut().find(|r| r.id == e.0) {
+                row.unread = true;
+            }
+            shell.update_badge();
+            cx.notify();
+        })
+        .detach();
+        if is_channel {
+            let (shell, conv) = (cx.entity().downgrade(), view.read(cx).conv().to_string());
+            view.update(cx, |v, _| v.set_header_extra(Some(Rc::new(move |_, cx| channel_header(&shell, &conv, cx)))));
+        }
+        self.channel_files = None;
+        self.info_panel = None;
+        self.join_page = None;
         self.conversation = Some(view);
         self.update_conversation_subtitle(cx);
         self.update_badge();
@@ -2574,6 +2856,7 @@ impl Shell {
                 })
                 .on_click(cx.listener(move |shell, _, _, cx| {
                     shell.tab = tab;
+                    shell.saved = None;
                     if tab == Tab::Calls
                         && let Some(calls) = &shell.calls
                     {
@@ -2771,11 +3054,13 @@ impl Shell {
         section: Option<String>,
         muted: bool,
         unread: bool,
+        hidden: bool,
         link: String,
         cx: &mut Context<Self>,
     ) -> impl Fn(gpui_component::menu::PopupMenu, &mut Window, &mut Context<gpui_component::menu::PopupMenu>) -> gpui_component::menu::PopupMenu + 'static {
         let shell = cx.entity().downgrade();
-        let sections = self.sections.clone();
+        let favorites = self.data.as_ref().and_then(|d| d.sidebar.favorites_folder()).map(|f| f.id.clone());
+        let sections: Vec<Section> = self.sections.iter().filter(|s| Some(&s.id) != favorites.as_ref()).cloned().collect();
         let is_chat = !self.is_channel(&conv) && !conv.starts_with("48:");
         let channel_team = self.data.as_ref().and_then(|d| d.sidebar.channel(&conv)).map(|(t, _)| t.id.clone());
         move |mut menu, _, _| {
@@ -2787,6 +3072,16 @@ impl Shell {
                     }
                 })
             };
+            // Pin = Teams' Favorites section, at the top of the list.
+            if let Some(fav) = favorites.clone() {
+                let pinned = section.as_deref() == Some(fav.as_str());
+                let (c, from) = (conv.clone(), section.clone());
+                let (from, to) = if pinned { (Some(fav), None) } else { (from, Some(fav)) };
+                menu = menu.item(action(
+                    (if pinned { "Unpin" } else { "Pin" }).into(),
+                    Box::new(move |s, cx| s.folder_op(FolderOp::Move { conv: c.clone(), from: from.clone(), to: to.clone() }, cx)),
+                ));
+            }
             for target in &sections {
                 if section.as_deref() == Some(target.id.as_str()) {
                     continue;
@@ -2797,7 +3092,7 @@ impl Shell {
                     Box::new(move |s, cx| s.folder_op(FolderOp::Move { conv: c.clone(), from: from.clone(), to: Some(to.clone()) }, cx)),
                 ));
             }
-            if section.is_some() {
+            if section.is_some() && section != favorites {
                 let (c, from) = (conv.clone(), section.clone());
                 let label = if is_chat { "Move to Chats" } else { "Remove from section" };
                 menu = menu.item(action(label.into(), Box::new(move |s, cx| s.folder_op(FolderOp::Move { conv: c.clone(), from: from.clone(), to: None }, cx))));
@@ -2808,12 +3103,17 @@ impl Shell {
                 menu = menu
                     .item(action(
                         (if muted { "Unmute" } else { "Mute" }).into(),
-                        Box::new(move |s, cx| s.manage_chat(c1.clone(), None, Some(!muted), cx)),
+                        Box::new(move |s, cx| s.manage_chat(c1.clone(), None, Some(ChatOp::Mute(!muted)), cx)),
                     ))
                     .item(action(
                         (if unread { "Mark as read" } else { "Mark as unread" }).into(),
                         Box::new(move |s, cx| s.set_unread(c2.clone(), !unread, cx)),
                     ));
+                let c3 = conv.clone();
+                menu = menu.item(action(
+                    (if hidden { "Unhide" } else { "Hide" }).into(),
+                    Box::new(move |s, cx| s.manage_chat(c3.clone(), None, Some(ChatOp::Hide(!hidden)), cx)),
+                ));
             }
             if let Some(team) = channel_team.clone() {
                 use teams_core::notifications::{ChannelNotifications, Delivery};
@@ -2910,6 +3210,13 @@ impl Shell {
                     move |shell, dragged: &DraggedRow, _, cx| shell.drop_row(dragged, drop_section.clone(), None, cx),
                 ))
             });
+        if key == chat_list::TEAMS_KEY {
+            let join = Button::new("join-team").ghost().xsmall().icon(IconName::Plus).tooltip("Join a team").on_click(cx.listener(|shell, _, window, cx| {
+                cx.stop_propagation();
+                shell.open_join_page(window, cx)
+            }));
+            return header.child(div().flex_1()).child(join).into_any_element();
+        }
         if !is_user_section {
             return header.into_any_element();
         }
@@ -2962,7 +3269,23 @@ impl Shell {
                     .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size_4())
                     .child(avatar)
                     .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(team.display_name.clone()))
-                    .on_click(cx.listener(move |shell, _, _, cx| shell.toggle_team(t, cx))),
+                    .on_click(cx.listener(move |shell, _, _, cx| shell.toggle_team(t, cx)))
+                    .context_menu({
+                        let (shell, id) = (cx.entity().downgrade(), team.id.clone());
+                        move |menu, _, _| {
+                            let (s1, s2, i1, i2) = (shell.clone(), shell.clone(), id.clone(), id.clone());
+                            menu.item(PopupMenuItem::new("Team info").icon(IconName::Info).on_click(move |_, _, cx| {
+                                if let Some(s) = s1.upgrade() {
+                                    s.update(cx, |s, cx| s.show_team_info(&i1, cx));
+                                }
+                            }))
+                            .item(PopupMenuItem::new("Leave team").icon(IconName::LogOut).on_click(move |_, window, cx| {
+                                if let Some(s) = s2.upgrade() {
+                                    s.update(cx, |s, cx| s.confirm_leave_team(&i2, window, cx));
+                                }
+                            }))
+                        }
+                    }),
             )
             .into_any_element()
     }
@@ -2991,7 +3314,9 @@ impl Shell {
             .when(unread && !is_selected, |d| d.bg(unread_tint(theme)))
             .when(is_selected, |d| d.bg(theme.list_active))
             .hover(|d| d.bg(theme.list_hover))
-            .child(div().flex_1().min_w_0().truncate().when(unread, |d| d.font_weight(FontWeight::BOLD)).child(channel.display_name.clone()))
+            .child(div().min_w_0().truncate().when(unread, |d| d.font_weight(FontWeight::BOLD)).child(channel.display_name.clone()))
+            .children(crate::team_pages::kind_icon(channel.kind()).map(|i| i.size_3().ml_1().flex_none().text_color(theme.muted_foreground)))
+            .child(div().flex_1())
             .when(unread, |d| d.child(unread_dot(theme)))
             .on_click(cx.listener({
                 let (id, title) = (id.clone(), title.clone());
@@ -3000,7 +3325,7 @@ impl Shell {
         let link = crate::links::channel(&channel.id, &channel.display_name, team.group_id(), self.tenant().as_deref());
         let section = self.chats.iter().find(|r| r.id == channel.id).and_then(|r| r.section.clone());
         let dragged = DraggedRow { conv: channel.id.clone(), section: section.clone(), name: channel.display_name.clone().into() };
-        let menu = self.row_menu(id, section, false, false, link, cx);
+        let menu = self.row_menu(id, section, false, false, false, link, cx);
         let row = row.on_drag(dragged, |d, _, _, cx| cx.new(|_| DragPreview(d.name.clone())));
         div().px_2().child(row.context_menu(menu)).into_any_element()
     }
@@ -3010,6 +3335,8 @@ impl Shell {
         let theme = cx.theme();
         let is_selected = selected == Some(row.id.as_str());
         let (id, name) = (row.id.clone(), row.title.clone());
+        // Muted chats keep their unread state, but quietly: no tint, bold or dot (like Teams).
+        let loud = row.unread && !row.muted;
         let item = div()
             .id(ix)
             .size_full()
@@ -3019,7 +3346,7 @@ impl Shell {
             .items_center()
             .gap_3()
             .cursor_pointer()
-            .when(row.unread && !is_selected, |d| d.bg(unread_tint(theme)))
+            .when(loud && !is_selected, |d| d.bg(unread_tint(theme)))
             .when(is_selected, |d| d.bg(theme.list_active))
             .hover(|d| d.bg(theme.list_hover))
             .child(
@@ -3045,31 +3372,27 @@ impl Shell {
                                     .min_w_0()
                                     .truncate()
                                     .text_sm()
-                                    .when(row.unread, |d| d.font_weight(FontWeight::BOLD))
+                                    .when(loud, |d| d.font_weight(FontWeight::BOLD))
                                     .child(row.name.clone()),
                             )
+                            .when(row.muted && row.kind != RowKind::Notes, |d| {
+                                d.child(Icon::new(Lucide::BellOff).size_3().flex_none().text_color(theme.muted_foreground))
+                            })
                             .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(row.time.clone()))
-                            .when(row.unread, |d| d.items_center().child(unread_dot(theme))),
+                            .when(loud, |d| d.items_center().child(unread_dot(theme))),
                     )
                     .child(
                         div()
                             .truncate()
                             .text_xs()
-                            .text_color(if row.unread { theme.foreground } else { theme.muted_foreground })
+                            .text_color(if loud { theme.foreground } else { theme.muted_foreground })
                             .child(row.preview.clone()),
                     ),
             )
             .on_click(cx.listener(move |shell, _, _, cx| shell.open(id.clone(), name.clone(), cx)));
-        let link = match row.kind {
-            RowKind::Channel => {
-                let team = self.data.as_ref().and_then(|d| d.sidebar.channel(&row.id));
-                let (name, group) = team.map(|(t, c)| (c.display_name.clone(), t.group_id().map(str::to_string))).unwrap_or_default();
-                crate::links::channel(&row.id, &name, group.as_deref(), self.tenant().as_deref())
-            }
-            _ => crate::links::chat(&row.id, self.tenant().as_deref()),
-        };
+        let link = self.conv_link(&row.id);
         let is_chat = matches!(row.kind, RowKind::Chat | RowKind::Meeting);
-        let menu = self.row_menu(row.id.clone(), row.section.clone(), is_chat.then_some(row.muted).is_some_and(|m| m), is_chat && row.unread, link, cx);
+        let menu = self.row_menu(row.id.clone(), row.section.clone(), is_chat && row.muted, is_chat && row.unread, row.hidden, link, cx);
         let dragged = DraggedRow { conv: row.id.clone(), section: row.section.clone(), name: row.name.clone() };
         let (target_section, target) = (row.section.clone(), row.id.clone());
         let item = item
@@ -3139,6 +3462,25 @@ impl Shell {
         .child(div().h(px(1.)).my_1().bg(theme.border))
         .child(
             div()
+                .id("saved")
+                .px_3()
+                .py_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .cursor_pointer()
+                .hover(|d| d.bg(theme.list_hover))
+                .child(Icon::new(gpui_kit_assets::IconName::Bookmark).size_4())
+                .child("Saved")
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.status_menu_open = false;
+                    shell.open_saved(cx);
+                })),
+        )
+        .child(div().h(px(1.)).my_1().bg(theme.border))
+        .child(
+            div()
                 .id("sign-out")
                 .px_3()
                 .py_1()
@@ -3153,6 +3495,59 @@ impl Shell {
         )
     }
 
+}
+
+/// A channel's header extras, like Teams: the lock/shared icon, Posts and Files tabs, and
+/// Channel info at the right.
+/// Drawn inside the conversation's render, so it must not read the conversation view itself.
+fn channel_header(shell: &gpui::WeakEntity<Shell>, conv: &str, cx: &mut App) -> AnyElement {
+    let Some(entity) = shell.upgrade() else { return div().into_any_element() };
+    let s = entity.read(cx);
+    let kind = s.data.as_ref().and_then(|d| d.sidebar.channel(conv)).map(|(_, c)| c.kind());
+    let (files, info) = (s.channel_files.is_some(), s.info_panel.as_ref().is_some_and(|p| p.read(cx).is_about(conv)));
+    let theme = cx.theme();
+    let tab = |id: &'static str, label: &'static str, active: bool, files: bool| {
+        let shell = shell.clone();
+        div()
+            .id(id)
+            .h_full()
+            .px_2()
+            .flex()
+            .items_center()
+            .text_sm()
+            .cursor_pointer()
+            .border_b_2()
+            .border_color(if active { theme.primary } else { gpui::transparent_black() })
+            .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+            .when(!active, |d| d.text_color(theme.muted_foreground).hover(|d| d.text_color(theme.foreground)))
+            .child(label)
+            .on_click(move |_, _, cx| {
+                if let Some(s) = shell.upgrade() {
+                    s.update(cx, |s, cx| s.show_channel_files(files, cx));
+                }
+            })
+    };
+    let info_button = {
+        let shell = shell.clone();
+        Button::new("channel-info").ghost().small().icon(IconName::Info).tooltip("Channel info").selected(info).on_click(move |_, _, cx| {
+            if let Some(s) = shell.upgrade() {
+                s.update(cx, |s, cx| s.toggle_channel_info(cx));
+            }
+        })
+    };
+    div()
+        .flex_1()
+        .h_full()
+        .flex()
+        .items_center()
+        .gap_1()
+        .children(kind.and_then(crate::team_pages::kind_icon).map(|i| i.size_4().flex_none().text_color(theme.muted_foreground)))
+        .child(div().w_2())
+        .child(tab("channel-posts", "Posts", !files, false))
+        .child(tab("channel-files", "Files", files, true))
+        .child(div().flex_1())
+        .child(info_button)
+        .into_any_element()
 }
 
 fn chat_row(c: &Chat, data: &SidebarData, me: &str, favorite: bool) -> ChatRow {
@@ -3176,6 +3571,7 @@ fn chat_row(c: &Chat, data: &SidebarData, me: &str, favorite: bool) -> ChatRow {
             .into(),
         unread: !c.is_read,
         muted: c.is_muted,
+        hidden: c.hidden_by_me(),
         partner: one_on_one_partner(c, me).map(str::to_string),
         favorite,
         section: None,
@@ -3294,11 +3690,14 @@ fn chat_name(c: &Chat, data: &SidebarData, me: &str) -> String {
 }
 
 /// The chat list's one line for a message, as the conversation shows it: system events
-/// and recordings as their notice text, cards as their text.
+/// and recordings as their notice text, cards (a body with no text of its own, such as a
+/// Workflows post's empty `InputExtension` span) as their text: title, then summary.
 fn message_preview(m: &Message, name: &dyn Fn(&str) -> Option<String>) -> String {
     match richtext::display(m, name) {
-        Display::Html(html) if html.is_empty() => cards::cards(m).first().map(cards::plain_text).map(|t| preview(&t)).unwrap_or_default(),
-        Display::Html(html) => preview(&html),
+        Display::Html(html) => match preview(&html) {
+            text if text.is_empty() => cards::cards(m).first().map(cards::plain_text).map(|t| preview(&t)).unwrap_or_default(),
+            text => text,
+        },
         Display::Notice(text) => text,
         Display::Deleted => "This message has been deleted.".into(),
     }
@@ -3331,9 +3730,14 @@ impl Render for Shell {
         if matches!(self.state, State::Ready(_)) && !self.loaded {
             return render_splash(cx);
         }
+        if std::mem::take(&mut self.debug_join) {
+            self.open_join_page(window, cx);
+        }
         let search = matches!(self.state, State::Ready(_)).then(|| self.ensure_search_input(window, cx));
         let top_search = matches!(self.state, State::Ready(_)).then(|| self.ensure_top_search(window, cx));
         let search_page = self.search.is_some() && !self.show_settings;
+        let saved_page = self.saved.clone().filter(|_| !self.show_settings && !search_page);
+        let forward = self.forward_dialog(window, cx);
         let calendar = (self.tab == Tab::Calendar && !self.show_settings && matches!(self.state, State::Ready(_)))
             .then(|| self.calendar_view(cx))
             .flatten();
@@ -3381,9 +3785,13 @@ impl Render for Shell {
                 .when(calendar.is_none() && calls.is_none(), |d| d.child(self.render_list_pane(search.clone(), cx)))
                 .when(self.show_settings, |d| d.child(div().flex_1().min_w_0().h_full().child(self.render_settings(cx))))
                 .when(search_page, |d| d.child(div().flex_1().min_w_0().h_full().child(self.render_search_page(cx))))
+                .when_some(saved_page.clone(), |d, v| d.child(div().flex_1().min_w_0().h_full().child(v)))
                 .when_some(calendar.clone().filter(|_| !search_page), |d, c| d.child(div().flex_1().min_w_0().h_full().child(c)))
                 .when_some(calls.clone().filter(|_| !search_page), |d, c| d.child(div().flex_1().min_w_0().h_full().child(c)))
-                .when(!self.show_settings && calendar.is_none() && calls.is_none() && !search_page, |d| d.child(div().flex_1().min_w_0().h_full().children(self.conversation.clone()).when(
+                .when(!self.show_settings && calendar.is_none() && calls.is_none() && !search_page && saved_page.is_none() && self.join_page.is_some(), |d| {
+                    d.child(div().flex_1().min_w_0().h_full().children(self.join_page.clone()))
+                })
+                .when(!self.show_settings && calendar.is_none() && calls.is_none() && !search_page && saved_page.is_none() && self.join_page.is_none(), |d| d.child(div().flex_1().min_w_0().h_full().flex().child(div().flex_1().min_w_0().h_full().children(self.conversation.clone())).children(self.info_panel.clone()).when(
                     self.conversation.is_none(),
                     |d| {
                         d.flex()
@@ -3394,6 +3802,7 @@ impl Render for Shell {
                     },
                 )))
                 .when(self.status_menu_open, |d| d.child(self.render_status_menu(cx)))
+                .children(forward)
                 // Occluded: clicks on the call screen must not reach the chat under it (Leave sits
                 // over a meeting chat's Join).
                 .when_some(call_screen, |d, call| d.child(div().absolute().top_0().left_0().size_full().occlude().child(call)))
@@ -3466,6 +3875,11 @@ mod tests {
         assert_eq!(message_preview(&m("ThreadActivity/AddMember", added), &names), "Ann Lee added Someone to the chat.");
         assert_eq!(message_preview(&m("RichText/Media_CallRecording", "<URIObject>x</URIObject>"), &names), "Meeting recording available");
         assert_eq!(message_preview(&m("RichText/Html", "<p>hi&nbsp;<b>there</b></p>"), &names), "hi there");
+        // A Workflows card in a chat (live shape, 2026-11-19): no text in the body, the card in `properties`.
+        let mut card = m("RichText/Html", r#"<span itemid="0d99" itemscope="" itemtype="http://schema.skype.com/InputExtension"><span itemprop="cardId"></span></span>"#);
+        let adaptive = r#"[{"contentType":"application/vnd.microsoft.card.adaptive","content":{"type":"AdaptiveCard","body":[{"type":"TextBlock","text":"Disk almost full"},{"type":"TextBlock","text":"worker-3 at 93 %"}]}}]"#;
+        card.properties = serde_json::json!({ "cards": adaptive });
+        assert_eq!(message_preview(&card, &names), "Disk almost full worker-3 at 93 %");
     }
 
     #[test]

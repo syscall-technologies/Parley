@@ -85,7 +85,7 @@ The response is `201 {"OriginalArrivalTime":<ms>}`. **That timestamp is the mess
 - The app shows image attachments with an AMS preview as thumbnails (`imgo`) and opens `imgpsh_fullsize` full size on click (`richtext::attachments`). Other files stay links.
 - Copy image and Download fetch `imgpsh_fullsize` (the original file, same skype-token GET) and save it under the file's `fileName`; checked live (read-only): the saved file is the original 5084×2592 PNG.
 - "Open in browser" and "Copy link" use `fileInfo.shareUrl` (a OneDrive sharing link, `https://{tenant}-my.sharepoint.com/:i:/g/personal/…`), falling back to `objectUrl`.
-- **Not captured yet:** forwarding/sharing a message or file ("Share"), and "Favorite" on a file. `teams2`–`teams5.har` only have chat-list favorites (`conversationFolders` `AddItem`/`RemoveItem` on the `~Favorites` folder), no message forward and no OneDrive/SharePoint favorite or follow call. Both menu items are disabled.
+- **Not captured yet:** sharing a file ("Share"), and "Favorite" on a file. `teams2`–`teams5.har` only have chat-list favorites (`conversationFolders` `AddItem`/`RemoveItem` on the `~Favorites` folder), no OneDrive/SharePoint favorite or follow call. Both menu items are disabled. Forwarding a message is under "Save, forward and pin messages".
 
 ## Short videos in messages (AMSVideo, verified 2026-11-19, read-only)
 - A recorded or pasted clip arrives as `<p><video src="https://{region}-prod.asyncgw.teams.microsoft.com/v1/objects/0-wcde-d3-{hex}/views/video" itemscope="" itemtype="http://schema.skype.com/AMSVideo" width="720" height="1280" data-duration="PT9S" alt="Media"></video></p>`; `properties` has no `files`.
@@ -199,6 +199,14 @@ Call history, `48:calllogs` (checked live 2026-11-03, read-only; the HARs have n
 - **Mentions:** in the content, `<span itemtype="http://schema.skype.com/Mention" itemscope itemid="{i}">Name</span>`. In the properties, `"mentions"` is a JSON string of `[{"@type":"http://schema.skype.com/Mention","itemid":i,"mri":…,"mentionType":"person"|"channel","displayName":…}]`.
 - **AMS upload** (`POST {amsV2}/v1/objects/`, then `PUT …/content/imgpsh`) needs `x-ms-client-version` (with the web client's platform id `1415`), `ms-cv`, `x-ms-migration`, `x-ms-test-user` and a browser User-Agent. Without them the response is 400 "platform id could not be created".
 
+## Save, forward and pin messages (verified live in `48:notes`, 2026-11-19)
+Shapes from the web client's code (`saveMessage`, `postForwardMessage`, `createChatPinbarItem` / `deleteChatPinbarItem`), not from the HARs; checked live with `probe act 48:notes save|unsave|pin|unpin|forward`.
+- **Save:** add our `star` reaction to the message (the reaction call above; Teams never draws it), then `POST {chatService}/v1/users/ME/conversations/48%3Astarred/messages` with `{"type":"Message","messagetype":<original's>,"contenttype":"Text","content":<original's>,"imdisplayname":…,"clientmessageid":…,"properties":{"starred":{"@type":"http://schema.skype.com/StarredMessage","creatorType":"person","messageId":<id>,"mri":<sender>,"originalComposeTime":…,"parentMessageId":<thread root or id>,"threadId":<conv>}}}`. If the POST fails, the reaction is removed again.
+- **Saved list:** `GET …/conversations/48%3Astarred/messages`: the copies, newest first. Unsaved ones are deleted (no `starred` left), or, from old clients, carry `"starred":"{\"key\":\"isDeleted\",\"value\":\"true\"}"`. A copy's `imdisplayname` is whoever saved it; the sender is `starred.mri`.
+- **Unsave:** remove the `star` reaction, then `DELETE` the copies in `48:starred` whose `starred.threadId`/`messageId` match.
+- **Forward:** `POST {chatService}/v1/users/ME/conversations/{source conv}/messages/forward` with `{"targetThreadIds":[<conv>],"messageIds":[<id>],"additionalMessage":<a normal send body with our note; no "files" property: 400 "Files property is not allowed in forward message addtional content.">,"templateId":"basic_forward_message_template"}`. Reply: `[{"statusCode":200,"threadId":…,"messageId":…}]` per target (`48:notes` answers with `19:teamsstream_notes_{oid}@thread.v2`). The new message is our note followed by `<blockquote itemtype="http://schema.skype.com/Forward">` with the original, and `properties.originalMessageContext` / `forwardTemplateId`. A plain send with `originalMessageContext` is refused (400, "not allowed in send message request").
+- **Pinned messages (chats):** `GET {chatSvcAggAfd}/api/v1/chats/{conv}/pinbar` (bearer for chatsvcagg plus `x-skypetoken`): `{"pinBarId":…,"children":[{"pinBarItemId","type":"pinmsg"|tab…,"pinnedMessageProperties":{"messageId","rootMessageId","pinnedDateTime":<ms, string or number>}}]}`. Pin: `POST` the same URL with `{"pinbarId","pinbarItemType":"pinmsg","pinbarItemId":<message id>,"pinbarOperation":"add","pinbarParentItemId":"","pinbarItemPosition":<children count>,"pinnedMessageProperties":{"messageId","rootMessageId"}}`; unpin: `DELETE` with the item's `pinbarItemId` and `"pinbarOperation":"remove"`. Pins are for everyone in the chat; only tried in `48:notes`.
+
 ## Presence (UPS, verified in M6)
 - Base `regionGtms.presenceUPS` (`https://teams.microsoft.com/ups/{geo}`). Headers:
   - `Authorization: Bearer <presence.teams.microsoft.com token>`, `x-skypetoken`
@@ -237,7 +245,10 @@ Call history, `48:calllogs` (checked live 2026-11-03, read-only; the HARs have n
 - **Mute:** `PUT {chatService}/v1/users/ME/conversations/{conv}/properties?name=alerts` with `{"alerts":"false"}` (mute) or `"true"` (unmute).
 - **Mark unread:** `PUT …/properties?name=consumptionHorizonBookmark` with `{"consumptionHorizonBookmark":"{msgId};{now};{clientmessageid}"}`. To clear it: `"0;{now};0"`.
 - **Mark all read:** `PATCH {chatService}/v1/users/ME/conversations` with `{"conversations":[{"id":…,"properties":{"consumptionhorizon":"{msgId};{now};{clientId}"}}…]}`. Returns 202.
-- Seen but not confirmed: `PUT …/properties?name=unpinnedTime` (number) together with `PUT …/properties?name=historyHiddenTime` (string). This is probably "hide" or "delete chat".
+- **Hide / Unhide** (verified live 2026-11-19, per-user, restored): hide is `PUT …/properties?name=unpinnedTime` with `{"unpinnedTime":<now ms>}` (a number). Unhide is `DELETE …/properties?name=unpinnedTime` **with a body** (`{"unpinnedTime":""}`; without one the server answers 400 "The properties field is required"); the property is then gone, as before. CSA reports it as `unpinnedTime` and `hiddenTime` (RFC 3339); CSA's own `hidden` flag stays `false` and is unrelated (it is `true` on most 1:1 and many active group chats). A hidden chat comes back when a message newer than `hiddenTime` arrives (`csa::Chat::hidden_by_me`).
+- **Delete chat** (`teams3.har`, not implemented): `unpinnedTime` plus `PUT …/properties?name=historyHiddenTime` with `{"historyHiddenTime":"<same ms>"}` (a string), which also hides the history up to then. Not reversible, never tried live.
+- **Rename group chat** (not verified live, not in the HARs; skypeweb/purple-teams shape): `PUT {chatService}/v1/threads/{conv}/properties?name=topic` with `{"topic":"<name>"}`. Everyone sees it.
+- **Add / remove member, leave** (not verified live, not in the HARs; skypeweb shape): add `PUT {chatService}/v1/threads/{conv}/members/{mri}` with `{"role":"User"}`; remove `DELETE …/threads/{conv}/members/{mri}`; leave = remove ourselves (`8:orgid:{me}`). The web client's GraphQL names (`addMembersToConversation` with `shareHistoryTime`, `removeMemberFromConversation`, `leaveChat`) are in the `teams3.har` bundle, but its chat-service code that issues the REST calls was not captured.
 - `PUT /v1/users/ME/properties?name=appConsumptionHorizon` with `{"appConsumptionHorizon":"{\"chat\":<ms>,\"channel\":<ms>,…}"}` (app-level badge horizon).
 
 ## Search (Substrate, verified)
@@ -281,6 +292,20 @@ Call history, `48:calllogs` (checked live 2026-11-03, read-only; the HARs have n
   - Body: `{"allNewPosts":"BannerAndFeed"|"Feed"|"Off","includeReplies":bool,"channelMentions":"BannerAndFeed"|"Feed"|"Off"}`.
   - `GET` returning `{}` means the defaults: Off / false / BannerAndFeed.
 - Chat "Manage notifications" produced no NSS call in the capture; chats use the `alerts` (mute) property.
+
+## Teams and channels (2026-11-19)
+- Sidebar (CSA `teams[]`): `accessType` (1 private, 3 public), `memberRoleString` (`admin` = owner, `user`), `membershipSummary.totalMemberCount`. Per channel: `channelType` 0 standard, 1 private; a **shared** channel also came as `channelType: 1` with `isShared: true` (live), so `isShared` wins. `isMember` false means hidden by the user for a standard channel, and not a member for a private or shared one; General is always shown. Graph `membershipType` says `unknownFutureValue` for the shared one on v1.0.
+- Channel files (Graph, the FOCI Graph token; verified live, read-only):
+  - `GET https://graph.microsoft.com/v1.0/teams/{groupId}/channels/{channelId}/filesFolder`: the channel's root `driveItem` (`parentReference.driveId`, `webUrl`). Private and shared channels have their own SharePoint site.
+  - `GET /v1.0/drives/{driveId}/items/{itemId}/children?$select=…&$top=200`, paged by `@odata.nextLink`. `lastModifiedBy.user.displayName`, else `.application.displayName`.
+  - `GET /v1.0/drives/{driveId}/items/{itemId}/content`: 302 to a pre-authenticated SharePoint URL (the bearer isn't forwarded). Download not run live (it would only be a GET; untested).
+- Channel and team members: `GET /v1.0/teams/{groupId}/channels/{channelId}/members` (`displayName`, `userId`, `roles` `owner`/`guest`). A team's are its General channel's. Verified live.
+- Join a team (middle tier, `{middleTier}/beta/...`, Bearer skype-audience token + `x-skypetoken`; taken from the official client's bundle, **not** in the HARs):
+  - `GET /beta/teams/suggested?accessType=All&enableFallback=true` → `{"value":[{groupId, displayName, description, accessType: "Public"|"Private", membersCount, relevantMembers}]}`. Verified live.
+  - `GET /beta/teams/find?keywords={q}&accessType=All&enableKeywordSearch=false&top=100&skipToken=` → same cards without `membersCount`. Verified live.
+  - `POST /beta/teams/joinRequest/{groupId}` (no body): joins a public team, asks to join a private one. **Not run live.**
+  - `POST /beta/teams/joinByCode?restrictJoinToPublicTeam=false`, body the code as a JSON string → `{skypeThreadId, siteInfo, isTeamOwnerApprovalRequired}`. **Not run live.**
+- Leave team: `PUT /beta/teams/{teamThreadId}/members`, body `{"userMri":"8:orgid:{me}","updateType":"DemotedAndLeft","groupId":"{groupId}"}`. From the bundle; **not run live**.
 
 ## Search tabs (Substrate)
 - The suggestions dropdown uses `POST /search/api/v1/suggestions` (scenario `powerbar`), with EntityRequests for People, File, Chat, Team, Channel, Text, Message, Event and App.

@@ -19,6 +19,7 @@ pub mod mt;
 pub mod notifications;
 pub mod presence;
 pub mod search;
+pub mod teams;
 pub mod richtext;
 mod secret;
 pub mod session;
