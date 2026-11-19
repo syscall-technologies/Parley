@@ -122,6 +122,13 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-19: group chats missed messages and showed a junk control row
+- Boss: in a group chat created today, Parley showed only the newest message plus "Chat updated (MemberConsumptionHorizonUpdate) · 01/01/1970 01:00"; Teams shows two system rows (member added, renamed) and an earlier message with an @mention.
+- Found: a read-only GET of the chat's history (`startTime=1`) returned all four messages, so nothing was dropped by the server, the mention or the type. The cache held only the two Trouter pushes (David's message and the id-less horizon update stored as id 0) and no cursors: the pushes arrived before the chat was ever opened, so `sync_messages` took the newest cached id as "already synced" and fetched only newer messages, and scroll-back had no cursor.
+- Fix: `Store::has_cursors`; `sync_messages` ignores cached messages until the first fetch (which always saves cursors), so such chats repair themselves on the next open. `Message::is_control` (`Control/*`, `MemberConsumptionHorizonUpdate`) is dropped on push and in `upsert_messages`; `Store::messages` skips old id-0 rows. Member added/removed/left and renames now read like Teams with names ("A added B and C to the chat.", "A changed the group name to X."), drawn as muted left-aligned rows with an icon and no time.
+- Verified: unit tests `member_events_use_names` (anonymised live shapes), `control_messages`, `control_messages_not_stored`, `has_cursors_marks_first_fetch`. Private instance on that chat: both system rows, Tristan's 11:15 message with the mention, David's 11:29, no junk row (`target/tmp/shots-groupmsgs/after-dark.png`; `before.png` is Boss's screenshot).
+- Not done: the "Today" date divider Teams draws above the first row. Not verified: DeleteMember/MemberLeft content shapes (assumed to match AddMember). Still open: a chat that was synced long ago and then gets a push after a Trouter outage would skip the gap the same way (no resync on reconnect).
+
 ## 2026-11-19: chat list unread marker, conversation header avatar
 
 Boss: bold alone didn't show unread rows well enough, and the header had no picture.

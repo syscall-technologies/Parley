@@ -1372,7 +1372,7 @@ async fn handle_push(store: &Mutex<Store>, push: trouter::Push) -> Option<UiEven
             match message.message_type.as_str() {
                 "Control/Typing" => Some(UiEvent::Typing { conv, who: message.display_name.or(Some(String::new())) }),
                 "Control/ClearTyping" => Some(UiEvent::Typing { conv, who: None }),
-                t if t.starts_with("Control/") => None,
+                _ if message.is_control() => None,
                 _ => {
                     if let Err(e) = store.lock().unwrap().upsert_messages(&conv, std::slice::from_ref(&message)) {
                         log::warn!("store push: {e}");

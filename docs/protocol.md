@@ -149,6 +149,8 @@ Call history, `48:calllogs` (checked live 2026-11-03, read-only; the HARs have n
 - To page older, follow `_metadata.backwardLink`.
 - `backwardLink` keeps the request's `startTime` (seen live 2026-11-02 on `48:notifications`: `...messages?startTime=<same ms>&syncState=…&pageSize=5&view=…`). Following it from an incremental sync therefore stops at that time; it does not continue into older history. The app keeps such links as per-conversation "gaps" (`teams-store::sync`) and fills them before the normal scroll-back cursor.
 - `_metadata.syncState` has the same value as `backwardLink`; it is **not** a "what's new" cursor.
+- System events (seen live 2026-11-19 in a new group chat, `startTime=1`): the creation gives `ThreadActivity/AddMember` with `<addmember><eventtime/><initiator>{mri}</initiator><rosterVersion/>` then one `<target>{mri}</target><detailedtargetinfo><id>{mri}</id></detailedtargetinfo>` per member, the initiator included; a rename gives `ThreadActivity/TopicUpdate` with `<topicupdate><eventtime/><initiator/><value>{name}</value></topicupdate>`. No `imdisplayname`; `from` is the thread itself. Names come from the member profiles.
+- Trouter also pushes `ThreadActivity/MemberConsumptionHorizonUpdate` as a `NewMessage` with **no `id`** (JSON content `{user, consumptionhorizon, …}`): a read-receipt signal, not history. The app drops it with `Control/*`.
 
 ## Profiles (middle tier)
 - Request: `POST {regionGtms.middleTier}/beta/users/fetchShortProfile?isMailAddress=false&enableGuest=true&skypeTeamsInfo=true&canBeSmtpAddress=false&includeIBBarredUsers=true&includeDisabledAccounts=true`

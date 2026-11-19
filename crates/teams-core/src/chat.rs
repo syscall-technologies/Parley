@@ -121,6 +121,11 @@ impl Message {
         self.properties.get("edittime").is_some()
     }
 
+    /// Signals that aren't chat history: typing, and read-horizon pushes (no id, so no time).
+    pub fn is_control(&self) -> bool {
+        self.message_type.starts_with("Control/") || self.message_type == "ThreadActivity/MemberConsumptionHorizonUpdate"
+    }
+
     /// Reactions grouped by key. `properties.emotions` is an array, or a JSON string of one.
     pub fn reactions(&self, my_mri: &str) -> Vec<Reaction> {
         let parsed;
@@ -708,6 +713,15 @@ mod tests {
         assert_eq!(reaction_emoji("brandnewkey"), ":brandnewkey:");
         // Every named key maps to an emoji, never back to text.
         assert!(NAMED_EMOJI.iter().all(|(k, e)| !e.is_empty() && !e.is_ascii() && reaction_emoji(k) == *e));
+    }
+
+    #[test]
+    fn control_messages() {
+        let m = |t: &str| Message { message_type: t.into(), ..Default::default() };
+        assert!(m("Control/Typing").is_control());
+        assert!(m("ThreadActivity/MemberConsumptionHorizonUpdate").is_control());
+        assert!(!m("ThreadActivity/AddMember").is_control());
+        assert!(!m("RichText/Html").is_control());
     }
 
     #[test]

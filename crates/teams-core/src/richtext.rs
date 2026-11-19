@@ -23,6 +23,7 @@ re!(MENTION, r#"(?s)<span\b[^>]*schema\.skype\.com/Mention"[^>]*?itemid="([^"]*)
 re!(MENTION_ID_FIRST, r#"(?s)<span\b[^>]*?itemid="([^"]*)"[^>]*schema\.skype\.com/Mention"[^>]*>(.*?)</span>"#);
 re!(REPLY_AUTHOR, r#"(?s)<strong\b[^>]*itemprop="mri"[^>]*>(.*?)</strong>"#);
 re!(CODE_EDITOR_MARKER, r#"(?s)<p\b[^>]*schema\.skype\.com/CodeBlockEditor"[^>]*>.*?</p>"#);
+re!(TARGET, r#"<target>([^<]*)</target>"#);
 re!(EDGE_BLANK_PARAS, r#"^(?:\s*<p>(?:&nbsp;|\s|<br\s*/?>)*</p>)+|(?:<p>(?:&nbsp;|\s|<br\s*/?>)*</p>\s*)+$"#);
 
 /// What the conversation view should show for a message.
@@ -35,7 +36,8 @@ pub enum Display {
     Deleted,
 }
 
-pub fn display(m: &Message) -> Display {
+/// `name` maps an MRI to a display name, for system events (members added, renames).
+pub fn display(m: &Message, name: &dyn Fn(&str) -> Option<String>) -> Display {
     if m.is_deleted() {
         return Display::Deleted;
     }
@@ -58,11 +60,35 @@ pub fn display(m: &Message) -> Display {
         // The cards are the body (`crate::cards`); the notice is for cards we can't read.
         "RichText/Media_Card" if !crate::cards::cards(m).is_empty() => Display::Html(String::new()),
         "RichText/Media_Card" => Display::Notice("Card message (cards are not displayed yet)".into()),
-        "ThreadActivity/AddMember" | "ThreadActivity/MemberJoined" => Display::Notice("Someone was added to the chat".into()),
-        "ThreadActivity/DeleteMember" | "ThreadActivity/MemberLeft" => Display::Notice("Someone left the chat".into()),
-        "ThreadActivity/TopicUpdate" => Display::Notice(format!("Chat renamed to \"{}\"", xml_value(&m.content, "value").unwrap_or_default())),
+        "ThreadActivity/AddMember" | "ThreadActivity/MemberJoined" | "ThreadActivity/DeleteMember" | "ThreadActivity/MemberLeft" => {
+            Display::Notice(member_notice(m, name))
+        }
+        "ThreadActivity/TopicUpdate" => {
+            let who = xml_value(&m.content, "initiator").and_then(|mri| name(&mri)).unwrap_or_else(|| "Someone".into());
+            Display::Notice(format!("{who} changed the group name to {}.", xml_value(&m.content, "value").unwrap_or_default()))
+        }
         t if t.starts_with("ThreadActivity/") => Display::Notice(format!("Chat updated ({})", &t["ThreadActivity/".len()..])),
         t => Display::Notice(format!("Unsupported message ({t})")),
+    }
+}
+
+/// Teams' wording: "A added B and C to the chat.", "A removed B from the chat.", "A left the chat."
+/// The initiator is listed among the targets when they joined or left themselves.
+fn member_notice(m: &Message, name: &dyn Fn(&str) -> Option<String>) -> String {
+    let who = |mri: &str| name(mri).unwrap_or_else(|| "Someone".into());
+    let initiator = xml_value(&m.content, "initiator").unwrap_or_default();
+    let targets: Vec<String> = TARGET.captures_iter(&m.content).map(|c| c[1].to_string()).filter(|t| *t != initiator).map(|t| who(&t)).collect();
+    let list = match targets.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    };
+    let added = matches!(m.message_type.as_str(), "ThreadActivity/AddMember" | "ThreadActivity/MemberJoined");
+    match (added, targets.is_empty()) {
+        (true, true) => format!("{} joined the chat.", who(&initiator)),
+        (false, true) => format!("{} left the chat.", who(&initiator)),
+        (true, false) => format!("{} added {list} to the chat.", who(&initiator)),
+        (false, false) => format!("{} removed {list} from the chat.", who(&initiator)),
     }
 }
 
@@ -341,12 +367,40 @@ mod tests {
     #[test]
     fn notices() {
         let call = "<partlist alt=\"\"></partlist><ended/><duration>754.2</duration>";
-        assert_eq!(display(&msg("Event/Call", call)), Display::Notice("Call ended · 12m 34s".into()));
+        assert_eq!(display(&msg("Event/Call", call), &|_| None), Display::Notice("Call ended · 12m 34s".into()));
         let meeting = "<meetingDetails><meetingType>x</meetingType></meetingDetails><callEventType>callStarted</callEventType>";
-        assert_eq!(display(&msg("Event/Call", meeting)), Display::Notice("Meeting started".into()));
+        assert_eq!(display(&msg("Event/Call", meeting), &|_| None), Display::Notice("Meeting started".into()));
         let topic = "<topicupdate><eventtime>1</eventtime><initiator>8:orgid:a</initiator><value>New name</value></topicupdate>";
-        assert_eq!(display(&msg("ThreadActivity/TopicUpdate", topic)), Display::Notice("Chat renamed to \"New name\"".into()));
-        assert_eq!(display(&msg("Text", "a<b\nc")), Display::Html("<p>a&lt;b<br>c</p>".into()));
+        assert_eq!(display(&msg("ThreadActivity/TopicUpdate", topic), &|_| None), Display::Notice("Someone changed the group name to New name.".into()));
+        assert_eq!(display(&msg("Text", "a<b\nc"), &|_| None), Display::Html("<p>a&lt;b<br>c</p>".into()));
+    }
+
+    /// Live shapes (2026-11-19, a new group chat), anonymised.
+    #[test]
+    fn member_events_use_names() {
+        let names = |mri: &str| match mri {
+            "8:orgid:aaaa" => Some("Ann Lee".to_string()),
+            "8:orgid:bbbb" => Some("Bob Ray".to_string()),
+            "8:orgid:cccc" => Some("Cat Sun".to_string()),
+            _ => None,
+        };
+        let t = |id: &str| format!("<target>{id}</target><detailedtargetinfo><id>{id}</id></detailedtargetinfo>");
+        let created = format!(
+            "<addmember><eventtime>1</eventtime><initiator>8:orgid:aaaa</initiator><rosterVersion>1</rosterVersion>{}{}{}</addmember>",
+            t("8:orgid:aaaa"),
+            t("8:orgid:bbbb"),
+            t("8:orgid:cccc")
+        );
+        let notice = |kind, content: &str| display(&msg(kind, content), &names);
+        assert_eq!(notice("ThreadActivity/AddMember", &created), Display::Notice("Ann Lee added Bob Ray and Cat Sun to the chat.".into()));
+        let three = format!("<addmember><initiator>8:orgid:aaaa</initiator>{}{}{}</addmember>", t("8:orgid:bbbb"), t("8:orgid:cccc"), t("8:orgid:zzzz"));
+        assert_eq!(notice("ThreadActivity/AddMember", &three), Display::Notice("Ann Lee added Bob Ray, Cat Sun and Someone to the chat.".into()));
+        let left = format!("<deletemember><initiator>8:orgid:bbbb</initiator>{}</deletemember>", t("8:orgid:bbbb"));
+        assert_eq!(notice("ThreadActivity/DeleteMember", &left), Display::Notice("Bob Ray left the chat.".into()));
+        let removed = format!("<deletemember><initiator>8:orgid:aaaa</initiator>{}</deletemember>", t("8:orgid:cccc"));
+        assert_eq!(notice("ThreadActivity/DeleteMember", &removed), Display::Notice("Ann Lee removed Cat Sun from the chat.".into()));
+        let topic = "<topicupdate><eventtime>1</eventtime><initiator>8:orgid:aaaa</initiator><value>Threat Intel</value></topicupdate>";
+        assert_eq!(notice("ThreadActivity/TopicUpdate", topic), Display::Notice("Ann Lee changed the group name to Threat Intel.".into()));
     }
 
     #[test]
@@ -364,7 +418,7 @@ mod tests {
             "files": r#"[{"fileName":"plan.pdf","objectUrl":"https://x.sharepoint.com/plan.pdf"}]"#
         });
         assert_eq!(
-            display(&m),
+            display(&m, &|_| None),
             Display::Html(r#"<h3>Big &lt;news&gt;</h3><p>📎 <a href="https://x.sharepoint.com/plan.pdf">plan.pdf</a></p>"#.into())
         );
     }
@@ -404,7 +458,7 @@ mod tests {
         );
         // No preview, not an image, or a preview off AMS: shown as a link.
         assert!(a[1..].iter().all(|f| f.image.is_none()), "{a:?}");
-        let Display::Html(html) = display(&m) else { panic!() };
+        let Display::Html(html) = display(&m, &|_| None) else { panic!() };
         assert!(!html.contains("Screenshot 1.png") && html.contains("photo.JPG") && html.contains("plan.pdf"), "{html}");
     }
 
@@ -450,7 +504,7 @@ mod tests {
     fn quotes_escaped_and_end_urls() {
         let mut m = msg("RichText/Html", "");
         m.properties = serde_json::json!({"files": r#"[{"fileName":"a","objectUrl":"https://x/\" onclick=\"y"}]"#});
-        assert_eq!(display(&m), Display::Html(r#"<p>📎 <a href="https://x/&quot; onclick=&quot;y">a</a></p>"#.into()));
+        assert_eq!(display(&m, &|_| None), Display::Html(r#"<p>📎 <a href="https://x/&quot; onclick=&quot;y">a</a></p>"#.into()));
         assert_eq!(compose_html(r#"see "https://a.b/c?d=1&e=2""#), r#"<p>see &quot;<a href="https://a.b/c?d=1&amp;e=2">https://a.b/c?d=1&amp;e=2</a>&quot;</p>"#);
     }
 
