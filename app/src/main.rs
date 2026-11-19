@@ -5,6 +5,7 @@ mod call;
 mod calls;
 mod cards;
 mod chat_list;
+mod chat_manage;
 mod composer;
 mod emoji_picker;
 mod platform;

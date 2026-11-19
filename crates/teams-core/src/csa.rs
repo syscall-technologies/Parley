@@ -164,6 +164,8 @@ pub struct Chat {
     pub is_muted: bool,
     #[serde(deserialize_with = "crate::de::null_default")]
     pub hidden: bool,
+    /// When we last hid the chat (Teams' Hide, `unpinnedTime`); see `hidden_by_me`.
+    pub hidden_time: Option<String>,
     #[serde(deserialize_with = "crate::de::null_default")]
     pub is_sticky: bool,
     #[serde(deserialize_with = "crate::de::null_default")]
@@ -171,6 +173,16 @@ pub struct Chat {
     pub last_message: Option<LastMessage>,
     /// Meeting chats: the meeting's join link (`meetingJoinUrl`).
     pub meeting_information: Option<MeetingInformation>,
+}
+
+impl Chat {
+    /// Hidden with Teams' Hide and no message since (a new message brings it back).
+    pub fn hidden_by_me(&self) -> bool {
+        let time = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+        let Some(hidden) = self.hidden_time.as_deref().and_then(time) else { return false };
+        let last = self.last_message.as_ref().and_then(|m| m.original_arrival_time.as_deref().or(m.compose_time.as_deref())).and_then(time);
+        last.is_none_or(|last| last <= hidden)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -266,6 +278,18 @@ mod tests {
         f.merge(update);
         assert_eq!(f.folder_hierarchy_version, Some(2));
         assert_eq!(f.live().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["Favorites", "Ops"]);
+    }
+
+    #[test]
+    fn hidden_until_the_next_message() {
+        let chat = |hidden: Option<&str>, last: &str| Chat {
+            hidden_time: hidden.map(str::to_string),
+            last_message: Some(LastMessage { original_arrival_time: Some(last.into()), ..Default::default() }),
+            ..Default::default()
+        };
+        assert!(!chat(None, "2026-11-19T10:00:00.0000000Z").hidden_by_me());
+        assert!(chat(Some("2026-11-19T12:16:27.4570000Z"), "2026-11-19T10:00:00.0000000Z").hidden_by_me());
+        assert!(!chat(Some("2026-11-19T12:16:27.4570000Z"), "2026-11-19T12:20:00.1230000Z").hidden_by_me(), "a new message brings it back");
     }
 
     #[test]

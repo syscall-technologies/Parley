@@ -15,6 +15,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::switch::Switch;
 use gpui_component::{ActiveTheme, Disableable, Icon, Sizable, avatar::Avatar};
+use gpui_kit_assets::IconName as Lucide;
 use gpui_kit_assets::IconName;
 use teams_core::Session;
 use teams_core::activity::{self, Activity, Kind};
@@ -29,7 +30,7 @@ use crate::search::{Results, SearchTab};
 use teams_core::session::http_client;
 use tokio::sync::mpsc;
 
-use crate::backend::{Backend, CallTarget, FolderOp, SidebarData, UiEvent};
+use crate::backend::{Backend, CallTarget, ChatOp, FolderOp, SidebarData, UiEvent};
 use crate::calendar::{CalendarView, JoinMeeting, OpenConversation};
 use crate::call::{CallClosed, CallMinimized, CallView};
 use crate::calls::CallsView;
@@ -137,6 +138,8 @@ struct ChatRow {
     time: SharedString,
     unread: bool,
     muted: bool,
+    /// Hidden with Hide (shown only with the "Show hidden chats" setting).
+    hidden: bool,
     /// The other person in a 1:1 chat (for the presence dot).
     partner: Option<String>,
     /// In a user section (Favorites or custom): keeps its place, doesn't jump to the top.
@@ -1469,10 +1472,11 @@ impl Shell {
             )
     }
 
-    fn manage_chat(&mut self, conv: String, section: Option<(Option<String>, Option<String>)>, mute: Option<bool>, cx: &mut Context<Self>) {
+    fn manage_chat(&mut self, conv: String, section: Option<(Option<String>, Option<String>)>, op: Option<ChatOp>, cx: &mut Context<Self>) {
         let Some(backend) = self.backend() else { return };
         let folders = self.data.as_ref().and_then(|d| d.sidebar.conversation_folders.clone());
-        let task = backend.manage_chat(conv, section, mute, folders);
+        let left = matches!(&op, Some(ChatOp::Member(mri, false)) if mri.ends_with(&backend.me));
+        let task = backend.manage_chat(conv.clone(), section, op, folders);
         let seq = self.sidebar_results.issue();
         cx.spawn(async move |this, cx| {
             let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
@@ -1482,6 +1486,10 @@ impl Shell {
                         if let Some(b) = shell.backend().filter(|_| shell.sidebar_results.accept(seq)) {
                             shell.set_data(data, &b.me);
                         }
+                        if left && shell.selected(cx).as_deref() == Some(conv.as_str()) {
+                            shell.conversation = None;
+                        }
+                        shell.update_conversation_subtitle(cx);
                     }
                     Err(e) => shell.notify_error(format!("Could not update chat: {e}"), cx),
                 }
@@ -1992,6 +2000,7 @@ impl Shell {
     fn update_conversation_subtitle(&self, cx: &mut Context<Self>) {
         let Some(view) = &self.conversation else { return };
         let conv = view.read(cx).conv().to_string();
+        let id = conv.clone();
         let row = self.chats.iter().find(|r| r.id == conv);
         let presence = row.and_then(|r| r.partner.as_ref()).and_then(|p| self.presence.get(p)).cloned();
         let subtitle = presence.as_ref().map(|(a, activity)| status_text(*a, activity));
@@ -2008,10 +2017,45 @@ impl Shell {
                 div().relative().flex_none().child(avatar).children(dot).into_any_element()
             }) as Rc<dyn Fn(&Window) -> AnyElement>
         });
+        // Header chat management: the row's menu, and rename/people for group chats.
+        let chat = self.data.as_ref().and_then(|d| d.sidebar.chats.iter().find(|c| c.id == id));
+        let group = chat.is_some_and(|c| c.chat_type == "chat" && !c.is_one_on_one);
+        let roster = chat.zip(self.data.as_ref()).map(|(c, d)| {
+            let mut people: Vec<(String, SharedString)> = c
+                .members
+                .iter()
+                .filter(|m| m.mri.starts_with("8:"))
+                .map(|m| (m.mri.clone(), d.names.get(&m.mri).cloned().unwrap_or_else(|| "Unknown".into()).into()))
+                .collect();
+            people.sort_by_key(|(_, n)| n.to_lowercase());
+            people
+        });
+        let menu = (!id.starts_with("48:")).then(|| {
+            let (section, muted, unread, hidden) = row.map(|r| (r.section.clone(), r.muted, r.unread, r.hidden)).unwrap_or_default();
+            let is_chat = !self.is_channel(&id);
+            let menu = self.row_menu(id.clone(), section, is_chat && muted, is_chat && unread, hidden, self.conv_link(&id), cx);
+            Rc::new(menu) as crate::chat_manage::MenuFn
+        });
+        let manage = view.read(cx).manage();
+        let title = row.map(|r| r.title.clone());
         view.update(cx, |view, cx| {
             view.set_avatar(avatar);
+            if let Some(title) = title {
+                view.set_title(title, cx);
+            }
             view.set_subtitle(subtitle.map(Into::into), cx)
         });
+        if let Some(manage) = manage {
+            manage.update(cx, |m, cx| m.set(menu, group, roster.unwrap_or_default(), cx));
+        }
+    }
+
+    /// "Copy link" target of a chat or channel.
+    fn conv_link(&self, conv: &str) -> String {
+        match self.data.as_ref().and_then(|d| d.sidebar.channel(conv)) {
+            Some((team, channel)) => crate::links::channel(conv, &channel.display_name, team.group_id(), self.tenant().as_deref()),
+            None => crate::links::chat(conv, self.tenant().as_deref()),
+        }
     }
 
     pub fn set_status(&mut self, status: Option<Availability>, cx: &mut Context<Self>) {
@@ -2106,6 +2150,7 @@ impl Shell {
                     time: SharedString::default(),
                     unread: false,
                     muted: true,
+                    hidden: false,
                     partner: None,
                     favorite: true,
                     section: None,
@@ -2121,6 +2166,7 @@ impl Shell {
                     time: SharedString::default(),
                     unread: false,
                     muted: channel.is_muted,
+                    hidden: false,
                     partner: None,
                     favorite: true,
                     section: None,
@@ -2143,7 +2189,7 @@ impl Shell {
             .chats
             .iter()
             .filter(|c| !pinned.contains(&c.id) && c.last_message.as_ref().is_some_and(|m| !m.id.is_empty()))
-            .filter(|c| show_hidden || !c.hidden || c.is_one_on_one)
+            .filter(|c| show_hidden || ((!c.hidden || c.is_one_on_one) && !c.hidden_by_me()))
             .collect();
         recent.sort_by(|a, b| last_activity(b).cmp(last_activity(a)));
         // The dev meeting (a Meet now without messages) is not in the CSA sidebar, so it is
@@ -2159,6 +2205,7 @@ impl Shell {
                 time: SharedString::default(),
                 unread: false,
                 muted: false,
+                hidden: false,
                 partner: None,
                 favorite: false,
                 section: None,
@@ -2453,9 +2500,14 @@ impl Shell {
             c.meeting_information.as_ref().and_then(|m| m.meeting_join_url.clone())
         });
         let join = crate::call::meeting_join(&conv, join_url.as_deref(), crate::call::dev_meeting(&backend), &backend.tenant);
+        let manage = cx.new(|_| crate::chat_manage::ChatManage::new(backend.clone()));
+        let target = conv.clone();
+        cx.subscribe(&manage, move |shell, _, e: &crate::chat_manage::ChatCmd, cx| shell.manage_chat(target.clone(), None, Some(e.0.clone()), cx))
+            .detach();
         let view = cx.new(|cx| {
             let mut view = ConversationView::new(backend, conv, title, members, is_channel, active, cx);
             view.set_join(join);
+            view.set_manage(manage);
             view
         });
         cx.subscribe(&view, |shell, _, event: &OpenChatWith, cx| shell.open_chat_with(&event.0, cx)).detach();
@@ -2769,11 +2821,13 @@ impl Shell {
         section: Option<String>,
         muted: bool,
         unread: bool,
+        hidden: bool,
         link: String,
         cx: &mut Context<Self>,
     ) -> impl Fn(gpui_component::menu::PopupMenu, &mut Window, &mut Context<gpui_component::menu::PopupMenu>) -> gpui_component::menu::PopupMenu + 'static {
         let shell = cx.entity().downgrade();
-        let sections = self.sections.clone();
+        let favorites = self.data.as_ref().and_then(|d| d.sidebar.favorites_folder()).map(|f| f.id.clone());
+        let sections: Vec<Section> = self.sections.iter().filter(|s| Some(&s.id) != favorites.as_ref()).cloned().collect();
         let is_chat = !self.is_channel(&conv) && !conv.starts_with("48:");
         let channel_team = self.data.as_ref().and_then(|d| d.sidebar.channel(&conv)).map(|(t, _)| t.id.clone());
         move |mut menu, _, _| {
@@ -2785,6 +2839,16 @@ impl Shell {
                     }
                 })
             };
+            // Pin = Teams' Favorites section, at the top of the list.
+            if let Some(fav) = favorites.clone() {
+                let pinned = section.as_deref() == Some(fav.as_str());
+                let (c, from) = (conv.clone(), section.clone());
+                let (from, to) = if pinned { (Some(fav), None) } else { (from, Some(fav)) };
+                menu = menu.item(action(
+                    (if pinned { "Unpin" } else { "Pin" }).into(),
+                    Box::new(move |s, cx| s.folder_op(FolderOp::Move { conv: c.clone(), from: from.clone(), to: to.clone() }, cx)),
+                ));
+            }
             for target in &sections {
                 if section.as_deref() == Some(target.id.as_str()) {
                     continue;
@@ -2795,7 +2859,7 @@ impl Shell {
                     Box::new(move |s, cx| s.folder_op(FolderOp::Move { conv: c.clone(), from: from.clone(), to: Some(to.clone()) }, cx)),
                 ));
             }
-            if section.is_some() {
+            if section.is_some() && section != favorites {
                 let (c, from) = (conv.clone(), section.clone());
                 let label = if is_chat { "Move to Chats" } else { "Remove from section" };
                 menu = menu.item(action(label.into(), Box::new(move |s, cx| s.folder_op(FolderOp::Move { conv: c.clone(), from: from.clone(), to: None }, cx))));
@@ -2806,12 +2870,17 @@ impl Shell {
                 menu = menu
                     .item(action(
                         (if muted { "Unmute" } else { "Mute" }).into(),
-                        Box::new(move |s, cx| s.manage_chat(c1.clone(), None, Some(!muted), cx)),
+                        Box::new(move |s, cx| s.manage_chat(c1.clone(), None, Some(ChatOp::Mute(!muted)), cx)),
                     ))
                     .item(action(
                         (if unread { "Mark as read" } else { "Mark as unread" }).into(),
                         Box::new(move |s, cx| s.set_unread(c2.clone(), !unread, cx)),
                     ));
+                let c3 = conv.clone();
+                menu = menu.item(action(
+                    (if hidden { "Unhide" } else { "Hide" }).into(),
+                    Box::new(move |s, cx| s.manage_chat(c3.clone(), None, Some(ChatOp::Hide(!hidden)), cx)),
+                ));
             }
             if let Some(team) = channel_team.clone() {
                 use teams_core::notifications::{ChannelNotifications, Delivery};
@@ -2998,7 +3067,7 @@ impl Shell {
         let link = crate::links::channel(&channel.id, &channel.display_name, team.group_id(), self.tenant().as_deref());
         let section = self.chats.iter().find(|r| r.id == channel.id).and_then(|r| r.section.clone());
         let dragged = DraggedRow { conv: channel.id.clone(), section: section.clone(), name: channel.display_name.clone().into() };
-        let menu = self.row_menu(id, section, false, false, link, cx);
+        let menu = self.row_menu(id, section, false, false, false, link, cx);
         let row = row.on_drag(dragged, |d, _, _, cx| cx.new(|_| DragPreview(d.name.clone())));
         div().px_2().child(row.context_menu(menu)).into_any_element()
     }
@@ -3008,6 +3077,8 @@ impl Shell {
         let theme = cx.theme();
         let is_selected = selected == Some(row.id.as_str());
         let (id, name) = (row.id.clone(), row.title.clone());
+        // Muted chats keep their unread state, but quietly: no tint, bold or dot (like Teams).
+        let loud = row.unread && !row.muted;
         let item = div()
             .id(ix)
             .size_full()
@@ -3017,7 +3088,7 @@ impl Shell {
             .items_center()
             .gap_3()
             .cursor_pointer()
-            .when(row.unread && !is_selected, |d| d.bg(unread_tint(theme)))
+            .when(loud && !is_selected, |d| d.bg(unread_tint(theme)))
             .when(is_selected, |d| d.bg(theme.list_active))
             .hover(|d| d.bg(theme.list_hover))
             .child(
@@ -3043,31 +3114,27 @@ impl Shell {
                                     .min_w_0()
                                     .truncate()
                                     .text_sm()
-                                    .when(row.unread, |d| d.font_weight(FontWeight::BOLD))
+                                    .when(loud, |d| d.font_weight(FontWeight::BOLD))
                                     .child(row.name.clone()),
                             )
+                            .when(row.muted && row.kind != RowKind::Notes, |d| {
+                                d.child(Icon::new(Lucide::BellOff).size_3().flex_none().text_color(theme.muted_foreground))
+                            })
                             .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(row.time.clone()))
-                            .when(row.unread, |d| d.items_center().child(unread_dot(theme))),
+                            .when(loud, |d| d.items_center().child(unread_dot(theme))),
                     )
                     .child(
                         div()
                             .truncate()
                             .text_xs()
-                            .text_color(if row.unread { theme.foreground } else { theme.muted_foreground })
+                            .text_color(if loud { theme.foreground } else { theme.muted_foreground })
                             .child(row.preview.clone()),
                     ),
             )
             .on_click(cx.listener(move |shell, _, _, cx| shell.open(id.clone(), name.clone(), cx)));
-        let link = match row.kind {
-            RowKind::Channel => {
-                let team = self.data.as_ref().and_then(|d| d.sidebar.channel(&row.id));
-                let (name, group) = team.map(|(t, c)| (c.display_name.clone(), t.group_id().map(str::to_string))).unwrap_or_default();
-                crate::links::channel(&row.id, &name, group.as_deref(), self.tenant().as_deref())
-            }
-            _ => crate::links::chat(&row.id, self.tenant().as_deref()),
-        };
+        let link = self.conv_link(&row.id);
         let is_chat = matches!(row.kind, RowKind::Chat | RowKind::Meeting);
-        let menu = self.row_menu(row.id.clone(), row.section.clone(), is_chat.then_some(row.muted).is_some_and(|m| m), is_chat && row.unread, link, cx);
+        let menu = self.row_menu(row.id.clone(), row.section.clone(), is_chat && row.muted, is_chat && row.unread, row.hidden, link, cx);
         let dragged = DraggedRow { conv: row.id.clone(), section: row.section.clone(), name: row.name.clone() };
         let (target_section, target) = (row.section.clone(), row.id.clone());
         let item = item
@@ -3174,6 +3241,7 @@ fn chat_row(c: &Chat, data: &SidebarData, me: &str, favorite: bool) -> ChatRow {
             .into(),
         unread: !c.is_read,
         muted: c.is_muted,
+        hidden: c.hidden_by_me(),
         partner: one_on_one_partner(c, me).map(str::to_string),
         favorite,
         section: None,

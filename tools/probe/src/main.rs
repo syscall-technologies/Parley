@@ -133,6 +133,8 @@ fn main() {
                 }
                 "mute" => teams_core::chat::set_muted(&session, conv, true).await?,
                 "unmute" => teams_core::chat::set_muted(&session, conv, false).await?,
+                "hide" => teams_core::chat::set_hidden(&session, conv, true).await?,
+                "unhide" => teams_core::chat::set_hidden(&session, conv, false).await?,
                 other => return Err(Error::Other(format!("unknown action {other}"))),
             }
             let sb = teams_core::csa::sidebar(&session).await?;
