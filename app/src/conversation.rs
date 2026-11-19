@@ -1,24 +1,33 @@
 //! Conversation pane: message history of one chat or channel, plus the composer.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Datelike, Local};
 use gpui::{
-    AnyElement, Context, ElementId, Entity, EventEmitter, FontWeight, ListAlignment, ListOffset, ListState, SharedString,
-    Window, div, list, prelude::*, px,
+    Anchor, AnyElement, App, Context, ElementId, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, ListAlignment,
+    ListOffset, ListState, SharedString, Hsla, WeakEntity, Window, div, img, list, prelude::*, px, relative, rems, rgb,
 };
-use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_component::popover::Popover;
 use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Icon, IconName, Sizable};
+use gpui_kit_assets::IconName as Lucide;
+use teams_core::cards::{self, Card};
 use teams_core::chat::{self, Horizon, Message, QUICK_REACTIONS, Reaction, reaction_emoji};
 use teams_core::mt::Profile;
-use teams_core::richtext::{self, Display};
+use teams_core::richtext::{self, Block, Display, ImagePreview};
 
 use crate::backend::{Action, Backend, VISIBLE_MESSAGES};
+use crate::calendar::JoinMeeting;
+use crate::call::MeetingJoin;
 use crate::composer::{Composer, Sent};
+use crate::emoji_picker::{EmojiPicker, Picked};
+use crate::settings::MessageLayout;
 use crate::theme;
 
 /// Consecutive messages from the same sender within this window share one header (like Teams).
@@ -29,6 +38,11 @@ const TYPING_TIMEOUT: Duration = Duration::from_secs(6);
 const REPLY_INDENT: f32 = 40.;
 /// Inner side padding of a channel thread card.
 const CARD_PADDING: f32 = 16.;
+/// Chat message text size in the Teams layout, in rems (15 px at 100 %; bubbles use the default).
+const TEAMS_TEXT_SIZE: f32 = 15. / 16.;
+/// Width of the accent bar marking our messages in the Teams layout.
+const ACCENT_BAR: f32 = 3.;
+
 /// Teams only shows read receipts in chats up to this many members.
 const READ_RECEIPT_MAX_MEMBERS: usize = 20;
 /// There is no push for other people's reads: while a chat is open and the window is in
@@ -39,9 +53,18 @@ const MAX_JUMP_PAGES: u32 = 60;
 /// The jumped-to message stays tinted this long, then fades out over `HIGHLIGHT_FADE`.
 const HIGHLIGHT_HOLD: Duration = Duration::from_millis(1500);
 const HIGHLIGHT_FADE: Duration = Duration::from_millis(1000);
+/// Status notices ("Saved to …") disappear after this long.
+const NOTICE_TIMEOUT: Duration = Duration::from_secs(6);
+/// Image viewer zoom: each click multiplies or divides by this, within the limits.
+const ZOOM_STEP: f32 = 1.25;
+const ZOOM_LIMITS: (f32, f32) = (0.25, 4.);
 
 /// Asks the shell to open the 1:1 chat with someone (from a profile card).
 pub struct OpenChatWith(pub String);
+
+/// A Teams deep link (`/l/message`, `/l/chat`, ...) was clicked: the shell opens it in-app
+/// when it knows the conversation, else in the browser.
+pub struct OpenLink(pub String);
 
 /// The message to jump to wasn't found in the history (the view stays at the newest messages).
 pub struct JumpMissed;
@@ -50,6 +73,13 @@ pub struct JumpMissed;
 struct Jump {
     id: String,
     pages: u32,
+}
+
+/// Full-size image viewer: the image (its message and original's URL) and the zoom.
+struct Viewer {
+    msg: String,
+    url: String,
+    zoom: f32,
 }
 
 /// Profile card state: who, and their profile once loaded.
@@ -70,6 +100,10 @@ struct Row {
     display: Display,
     edited: bool,
     reactions: Vec<Reaction>,
+    /// Image attachments, shown as thumbnails under the body.
+    images: Vec<ImagePreview>,
+    /// Bot, app and connector cards and link previews, under the body (`crate::cards`).
+    app_cards: Arc<[Card]>,
     /// Channel reply (indented under its post).
     thread_reply: bool,
     /// Channel post (the first message of its thread card).
@@ -79,6 +113,8 @@ struct Row {
     /// Channels: this row's slice of its thread card. One row per message keeps the list's
     /// measured heights, splicing and jump-to-message per message; the card is drawn by edges.
     card: Option<CardPart>,
+    /// Chats: the date divider above this row ("Today", "Yesterday", "9 November") on a new day.
+    day: Option<SharedString>,
 }
 
 /// Where a row sits in its channel thread card.
@@ -93,22 +129,26 @@ struct CardPart {
 }
 
 /// Parsed message bodies by message id, so rebuilding rows after a push doesn't
-/// re-parse the whole window: (version, content, display).
+/// re-parse the whole window: (version, content, display, image attachments, cards).
 #[derive(Default)]
-struct Displays(HashMap<String, (Option<String>, String, Display)>);
+/// Also holds the chat members' names (MRI, name) for system events.
+struct Displays(HashMap<String, (Option<String>, String, Display, Vec<ImagePreview>, Arc<[Card]>)>, Vec<(String, String)>);
 
 impl Displays {
-    fn get(&mut self, m: &Message) -> Display {
-        if let Some((version, content, display)) = self.0.get(&m.id)
+    fn get(&mut self, m: &Message) -> (Display, Vec<ImagePreview>, Arc<[Card]>) {
+        if let Some((version, content, display, images, cards)) = self.0.get(&m.id)
             && *version == m.version
             && *content == m.content
             && !m.is_deleted()
         {
-            return display.clone();
+            return (display.clone(), images.clone(), cards.clone());
         }
-        let display = richtext::display(m);
-        self.0.insert(m.id.clone(), (m.version.clone(), m.content.clone(), display.clone()));
-        display
+        let names = &self.1;
+        let display = richtext::display(m, &|mri| names.iter().find(|(m, _)| m == mri).map(|(_, n)| n.clone()));
+        let images: Vec<_> = richtext::attachments(m).into_iter().filter_map(|a| a.image).collect();
+        let cards: Arc<[Card]> = cards::cards(m).into();
+        self.0.insert(m.id.clone(), (m.version.clone(), m.content.clone(), display.clone(), images.clone(), cards.clone()));
+        (display, images, cards)
     }
 }
 
@@ -134,6 +174,13 @@ pub struct ConversationView {
     composer: Option<Entity<Composer>>,
     /// e.g. the other person's status in a 1:1 chat.
     subtitle: Option<SharedString>,
+    /// The header's avatar, built by the shell from the chat list row.
+    avatar: Option<Rc<dyn Fn(&Window) -> AnyElement>>,
+    /// Meeting chats: the header's Join.
+    join: Option<MeetingJoin>,
+    /// The pointer is over that Join (gpui's hover state, for `call::join_activation`). Kept here
+    /// because gpui only reports hover changes: state made in `render` would reset on every frame.
+    join_hovered: bool,
     last_read: Option<String>,
     /// Our window is in front (read receipts wait until it is).
     window_active: bool,
@@ -150,10 +197,33 @@ pub struct ConversationView {
     highlight: Option<(String, Option<Instant>)>,
     /// Search terms marked in a message opened from search: (message id, query).
     marked: Option<(String, String)>,
+    /// Full-size image shown over the conversation.
+    viewer: Option<Viewer>,
+    /// Takes the viewer's keys (Esc, Left, Right).
+    viewer_focus: FocusHandle,
+    /// Short status line, e.g. where an image was saved.
+    notice: Option<SharedString>,
+    /// Inline image under the mouse, and the one whose "…" menu is open (thumbnail URLs):
+    /// either shows its Share / "…" overlay.
+    image_hover: Option<String>,
+    image_menu: Option<String>,
+    /// Message whose "add reaction" choices are open.
+    reacting: Option<String>,
+    /// Hover bar's "More reactions" picker: (message id, picker).
+    emoji_picker: Option<(String, Entity<EmojiPicker>)>,
+    /// Message whose hover bar "…" menu is open (its bar stays up meanwhile).
+    bar_menu: Option<String>,
+    /// Dev aid for screenshots: `PARLEY_DEBUG_EMOJI=bar|react[:query]|compose[:query]` shows
+    /// the hover bar on the newest message, or a picker, once messages are in.
+    debug_emoji: Option<String>,
+    /// Layout the rows were last drawn with; a change re-measures them.
+    layout: MessageLayout,
 }
 
 impl EventEmitter<OpenChatWith> for ConversationView {}
 impl EventEmitter<JumpMissed> for ConversationView {}
+impl EventEmitter<OpenLink> for ConversationView {}
+impl EventEmitter<JoinMeeting> for ConversationView {}
 
 impl ConversationView {
     pub fn new(
@@ -181,10 +251,10 @@ impl ConversationView {
             is_channel,
             conv: conv.clone(),
             title,
-            members,
+            members: members.clone(),
             messages: Vec::new(),
             rows: Vec::new(),
-            displays: Displays::default(),
+            displays: Displays(HashMap::new(), members),
             list,
             limit: VISIBLE_MESSAGES,
             loading_older: false,
@@ -193,6 +263,9 @@ impl ConversationView {
             typing: None,
             composer: None,
             subtitle: None,
+            avatar: None,
+            join: None,
+            join_hovered: false,
             last_read: None,
             window_active,
             profile_card: None,
@@ -203,6 +276,16 @@ impl ConversationView {
             anchor: None,
             highlight: None,
             marked: None,
+            viewer: None,
+            viewer_focus: cx.focus_handle(),
+            notice: None,
+            image_hover: None,
+            image_menu: None,
+            reacting: None,
+            emoji_picker: None,
+            bar_menu: None,
+            debug_emoji: std::env::var("PARLEY_DEBUG_EMOJI").ok(),
+            layout: MessageLayout::default(),
         };
         view.set_messages(backend.cached_messages(&conv));
         view.refresh(cx);
@@ -326,6 +409,14 @@ impl ConversationView {
         .detach();
     }
 
+    pub fn set_join(&mut self, join: Option<MeetingJoin>) {
+        self.join = join;
+    }
+
+    pub fn set_avatar(&mut self, avatar: Option<Rc<dyn Fn(&Window) -> AnyElement>>) {
+        self.avatar = avatar;
+    }
+
     pub fn set_subtitle(&mut self, subtitle: Option<SharedString>, cx: &mut Context<Self>) {
         if self.subtitle != subtitle {
             self.subtitle = subtitle;
@@ -334,6 +425,11 @@ impl ConversationView {
     }
 
     /// Called when content changed height (e.g. an image finished loading).
+    /// Row heights changed with the zoom.
+    pub fn remeasure(&self) {
+        self.list.remeasure();
+    }
+
     pub fn content_resized(&mut self, cx: &mut Context<Self>) {
         cx.notify();
     }
@@ -457,7 +553,7 @@ impl ConversationView {
     /// Scrolls so message `id` is at the top (expanding its collapsed thread); false if it isn't loaded.
     fn reveal(&mut self, id: &str) -> bool {
         let Some(m) = self.messages.iter().find(|m| m.id == id) else { return false };
-        if let Some(root) = m.root_message_id.clone().filter(|r| r != id)
+        if let Some(root) = m.thread_root().filter(|r| *r != id).map(str::to_string)
             && self.is_channel
             && self.expanded.insert(root)
         {
@@ -648,7 +744,7 @@ impl ConversationView {
 
     fn reply(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(message), Some(composer)) = (self.message(id), self.composer.clone()) else { return };
-        let root = message.root_message_id.clone().unwrap_or_else(|| message.id.clone());
+        let root = message.thread_root().unwrap_or(&message.id).to_string();
         let author: SharedString = message.display_name.clone().unwrap_or_default().into();
         composer.update(cx, |c, cx| c.start_reply(root, author, window, cx));
     }
@@ -683,7 +779,41 @@ impl ConversationView {
         people
     }
 
+    /// A known name for `mri`: chat members, then senders in this conversation.
+    fn person_name(&self, mri: &str) -> Option<String> {
+        let mri = mri.trim_start_matches("8:orgid:");
+        let named = |m: &str| m.trim_start_matches("8:orgid:") == mri;
+        self.members.iter().find(|(m, _)| named(m)).map(|(_, n)| n.clone()).or_else(|| {
+            self.messages.iter().find(|m| named(m.sender_mri())).and_then(|m| m.display_name.clone()).filter(|n| !n.is_empty())
+        })
+    }
+
     fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let day = self.rows.get(ix).and_then(|r| r.day.clone());
+        let row = self.render_message_row(ix, window, cx);
+        let Some(day) = day else { return row };
+        let line = cx.theme().border;
+        let rule = || div().flex_1().h(px(1.)).bg(line);
+        div()
+            .w_full()
+            .child(
+                div()
+                    .px(px(24.))
+                    .pt(px(16.))
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(rule())
+                    .child(day)
+                    .child(rule()),
+            )
+            .child(row)
+            .into_any_element()
+    }
+
+    fn render_message_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
         if let Some((root, hidden)) = row.expand.clone() {
             let card = row.card;
@@ -709,20 +839,54 @@ impl ConversationView {
             return self.card_frame(link, card, None, cx);
         }
         let deleted = matches!(row.display, Display::Deleted);
-        let toolbar = (self.hovered == Some(ix) && !deleted && !matches!(row.display, Display::Notice(_)))
-            .then(|| self.render_toolbar(self.messages[row.msg].id.clone().into(), cx).into_any_element());
         let receipt = if row.mine { self.render_receipt(row.msg, cx) } else { None };
+        let thumbnails = self
+            .rows
+            .get(ix)
+            .map(|r| (self.messages[r.msg].id.clone(), r.images.clone()))
+            .and_then(|(msg, images)| self.render_thumbnails(&msg, &images, cx));
         let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
         let Some(message) = self.messages.get(row.msg) else { return div().into_any_element() };
+        let id: SharedString = message.id.clone().into();
+        let (view, mine, can_act) = (cx.entity().downgrade(), row.mine, !deleted && !matches!(row.display, Display::Notice(_)));
+        // A card message's content is only "Card - access it on …": copy the card's text.
+        let plain = match row.app_cards.first() {
+            Some(card) if message.message_type == "RichText/Media_Card" => cards::plain_text(card),
+            _ => richtext::html_to_plain(&message.content),
+        };
+        // The hover bar stays up while its picker or menu is open (the pointer is over those).
+        let bar_open = self.emoji_picker.as_ref().is_some_and(|(m, _)| *m == message.id) || self.bar_menu.as_ref() == Some(&message.id);
+        let toolbar = (can_act && (self.hovered == Some(ix) || bar_open))
+            .then(|| self.render_toolbar(id.clone(), message_menu(view.clone(), id.clone(), plain.clone(), mine), cx).into_any_element());
         let palette = theme::palette(cx);
         let theme = cx.theme();
-        let top = if row.show_header { px(14.) } else { px(2.) };
-        let indent = if row.thread_reply { px(REPLY_INDENT) } else { px(0.) };
-        let id: SharedString = message.id.clone().into();
         let card = row.card;
+        // Teams layout (chats): everyone on the left without bubbles, ours marked by an accent bar.
+        let teams = card.is_none() && MessageLayout::current(cx) == MessageLayout::Teams;
+        let top = match (row.show_header, teams) {
+            (true, true) => px(16.),
+            (true, false) => px(14.),
+            (false, _) => px(2.),
+        };
+        let indent = if row.thread_reply { px(REPLY_INDENT) } else { px(0.) };
         let side = if card.is_some() { px(CARD_PADDING) } else { px(24.) };
 
         let body = match &row.display {
+            // Membership and renames: Teams draws these as muted rows with an icon, no time.
+            Display::Notice(text) if card.is_none() && let Some(icon) = notice_icon(&message.message_type) => {
+                return div()
+                    .w_full()
+                    .px(side)
+                    .pt(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(Icon::empty().path(icon).small())
+                    .child(text.clone())
+                    .into_any_element();
+            }
             Display::Notice(text) => {
                 let notice = div()
                     .w_full()
@@ -741,28 +905,64 @@ impl ConversationView {
                 .text_color(theme.muted_foreground)
                 .child("This message has been deleted.")
                 .into_any_element(),
+            // Only image attachments: the thumbnails are the body.
+            Display::Html(html) if html.is_empty() => div().into_any_element(),
             Display::Html(html) => {
                 let images = self.backend.images();
+                let (view, tenant) = (cx.entity().downgrade(), self.backend.tenant.clone());
                 let (id, html) = match &self.marked {
                     Some((id, query)) if *id == message.id => (format!("{id}-marked"), crate::search::mark_terms(html, query, palette.mark)),
                     _ => (message.id.clone(), html.clone()),
                 };
-                TextView::html(ElementId::Name(id.into()), html)
-                    .style(TextViewStyle { paragraph_gap: gpui::rems(0.25), ..Default::default() })
-                    .selectable(true)
-                    .image_source(move |uri| images.resolve(uri))
-                    .on_link_click(|url, _, _, cx| {
-                        if richtext::is_safe_link(url) {
-                            cx.open_url(url);
+                let text_view = |key: String, html: String| {
+                    let (images, view, tenant, msg) = (images.clone(), view.clone(), tenant.clone(), message.id.clone());
+                    TextView::html(ElementId::Name(key.into()), html)
+                        .when(teams, |t| t.text_size(rems(TEAMS_TEXT_SIZE)))
+                        // Like Teams: paragraphs and lists sit line to line (its blank `<p>`s make the gaps).
+                        .line_height(relative(1.43))
+                        .style(TextViewStyle { paragraph_gap: gpui::rems(0.), ..Default::default() })
+                        .selectable(true)
+                        .image_source(move |uri| images.resolve(uri))
+                        .on_link_click(move |url, _, window, cx| {
+                            // An inline image opens the viewer, a Teams meeting link the pre-join screen, other
+                            // Teams deep links the shell (in-app when it can), anything else the browser.
+                            if let Some(src) = url.strip_prefix("image:") {
+                                let full = src.strip_suffix("/views/imgo").map_or(src.to_string(), |o| format!("{o}/views/imgpsh_fullsize"));
+                                view.update(cx, |v, cx| v.open_image(msg.clone(), full, window, cx)).ok();
+                            } else if let Some(meeting) = teams_core::calling::meeting_from_join_url(url, &tenant) {
+                                let source = "meeting link in a message".to_string();
+                                view.update(cx, |_, cx| cx.emit(JoinMeeting { meeting, title: "Teams meeting".into(), source })).ok();
+                            } else if crate::links::target(url).is_some() {
+                                view.update(cx, |_, cx| cx.emit(OpenLink(url.to_string()))).ok();
+                            } else if richtext::is_safe_link(url) {
+                                cx.open_url(url);
+                            }
+                        })
+                        .into_any_element()
+                };
+                // Quoted replies and code blocks are drawn here, like Teams; the rest is HTML,
+                // split views of it following on with no gap.
+                let mut prev_html = false;
+                let parts = richtext::blocks(&html).into_iter().enumerate().map(|(i, block)| {
+                    let html_block = matches!(block, Block::Html(_));
+                    let gap = if i > 0 && !(html_block && prev_html) { px(6.) } else { px(0.) };
+                    prev_html = html_block;
+                    let part = match block {
+                        Block::Html(html) => text_view(if i == 0 { id.clone() } else { format!("{id}-{i}") }, html),
+                        Block::Quote { mri, name, time_ms, text } => {
+                            let name = self.person_name(&mri).unwrap_or(name);
+                            render_quote(name, time_ms, text, cx)
                         }
-                    })
-                    .into_any_element()
+                        Block::Code { language, lines } => render_code(format!("{id}-code-{i}"), language, lines, cx),
+                    };
+                    div().pt(gap).child(part)
+                });
+                div().flex().flex_col().children(parts.collect::<Vec<_>>()).into_any_element()
             }
         };
 
-        let edited = row.edited.then(|| div().text_xs().text_color(theme.muted_foreground).child("Edited"));
-        let (view, mine, can_act) = (cx.entity().downgrade(), row.mine, !deleted && !matches!(row.display, Display::Notice(_)));
-        let plain = richtext::html_to_plain(&message.content);
+        // "Edited" goes next to the time in the header, like Teams; above the text when there is none.
+        let edited = (row.edited && !row.show_header).then(|| div().text_xs().text_color(theme.muted_foreground).child("Edited"));
         let tint = match &mut self.highlight {
             Some((id, at)) if *id == message.id => highlight_alpha(at.get_or_insert_with(Instant::now).elapsed()),
             _ => None,
@@ -780,74 +980,112 @@ impl ConversationView {
         };
         let bubble = div()
             .relative()
-            .max_w(px(720.))
-            .when(card.is_none(), |d| d.px_3().py_2())
-            .when(card.is_some(), |d| d.py(px(2.)))
-            .rounded(px(6.))
-            .bg(tint.map_or(bubble_bg, |a| bubble_bg.blend(theme.primary.opacity(a))))
-            .child(body)
+            .when(!teams, |d| {
+                d.when(card.is_none(), |d| d.max_w(px(720.)).px_3().py_2())
+                    // Card width, so the hover bar sits at the card's top-right like Teams.
+                    .when(card.is_some(), |d| d.w_full().py(px(2.)))
+                    .rounded(px(6.))
+                    .bg(tint.map_or(bubble_bg, |a| bubble_bg.blend(theme.primary.opacity(a))))
+            })
+            .when(teams, |d| d.w_full().py(px(1.)))
             .children(edited)
+            .child(body)
+            .children(thumbnails)
+            .children(crate::cards::render(&message.id, &row.app_cards, &self.backend.images(), cx))
             .children(toolbar);
         let bubble = if !can_act {
             bubble.into_any_element()
         } else {
-            let id = id.clone();
-            bubble
-                .context_menu(move |menu, _window, _cx| {
-                    let item = |label: &'static str, f: fn(&mut ConversationView, &str, &mut Window, &mut Context<ConversationView>)| {
-                        let (view, id) = (view.clone(), id.clone());
-                        PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                            if let Some(view) = view.upgrade() {
-                                view.update(cx, |v, cx| f(v, &id, window, cx));
-                            }
-                        })
-                    };
-                    let copy_text = plain.clone();
-                    let mut menu = menu
-                        .item(item("Reply", |v, m, w, cx| v.quote_or_reply(m, w, cx)))
-                        .item(PopupMenuItem::new("Copy text").on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()))
-                        }));
-                    if mine {
-                        menu = menu
-                            .separator()
-                            .item(item("Edit", |v, m, w, cx| v.edit(m, w, cx)))
-                            .item(item("Delete", |v, m, _, cx| v.act(m, Action::Delete, cx)));
-                    }
-                    menu
-                })
-                .into_any_element()
+            bubble.context_menu(message_menu(view.clone(), id.clone(), plain, mine)).into_any_element()
         };
 
         let reactions = (!row.reactions.is_empty()).then(|| {
-            div().flex().gap_1().children(row.reactions.iter().map(|r| {
-                let key = r.key.clone();
-                div()
-                    .id(SharedString::from(format!("rx-{}-{}", message.id, r.key)))
-                    .px_2()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(if r.mine { theme.primary } else { theme.border })
-                    .bg(theme.background)
-                    .text_xs()
-                    .cursor_pointer()
-                    .child(format!("{} {}", reaction_emoji(&r.key), r.count))
-                    .on_click(cx.listener({
-                        let id = id.clone();
-                        move |view, _, _, cx| view.toggle_reaction(&id, &key, cx)
-                    }))
-            }))
+            let picking = teams && self.reacting.as_deref() == Some(message.id.as_str());
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .when(teams, |d| d.pt_1())
+                .children(row.reactions.iter().map(|r| {
+                    let key = r.key.clone();
+                    let emoji = reaction_emoji(&r.key);
+                    div()
+                        .id(SharedString::from(format!("rx-{}-{}", message.id, r.key)))
+                        .px_2()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(if r.mine { theme.primary } else { theme.border })
+                        .bg(theme.background)
+                        .cursor_pointer()
+                        .when(!teams, |d| d.text_xs().child(format!("{emoji} {}", r.count)))
+                        // Like Teams: bigger pills, the count only when someone else joined in.
+                        .when(teams, |d| {
+                            d.h(rems(1.75))
+                                .flex()
+                                .items_center()
+                                .rounded(px(14.))
+                                .text_size(rems(1.))
+                                .when(r.mine, |d| d.bg(theme.primary.opacity(0.12)))
+                                .child(if r.count > 1 { format!("{emoji} {}", r.count) } else { emoji })
+                        })
+                        .on_click(cx.listener({
+                            let id = id.clone();
+                            move |view, _, _, cx| view.toggle_reaction(&id, &key, cx)
+                        }))
+                }))
+                .when(teams, |d| {
+                    let toggle = id.clone();
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("rx-add-{}", message.id)))
+                            .size(px(28.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .text_color(theme.muted_foreground)
+                            .cursor_pointer()
+                            .hover(|d| d.bg(theme.list_hover))
+                            .tooltip(|window, cx| Tooltip::new("Add reaction").build(window, cx))
+                            .child(Icon::new(IconName::Plus).size_4())
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.reacting = (view.reacting.as_deref() != Some(&*toggle)).then(|| toggle.to_string());
+                                cx.notify();
+                            })),
+                    )
+                    .when(picking, |d| {
+                        d.children(QUICK_REACTIONS.iter().map(|&(key, emoji)| {
+                            let id = id.clone();
+                            div()
+                                .id(SharedString::from(format!("rx-pick-{key}")))
+                                .px_1()
+                                .rounded(px(4.))
+                                .text_size(px(16.))
+                                .cursor_pointer()
+                                .hover(|d| d.bg(theme.list_hover))
+                                .child(emoji)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.reacting = None;
+                                    view.toggle_reaction(&id, key, cx);
+                                }))
+                        }))
+                    })
+                })
         });
         // The thread's "Reply" sits at the bottom of its card (any message there replies to its post).
         let reply_to = card.filter(|c| c.bottom).map(|_| id.clone());
 
+        let accent = teams && row.mine;
         let row_el = div()
             .id(SharedString::from(format!("row-{}", message.id)))
             .w_full()
+            .when(teams && self.hovered == Some(ix), |d| d.bg(theme.list_hover))
             .when_some(tint, |d, a| d.bg(theme.primary.opacity(a)))
             .pt(top)
             .pr(side)
-            .pl(side + indent)
+            .pl(side + indent - if accent { px(ACCENT_BAR) } else { px(0.) })
+            .when(accent, |d| d.border_l(px(ACCENT_BAR)).border_color(theme.primary))
             .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                 if *hovered {
                     view.hovered = Some(ix);
@@ -857,13 +1095,16 @@ impl ConversationView {
                 cx.notify();
             }));
 
-        if row.mine && card.is_none() {
+        if row.mine && card.is_none() && !teams {
             return row_el
                 .flex()
                 .flex_col()
                 .items_end()
                 .gap_1()
-                .when(row.show_header, |d| d.child(div().text_xs().text_color(theme.muted_foreground).child(row.time.clone())))
+                .when(row.show_header, |d| {
+                    let time = if row.edited { format!("{} · Edited", row.time) } else { row.time.to_string() };
+                    d.child(div().text_xs().text_color(theme.muted_foreground).child(time))
+                })
                 .child(bubble)
                 .children(reactions)
                 .children(receipt)
@@ -871,9 +1112,9 @@ impl ConversationView {
         }
 
         // Thread cards: a full-size avatar on the post, smaller ones on replies (as in Teams).
-        let avatar = if row.thread_root { px(32.) } else { px(24.) };
+        let avatar = if row.thread_root || teams { px(32.) } else { px(24.) };
         let (avatar_w, avatar_size) =
-            if card.is_some() { (avatar, gpui_component::Size::Size(avatar)) } else { (px(32.), gpui_component::Size::Small) };
+            if card.is_some() || teams { (avatar, gpui_component::Size::Size(avatar)) } else { (px(32.), gpui_component::Size::Small) };
         let avatar_col = div()
             .id(SharedString::from(format!("avatar-{}", message.id)))
             .w(avatar_w)
@@ -890,7 +1131,8 @@ impl ConversationView {
             div()
                 .flex()
                 .gap_2()
-                .text_xs()
+                .when(teams, |d| d.items_baseline().text_sm())
+                .when(!teams, |d| d.text_xs())
                 .child(
                     div()
                         .id(SharedString::from(format!("sender-{}", message.id)))
@@ -900,14 +1142,27 @@ impl ConversationView {
                         .child(row.sender.clone())
                         .on_click(cx.listener(move |view, _, _, cx| view.show_profile(&id, cx))),
                 )
-                .child(div().text_color(theme.muted_foreground).child(row.time.clone()))
+                .child(div().when(teams, |d| d.text_xs()).text_color(theme.muted_foreground).child(row.time.clone()))
+                .when(row.edited, |d| d.child(div().when(teams, |d| d.text_xs()).text_color(theme.muted_foreground).child("Edited")))
         });
         let row_el = row_el
             .flex()
             .gap_2()
             .when(card.is_some_and(|c| c.bottom), |d| d.pb_2())
             .child(avatar_col)
-            .child(div().flex().flex_col().gap_1().min_w_0().children(header).child(bubble).children(reactions))
+            .when(teams, |d| d.gap_3())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .when(!teams, |d| d.gap_1())
+                    .when(teams || card.is_some(), |d| d.flex_1())
+                    .min_w_0()
+                    .children(header)
+                    .child(bubble)
+                    .children(reactions)
+                    .children(receipt.map(|r| div().flex().justify_end().child(r))),
+            )
             .into_any_element();
         self.card_frame(row_el, card, reply_to, cx)
     }
@@ -952,40 +1207,563 @@ impl ConversationView {
             .into_any_element()
     }
 
-    /// Hover toolbar: quick reactions (other actions are in the right-click menu).
-    fn render_toolbar(&self, id: SharedString, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Image attachments as a row of thumbnails (wrapping); a click opens the full image.
+    fn render_thumbnails(&self, msg: &str, images: &[ImagePreview], cx: &mut Context<Self>) -> Option<AnyElement> {
+        if images.is_empty() {
+            return None;
+        }
+        let border = cx.theme().border;
+        let cache = self.backend.images();
+        let thumbs = images.iter().enumerate().map(|(i, image)| {
+            let (w, h) = thumbnail_size(image.width, image.height);
+            let (msg, full) = (msg.to_string(), image.full_url.clone());
+            let key = image.thumb_url.clone();
+            let overlay = [&self.image_hover, &self.image_menu]
+                .iter()
+                .any(|k| k.as_deref() == Some(key.as_str()))
+                .then(|| self.render_image_actions(i, image, cx));
+            div()
+                .id(SharedString::from(format!("thumb-{i}-{}", image.thumb_url)))
+                .relative()
+                .w(px(w))
+                .h(px(h))
+                .rounded(px(4.))
+                .overflow_hidden()
+                .border_1()
+                .border_color(border)
+                .cursor_pointer()
+                .child(img(cache.resolve(&image.thumb_url)).size_full())
+                .children(overlay)
+                .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                    if *hovered {
+                        view.image_hover = Some(key.clone());
+                    } else if view.image_hover.as_deref() == Some(key.as_str()) {
+                        view.image_hover = None;
+                    }
+                    cx.notify();
+                }))
+                .on_click(cx.listener(move |view, _, window, cx| view.open_image(msg.clone(), full.clone(), window, cx)))
+        });
+        Some(div().pt_1().flex().flex_wrap().gap_2().children(thumbs).into_any_element())
+    }
+
+    /// Overlay at an inline image's top-right, like Teams: Share and a "…" menu.
+    /// Share (forward) and Favorite aren't in our captures yet, so they are disabled.
+    fn render_image_actions(&self, i: usize, image: &ImagePreview, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let button = |id: SharedString, label: &'static str| {
-            div().id(id).px_1().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(theme.list_hover)).child(label)
-        };
-        let mut bar = div()
+        let view = cx.entity().downgrade();
+        let key = image.thumb_url.clone();
+        let (file_url, full_url, name) = (image.file_url.clone(), image.full_url.clone(), image.name.clone());
+        div()
+            .id(("image-actions", i))
             .absolute()
-            .top(px(-14.))
-            .right(px(8.))
+            .top_1()
+            .right_1()
             .flex()
+            .items_center()
             .gap_1()
-            .px_1()
-            .py(px(2.))
+            .p(px(2.))
             .rounded(px(6.))
             .border_1()
             .border_color(theme.border)
             .bg(theme.background)
             .shadow_sm()
-            .text_sm();
-        for (key, emoji) in QUICK_REACTIONS {
-            bar = bar.child(
-                button(format!("q-{key}").into(), emoji)
-                    .on_click(cx.listener({
-                        let id = id.clone();
-                        move |view, _, _, cx| view.toggle_reaction(&id, key, cx)
+            .child(
+                div()
+                    .id(("image-share", i))
+                    .p_1()
+                    .text_color(theme.muted_foreground)
+                    .opacity(0.5)
+                    .child(Icon::new(Lucide::Share).size_4())
+                    .tooltip(|window, cx| Tooltip::new("Share: needs a capture").build(window, cx)),
+            )
+            .child(
+                Button::new(("image-more", i))
+                    .ghost()
+                    .small()
+                    .icon(IconName::Ellipsis)
+                    .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
+                        let (v1, v2, u1, u2, u3, name) =
+                            (view.clone(), view.clone(), file_url.clone(), full_url.clone(), file_url.clone(), name.clone());
+                        // Kept for when Share and Favorite are captured: disabled, with the reason on hover.
+                        let needs_capture = |label: &'static str, icon: Lucide| {
+                            PopupMenuItem::element(move |_, _| {
+                                div()
+                                    .id(label)
+                                    .child(label)
+                                    .tooltip(|window, cx| Tooltip::new("Needs a capture").build(window, cx))
+                            })
+                            .icon(icon)
+                            .disabled(true)
+                        };
+                        menu.item(PopupMenuItem::new("Open in browser").icon(Lucide::Globe).on_click(move |_, _, cx| {
+                            if richtext::is_safe_link(&u1) {
+                                cx.open_url(&u1);
+                            }
+                        }))
+                            .item(PopupMenuItem::new("Download").icon(Lucide::Download).on_click(move |_, _, cx| {
+                                if let Some(v) = v1.upgrade() {
+                                    v.update(cx, |v, cx| v.download_image(u2.clone(), name.clone(), cx));
+                                }
+                            }))
+                            .item(needs_capture("Share", Lucide::Share))
+                            .item(PopupMenuItem::new("Copy link").icon(Lucide::Link).on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(u3.clone()));
+                                if let Some(v) = v2.upgrade() {
+                                    v.update(cx, |v, cx| v.set_notice("Link copied".into(), cx));
+                                }
+                            }))
+                            .item(needs_capture("Favorite", Lucide::Star))
+                    })
+                    .on_open_change(cx.listener(move |view, open: &bool, _, cx| {
+                        view.image_menu = open.then(|| key.clone());
+                        cx.notify();
                     })),
-            );
+            )
+            .into_any_element()
+    }
+
+    /// The conversation's image attachments in display order: (row, image).
+    fn gallery(&self) -> Vec<(usize, &ImagePreview)> {
+        self.rows.iter().enumerate().flat_map(|(ix, r)| r.images.iter().map(move |i| (ix, i))).collect()
+    }
+
+    fn open_image(&mut self, msg: String, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.viewer = Some(Viewer { msg, url, zoom: 1. });
+        window.focus(&self.viewer_focus, cx);
+        cx.notify();
+    }
+
+    fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.viewer = None;
+        if let Some(composer) = &self.composer {
+            composer.update(cx, |c, cx| c.focus(window, cx));
         }
-        bar
+        cx.notify();
+    }
+
+    /// Moves the viewer `delta` images through the conversation's images.
+    fn step_image(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(viewer) = &self.viewer else { return };
+        let gallery = self.gallery();
+        let current = gallery.iter().position(|(ix, i)| self.messages[self.rows[*ix].msg].id == viewer.msg && i.full_url == viewer.url);
+        let Some((ix, image)) = current.and_then(|c| step(c, gallery.len(), delta)).map(|n| gallery[n]) else { return };
+        self.viewer = Some(Viewer { msg: self.messages[self.rows[ix].msg].id.clone(), url: image.full_url.clone(), zoom: 1. });
+        cx.notify();
+    }
+
+    fn zoom(&mut self, zoom_in: bool, cx: &mut Context<Self>) {
+        if let Some(viewer) = &mut self.viewer {
+            let zoom = if zoom_in { viewer.zoom * ZOOM_STEP } else { viewer.zoom / ZOOM_STEP };
+            viewer.zoom = zoom.clamp(ZOOM_LIMITS.0, ZOOM_LIMITS.1);
+            cx.notify();
+        }
+    }
+
+    /// Puts an image attachment's original on the clipboard.
+    fn copy_image(&mut self, url: String, cx: &mut Context<Self>) {
+        let task = self.backend.fetch_image(url);
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |view, cx| match result {
+                Ok(image) => {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
+                    view.set_notice("Image copied".into(), cx);
+                }
+                Err(e) => view.set_notice(format!("Couldn't copy the image: {e}").into(), cx),
+            })
+        })
+        .detach();
+    }
+
+    /// Saves an image attachment's original to ~/Downloads.
+    fn download_image(&mut self, url: String, name: String, cx: &mut Context<Self>) {
+        let task = self.backend.save_image(url, name);
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |view, cx| match result {
+                Ok(path) => view.set_notice(format!("Saved to {}", path.display()).into(), cx),
+                Err(e) => view.set_notice(format!("Couldn't download the image: {e}").into(), cx),
+            })
+        })
+        .detach();
+    }
+
+    fn set_notice(&mut self, notice: SharedString, cx: &mut Context<Self>) {
+        self.notice = Some(notice.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_TIMEOUT).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.notice.as_ref() == Some(&notice) {
+                    view.notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The full-size image over the conversation, like Teams: a header (sender, file, time,
+    /// Show message, zoom, download), ‹ › through the conversation's images and a strip of them.
+    fn render_viewer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let viewer = self.viewer.as_ref()?;
+        let gallery = self.gallery();
+        let current = gallery.iter().position(|(ix, i)| self.messages[self.rows[*ix].msg].id == viewer.msg && i.full_url == viewer.url);
+        let (row, name) = match current.map(|c| gallery[c]) {
+            Some((ix, image)) => (self.rows.get(ix), image.name.clone()),
+            None => (None, String::new()),
+        };
+        let cache = self.backend.images();
+        let (url, msg, zoom) = (viewer.url.clone(), viewer.msg.clone(), viewer.zoom);
+        let accent = cx.theme().primary;
+        let button = |id: &'static str, icon: Icon| {
+            div().id(id).p_2().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(gpui::white().opacity(0.1))).child(icon.size_5())
+        };
+        let header = div()
+            .h(px(64.))
+            .flex_none()
+            .px_4()
+            .flex()
+            .items_center()
+            .gap_3()
+            .bg(rgb(0x1f1f1f))
+            .child(button("viewer-back", Icon::new(IconName::ArrowLeft)).on_click(cx.listener(|view, _, window, cx| view.close_viewer(window, cx))))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).truncate().children(row.map(|r| r.sender.clone())))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(gpui::white().opacity(0.8))
+                            .child(div().min_w_0().truncate().child(name.clone()))
+                            .children(row.map(|r| div().flex_none().child(format!("| {} |", r.time))))
+                            .child(
+                                div()
+                                    .id("viewer-show-message")
+                                    .flex_none()
+                                    .text_color(accent)
+                                    .cursor_pointer()
+                                    .child("Show message")
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.close_viewer(window, cx);
+                                        view.jump_to(msg.clone(), None, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(button("viewer-zoom-out", Icon::new(Lucide::ZoomOut)).on_click(cx.listener(|view, _, _, cx| view.zoom(false, cx))))
+            .child(button("viewer-zoom-in", Icon::new(Lucide::ZoomIn)).on_click(cx.listener(|view, _, _, cx| view.zoom(true, cx))))
+            .child(div().w(px(1.)).h(px(24.)).bg(gpui::white().opacity(0.3)))
+            .child(button("viewer-download", Icon::new(Lucide::Download)).on_click(cx.listener({
+                let (url, name) = (url.clone(), name.clone());
+                move |view, _, _, cx| view.download_image(url.clone(), name.clone(), cx)
+            })));
+
+        let view = cx.entity().downgrade();
+        let image = div()
+            .id("viewer-scroll")
+            .size_full()
+            .overflow_scroll()
+            .flex()
+            .child(
+                // Auto margins center the image, and keep all of it scrollable once zoomed past the pane.
+                div()
+                    .id("viewer-image")
+                    .flex_none()
+                    .m_auto()
+                    .w(relative(zoom))
+                    .h(relative(zoom))
+                    .child(img(cache.resolve(&url)).size_full().object_fit(gpui::ObjectFit::Contain))
+                    .context_menu(move |menu, _window, _cx| {
+                        let (v1, v2, u1, u2, name) = (view.clone(), view.clone(), url.clone(), url.clone(), name.clone());
+                        menu.item(PopupMenuItem::new("Copy image").on_click(move |_, _, cx| {
+                            if let Some(v) = v1.upgrade() {
+                                v.update(cx, |v, cx| v.copy_image(u1.clone(), cx));
+                            }
+                        }))
+                        .item(PopupMenuItem::new("Download").on_click(move |_, _, cx| {
+                            if let Some(v) = v2.upgrade() {
+                                v.update(cx, |v, cx| v.download_image(u2.clone(), name.clone(), cx));
+                            }
+                        }))
+                    }),
+            );
+        let arrow = |id: &'static str, icon: IconName, delta: isize| {
+            current.and_then(|c| step(c, gallery.len(), delta)).map(|_| {
+                div()
+                    .id(id)
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .when(delta < 0, |d| d.left_2())
+                    .when(delta > 0, |d| d.right_2())
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .p_2()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(|d| d.bg(gpui::white().opacity(0.1)))
+                            .child(Icon::new(icon).size_8()),
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| view.step_image(delta, cx)))
+            })
+        };
+        let body = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .px(px(64.))
+            .py_6()
+            .child(image)
+            .children(arrow("viewer-prev", IconName::ChevronLeft, -1))
+            .children(arrow("viewer-next", IconName::ChevronRight, 1))
+            .children(self.notice.clone().map(|n| {
+                div().absolute().bottom_2().left_0().right_0().flex().justify_center().child(
+                    div().px_3().py_1().rounded(px(6.)).bg(rgb(0x1f1f1f)).text_sm().child(n),
+                )
+            }));
+        // The conversation's images, the current one framed.
+        let strip = (gallery.len() > 1).then(|| {
+            div().id("viewer-strip").flex_none().flex().justify_center().gap_2().pb_3().overflow_x_scroll().children(
+                gallery.iter().enumerate().map(|(n, (ix, image))| {
+                    let (msg, full) = (self.messages[self.rows[*ix].msg].id.clone(), image.full_url.clone());
+                    div()
+                        .id(("viewer-thumb", n))
+                        .flex_none()
+                        .w(px(96.))
+                        .h(px(64.))
+                        .rounded(px(4.))
+                        .overflow_hidden()
+                        .border_2()
+                        .border_color(if Some(n) == current { gpui::white() } else { gpui::transparent_black() })
+                        .when(Some(n) != current, |d| d.opacity(0.6))
+                        .cursor_pointer()
+                        .child(img(cache.resolve(&image.thumb_url)).size_full().object_fit(gpui::ObjectFit::Cover))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.viewer = Some(Viewer { msg: msg.clone(), url: full.clone(), zoom: 1. });
+                            cx.notify();
+                        }))
+                }),
+            )
+        });
+        Some(
+            div()
+                .id("image-viewer")
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_col()
+                .bg(gpui::black().opacity(0.9))
+                .text_color(gpui::white())
+                .track_focus(&self.viewer_focus)
+                .on_key_down(cx.listener(|view, e: &KeyDownEvent, window, cx| {
+                    match e.keystroke.key.as_str() {
+                        "escape" => view.close_viewer(window, cx),
+                        "left" => view.step_image(-1, cx),
+                        "right" => view.step_image(1, cx),
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                }))
+                .child(header)
+                .child(body)
+                .children(strip)
+                .into_any_element(),
+        )
+    }
+
+    /// Hover bar, like Teams: quick reactions, "More reactions" (the emoji picker),
+    /// Quote, and "…" with the right-click actions.
+    fn render_toolbar(
+        &self,
+        id: SharedString,
+        menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let button = |name: String| {
+            div()
+                .id(SharedString::from(name))
+                .size(px(32.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(|d| d.bg(theme.list_hover))
+        };
+        let picker = self.emoji_picker.as_ref().filter(|(m, _)| **m == *id).map(|(_, p)| p.clone());
+        let view = cx.entity().downgrade();
+        let more = Popover::new(SharedString::from(format!("more-rx-{id}")))
+            .anchor(Anchor::BottomRight)
+            .open(picker.is_some())
+            .trigger(
+                Button::new(SharedString::from(format!("more-rx-btn-{id}")))
+                    .ghost()
+                    .size(px(32.))
+                    .icon(Icon::empty().path("icons/face-slightly-smiling-plus.svg"))
+                    .tooltip("More reactions"),
+            )
+            .on_open_change({
+                let (view, id) = (view.clone(), id.clone());
+                move |open, window, cx| {
+                    _ = view.update(cx, |v, cx| {
+                        if *open {
+                            v.open_picker(&id, window, cx);
+                        } else {
+                            v.close_picker(cx);
+                        }
+                    });
+                }
+            })
+            .when_some(picker, |p, picker| p.content(move |_, _, _| picker.clone()));
+        let actions = Button::new(SharedString::from(format!("bar-more-{id}")))
+            .ghost()
+            .size(px(32.))
+            .icon(IconName::Ellipsis)
+            .tooltip("More actions")
+            .dropdown_menu_with_anchor(Anchor::TopRight, menu)
+            .on_open_change({
+                let id = id.to_string();
+                move |open, _, cx| {
+                    _ = view.update(cx, |v, cx| {
+                        v.bar_menu = open.then(|| id.clone());
+                        cx.notify();
+                    });
+                }
+            });
+        div()
+            .absolute()
+            .top(px(-22.))
+            .right(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .shadow_sm()
+            .text_size(px(18.))
+            .children(QUICK_REACTIONS.iter().map(|&(key, emoji)| {
+                let id = id.clone();
+                button(format!("q-{key}"))
+                    .child(emoji)
+                    .on_click(cx.listener(move |view, _, _, cx| view.toggle_reaction(&id, key, cx)))
+            }))
+            .child(more)
+            .child(div().w(px(1.)).h(px(20.)).mx_1().bg(theme.border))
+            .child(
+                button("bar-quote".into())
+                    .text_size(px(20.))
+                    .tooltip(|window, cx| Tooltip::new("Quote").build(window, cx))
+                    .child("99")
+                    .on_click(cx.listener(move |view, _, window, cx| view.quote_or_reply(&id, window, cx))),
+            )
+            .child(actions)
+    }
+
+    fn open_picker(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<EmojiPicker> {
+        let picker = cx.new(|cx| EmojiPicker::new(self.backend.clone(), window, cx));
+        let message = id.to_string();
+        cx.subscribe(&picker, move |view, _, Picked(e), cx| {
+            view.close_picker(cx);
+            view.toggle_reaction(&message, e.key, cx);
+        })
+        .detach();
+        picker.read(cx).focus_handle(cx).focus(window, cx);
+        self.emoji_picker = Some((id.to_string(), picker.clone()));
+        cx.notify();
+        picker
+    }
+
+    fn open_debug_emoji(&mut self, target: &str, composer: &Entity<Composer>, window: &mut Window, cx: &mut Context<Self>) {
+        let (what, query) = target.split_once(':').unwrap_or((target, ""));
+        let Some(ix) = self.rows.iter().rposition(|r| r.expand.is_none() && matches!(r.display, Display::Html(_))) else { return };
+        // Pinned like an open "…" menu would (a real hover ends with the next mouse event).
+        self.bar_menu = Some(self.messages[self.rows[ix].msg].id.clone());
+        let picker = match what {
+            "react" => Some(self.open_picker(&self.messages[self.rows[ix].msg].id.clone(), window, cx)),
+            "compose" => Some(composer.update(cx, |c, cx| c.open_picker(window, cx))),
+            _ => None,
+        };
+        if let Some(picker) = picker {
+            picker.update(cx, |p, cx| p.set_query(query, window, cx));
+        }
+    }
+
+    fn close_picker(&mut self, cx: &mut Context<Self>) {
+        self.emoji_picker = None;
+        cx.notify();
     }
 }
 
+/// A message's actions: the right-click menu, also behind "…" on the hover bar.
+fn message_menu(
+    view: WeakEntity<ConversationView>,
+    id: SharedString,
+    plain: String,
+    mine: bool,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _window, _cx| {
+        let item = |label: &'static str, f: fn(&mut ConversationView, &str, &mut Window, &mut Context<ConversationView>)| {
+            let (view, id) = (view.clone(), id.clone());
+            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                if let Some(view) = view.upgrade() {
+                    view.update(cx, |v, cx| f(v, &id, window, cx));
+                }
+            })
+        };
+        let copy_text = plain.clone();
+        let mut menu = menu
+            .item(item("Reply", |v, m, w, cx| v.quote_or_reply(m, w, cx)))
+            .item(PopupMenuItem::new("Copy text").on_click(move |_, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()))
+            }));
+        if mine {
+            menu = menu
+                .separator()
+                .item(item("Edit", |v, m, w, cx| v.edit(m, w, cx)))
+                .item(item("Delete", |v, m, _, cx| v.act(m, Action::Delete, cx)));
+        }
+        menu
+    }
+}
+
+/// Thumbnail size for an image of `w`×`h`: scaled to fit [`richtext::IMAGE_BOX`] (never up), like Teams.
+fn thumbnail_size(w: u32, h: u32) -> (f32, f32) {
+    if w == 0 || h == 0 {
+        return (240., 160.);
+    }
+    let (w, h) = richtext::fit_image(w, h);
+    (w as f32, h as f32)
+}
+
 /// "Seen" is shown in 1:1 and group chats up to [`READ_RECEIPT_MAX_MEMBERS`], not channels.
+/// The image `delta` steps from `current` among `len`, if any (no wrap-around, like Teams).
+fn step(current: usize, len: usize, delta: isize) -> Option<usize> {
+    current.checked_add_signed(delta).filter(|&n| n < len)
+}
+
+fn notice_icon(message_type: &str) -> Option<&'static str> {
+    match message_type {
+        "ThreadActivity/AddMember" | "ThreadActivity/MemberJoined" => Some("icons/user-plus.svg"),
+        "ThreadActivity/DeleteMember" | "ThreadActivity/MemberLeft" => Some("icons/user-minus.svg"),
+        "ThreadActivity/TopicUpdate" => Some("icons/pencil.svg"),
+        _ => None,
+    }
+}
+
 fn shows_receipts(is_channel: bool, members: usize) -> bool {
     !is_channel && members <= READ_RECEIPT_MAX_MEMBERS
 }
@@ -1006,6 +1784,8 @@ fn receipt_due(messages: &[Message], me: &str, last_read: Option<&str>, window_a
 fn same_row(a: &Row, b: &Row) -> bool {
     (&a.sender, &a.sender_mri, a.mine, &a.time, a.show_header, &a.display, a.edited, &a.reactions, a.thread_reply, a.thread_root, &a.expand, a.card)
         == (&b.sender, &b.sender_mri, b.mine, &b.time, b.show_header, &b.display, b.edited, &b.reactions, b.thread_reply, b.thread_root, &b.expand, b.card)
+        && a.images == b.images
+        && a.day == b.day
 }
 
 /// The smallest list splice turning `old_len` rows into `new_len`: the old range to
@@ -1022,7 +1802,7 @@ fn find_message<'a>(messages: &'a [Message], id: &str) -> Option<&'a Message> {
 }
 
 fn row_for(m: &Message, msg: usize, me: &str, show_header: bool, displays: &mut Displays) -> Row {
-    let display = displays.get(m);
+    let (display, images, app_cards) = displays.get(m);
     Row {
         msg,
         sender: m.display_name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "Unknown".into()).into(),
@@ -1032,25 +1812,36 @@ fn row_for(m: &Message, msg: usize, me: &str, show_header: bool, displays: &mut 
         show_header,
         edited: m.is_edited() && !m.is_deleted(),
         reactions: if m.is_deleted() { Vec::new() } else { m.reactions(me) },
+        images: if m.is_deleted() { Vec::new() } else { images },
+        app_cards: if m.is_deleted() { Arc::from([]) } else { app_cards },
         display,
         thread_reply: false,
         thread_root: false,
         expand: None,
         card: None,
+        day: None,
     }
 }
 
 /// Chats: chronological, consecutive messages from one sender grouped under one header.
 fn chat_rows(messages: &[Message], me: &str, displays: &mut Displays) -> Vec<Row> {
+    let today = Local::now().date_naive();
     let mut out = Vec::with_capacity(messages.len());
     let mut prev: Option<(&str, i64, bool)> = None;
     for (i, m) in messages.iter().enumerate() {
         let at = m.arrival_ms();
+        let day = day_label(at, today);
+        let new_day = prev.is_none_or(|(_, t, _)| day_label(t, today) != day);
         let show_header = match prev {
-            Some((p, t, was_notice)) => was_notice || p != m.sender_mri() || at - t > GROUP_WINDOW_MS,
+            Some((p, t, was_notice)) => new_day || was_notice || p != m.sender_mri() || at - t > GROUP_WINDOW_MS,
             None => true,
         };
-        let row = row_for(m, i, me, show_header, displays);
+        let mut row = row_for(m, i, me, show_header, displays);
+        row.day = new_day.then(|| day.into());
+        // The divider carries the date, so the header only needs the time (like Teams).
+        if let Some(t) = DateTime::from_timestamp_millis(at) {
+            row.time = t.with_timezone(&Local).format("%H:%M").to_string().into();
+        }
         prev = Some((m.sender_mri(), at, matches!(row.display, Display::Notice(_))));
         out.push(row);
     }
@@ -1064,7 +1855,7 @@ fn thread_rows(messages: &[Message], me: &str, expanded: &std::collections::Hash
     let mut threads: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut order: Vec<&str> = Vec::new();
     for (i, m) in messages.iter().enumerate() {
-        let root = m.root_message_id.as_deref().unwrap_or(&m.id);
+        let root = m.thread_root().unwrap_or(&m.id);
         threads.entry(root).or_insert_with(|| {
             order.push(root);
             Vec::new()
@@ -1135,7 +1926,133 @@ fn highlight_alpha(elapsed: Duration) -> Option<f32> {
     (fading < HIGHLIGHT_FADE).then(|| MAX * (1. - fading.as_secs_f32() / HIGHLIGHT_FADE.as_secs_f32()))
 }
 
+/// A quoted reply as a Teams card: accent bar, "Name  19/11/2026 11:29", the quoted text.
+fn render_quote(name: String, time_ms: Option<i64>, text: String, cx: &App) -> AnyElement {
+    let (theme, palette) = (cx.theme(), theme::palette(cx));
+    let time = time_ms.and_then(DateTime::from_timestamp_millis).map(|t| t.with_timezone(&Local).format("%d/%m/%Y %H:%M").to_string());
+    let card = div()
+        .max_w(px(560.))
+        .flex()
+        .gap(px(10.))
+        .p(px(8.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(palette.card_border)
+        .child(div().w(px(3.)).flex_none().rounded(px(2.)).bg(theme.muted_foreground.opacity(0.6)))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .gap(px(2.))
+                .child(div().flex().gap(px(8.)).text_sm().text_color(theme.muted_foreground).child(name).children(time))
+                .child(div().text_color(theme.foreground).child(text)),
+        );
+    // Sized to its content like Teams, not stretched to the message width.
+    div().flex().child(card).into_any_element()
+}
+
+/// A code block like Teams: a header with the language and Copy, then numbered lines.
+fn render_code(id: String, language: Option<String>, lines: Vec<Vec<(String, Option<String>)>>, cx: &App) -> AnyElement {
+    let (theme, palette) = (cx.theme(), theme::palette(cx));
+    let dark = theme.is_dark();
+    let code: String = lines.iter().map(|l| l.iter().map(|(t, _)| t.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n");
+    let digits = lines.len().to_string().len() as f32;
+    let rows = lines.into_iter().enumerate().map(|(n, runs)| {
+        let mut text = String::new();
+        let mut highlights = Vec::new();
+        for (t, class) in runs {
+            if let Some(color) = class.and_then(|c| code_color(&c, dark)) {
+                highlights.push((text.len()..text.len() + t.len(), gpui::HighlightStyle { color: Some(color), ..Default::default() }));
+            }
+            text.push_str(&t);
+        }
+        if text.is_empty() {
+            text.push(' ');
+        }
+        div()
+            .flex()
+            .gap(px(16.))
+            .child(div().w(px(8. * digits + 8.)).flex_none().text_right().text_color(theme.muted_foreground).child((n + 1).to_string()))
+            .child(div().flex_none().child(gpui::StyledText::new(text).with_highlights(highlights)))
+    });
+    let copy = Button::new(ElementId::Name(format!("{id}-copy").into()))
+        .ghost()
+        .xsmall()
+        .icon(Icon::new(Lucide::Copy))
+        .tooltip("Copy code")
+        .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.clone())));
+    div()
+        .w_full()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(palette.card_border)
+        .bg(palette.card)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(12.))
+                .py(px(4.))
+                .border_b_1()
+                .border_color(palette.card_border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(Icon::new(Lucide::SquareCode).small())
+                        .children(language.map(|l| richtext::code_language_label(&l))),
+                )
+                .child(copy),
+        )
+        .child(
+            div()
+                .id(ElementId::Name(id.into()))
+                .overflow_x_scroll()
+                .px(px(12.))
+                .py(px(10.))
+                .font_family(theme.mono_font_family.clone())
+                .text_sm()
+                .line_height(relative(1.6))
+                .whitespace_nowrap()
+                .children(rows.collect::<Vec<_>>()),
+        )
+        .into_any_element()
+}
+
+/// Colours for highlight.js classes (Teams sends its highlighting in the code HTML).
+fn code_color(class: &str, dark: bool) -> Option<Hsla> {
+    let (dark_hex, light_hex) = match class {
+        "keyword" | "selector-tag" | "meta" | "doctag" => (0x9a9cf8, 0x5b5fc7),
+        "string" | "regexp" | "addition" | "selector-attr" => (0x7ec27e, 0x107c10),
+        "comment" | "quote" => (0x8a8a8a, 0x707070),
+        "number" | "literal" | "symbol" | "bullet" | "deletion" => (0xd19a66, 0xa0522d),
+        "title" | "section" | "function" | "selector-id" | "selector-class" => (0xdcdcaa, 0x795e26),
+        "attr" | "attribute" | "variable" | "template-variable" | "property" | "params" => (0x9cdcfe, 0x0451a5),
+        "built_in" | "type" | "class" | "name" | "tag" => (0x4ec9b0, 0x267f99),
+        _ => return None,
+    };
+    Some(theme::color(if dark { dark_hex } else { light_hex }))
+}
+
 /// "14:05" today, "Mon 14:05" this week, "29/10/2026 14:05" otherwise (local time).
+/// Teams' date divider text for a message time, given today's local date.
+fn day_label(ms: i64, today: chrono::NaiveDate) -> String {
+    let Some(date) = DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(&Local).date_naive()) else {
+        return String::new();
+    };
+    match (today - date).num_days() {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        _ if date.year() == today.year() => date.format("%-d %B").to_string(),
+        _ => date.format("%-d %B %Y").to_string(),
+    }
+}
+
 pub fn format_time(ms: i64) -> String {
     let Some(t) = DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(&Local)) else {
         return String::new();
@@ -1152,10 +2069,20 @@ pub fn format_time(ms: i64) -> String {
 impl Render for ConversationView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let composer = self.ensure_composer(window, cx);
+        if !self.rows.is_empty()
+            && let Some(target) = self.debug_emoji.take()
+        {
+            self.open_debug_emoji(&target, &composer, window, cx);
+        }
+        let layout = MessageLayout::current(cx);
+        if layout != self.layout {
+            self.layout = layout;
+            self.list.reset(self.rows.len());
+        }
         let profile_card = self.render_profile_card(cx);
         let theme = cx.theme();
         let header = div()
-            .h(px(56.))
+            .h(rems(3.5))
             .flex_none()
             .px_6()
             .flex()
@@ -1164,12 +2091,50 @@ impl Render for ConversationView {
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.background)
+            .children(self.avatar.as_ref().map(|a| a(window)))
             .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
             .children(self.subtitle.clone().map(|s| div().flex_none().text_xs().text_color(theme.muted_foreground).child(s)))
             .children(self.typing.as_ref().map(|(t, _)| {
                 div().text_xs().italic().text_color(theme.muted_foreground).child(t.clone())
+            }))
+            .children(self.join.clone().map(|join| {
+                // Teams' purple Join with a camera icon, at the right of a meeting chat's header.
+                let button = Button::new("conv-join").primary().small().icon(Icon::empty().path("icons/video.svg")).label("Join");
+                let (button, browser) = match join {
+                    MeetingJoin::InApp(meeting, url) => {
+                        let title = self.title.clone();
+                        let button = button.on_hover(cx.listener(|view, h: &bool, _, _| view.join_hovered = *h)).on_click(cx.listener(
+                            move |view, event, _, cx| match crate::call::join_activation(event, view.join_hovered) {
+                                Some(how) => cx.emit(JoinMeeting {
+                                    meeting: meeting.clone(),
+                                    title: title.clone(),
+                                    source: format!("meeting chat Join, {how}"),
+                                }),
+                                None => log::warn!("call: meeting chat Join ignored: a click without the pointer over the button"),
+                            },
+                        ));
+                        let browser = url.map(|url| {
+                            Button::new("conv-join-browser").ghost().small().icon(Lucide::Globe).tooltip("Join in browser").on_click(move |_, _, cx| {
+                                if richtext::is_safe_link(&url) {
+                                    cx.open_url(&url);
+                                }
+                            })
+                        });
+                        (button, browser)
+                    }
+                    MeetingJoin::Browser(url) => {
+                        let button = button.tooltip("Join in browser").on_click(move |_, _, cx| {
+                            if richtext::is_safe_link(&url) {
+                                cx.open_url(&url);
+                            }
+                        });
+                        (button, None)
+                    }
+                };
+                div().ml_auto().flex_none().flex().items_center().gap_1().child(button).children(browser)
             }));
         let error = self.error.clone().map(|e| div().px_6().py_1().text_xs().text_color(theme.danger).child(e));
+        let notice = self.notice.clone().map(|n| div().px_6().py_1().text_xs().text_color(theme.muted_foreground).child(n));
         let seeking = self.jump.as_ref().filter(|j| j.pages > 0).map(|_| {
             div().px_6().py_1().text_xs().text_color(theme.muted_foreground).child("Finding the message in older history…")
         });
@@ -1181,10 +2146,12 @@ impl Render for ConversationView {
             .bg(theme::palette(cx).chat_bg)
             .child(header)
             .children(error)
+            .children(notice)
             .children(seeking)
             .child(list(self.list.clone(), cx.processor(Self::render_row)).flex_1().pb_4())
             .child(composer)
             .children(profile_card)
+            .children(self.render_viewer(cx))
     }
 }
 
@@ -1283,11 +2250,66 @@ mod tests {
         assert_eq!(rows[7].expand, Some(("400".into(), 1)));
     }
 
+    /// Infra Alarms (2026-11-19), anonymised: a bot alert post, a later alert, then replies to the
+    /// first that came by Trouter push (no `rootMessageId`, only `conversationLink`).
+    #[test]
+    fn pushed_replies_join_their_post() {
+        let link = |root: &str| serde_json::json!(format!("https://x/v1/users/ME/conversations/19:c@thread.tacv2;messageid={root}"));
+        let m = |id: &str, root: Option<&str>, link_root: &str| {
+            let mut msg = Message { id: id.into(), root_message_id: root.map(Into::into), message_type: "Text".into(), from: "https://x/contacts/8:orgid:jane".into(), ..Default::default() };
+            msg.extra.insert("conversationLink".into(), link(link_root));
+            msg
+        };
+        let messages = [m("100", None, "100"), m("150", Some("150"), "150"), m("160", None, "100"), m("170", Some("100"), "100"), m("180", None, "999")];
+        let expanded = ["100".to_string()].into();
+        let rows = thread_rows(&messages, "me", &expanded, &mut Displays::default());
+        let ids: Vec<_> = rows.iter().map(|r| (messages[r.msg].id.as_str(), r.thread_root, r.thread_reply)).collect();
+        assert_eq!(
+            ids,
+            [
+                ("100", true, false),
+                ("160", false, true),
+                ("170", false, true),
+                ("150", true, false),
+                ("180", false, true), // its post isn't loaded: still a reply, in its own card
+            ]
+        );
+    }
+
     #[test]
     fn chats_have_no_cards() {
         let m = |id: &str| Message { id: id.into(), message_type: "Text".into(), ..Default::default() };
         let rows = chat_rows(&[m("1"), m("2")], "me", &mut Displays::default());
         assert!(rows.iter().all(|r| r.card.is_none()));
+    }
+
+    #[test]
+    fn viewer_steps_without_wrapping() {
+        assert_eq!(step(0, 3, 1), Some(1));
+        assert_eq!(step(2, 3, 1), None);
+        assert_eq!(step(0, 3, -1), None);
+        assert_eq!(step(2, 3, -1), Some(1));
+        assert_eq!(step(0, 0, 1), None);
+    }
+
+    #[test]
+    fn thumbnails_fit_without_upscaling() {
+        assert_eq!(thumbnail_size(5084, 2592), (400., 204.));
+        assert_eq!(thumbnail_size(1000, 2000), (150., 300.));
+        assert_eq!(thumbnail_size(100, 50), (100., 50.));
+        assert_eq!(thumbnail_size(0, 0), (240., 160.));
+    }
+
+    #[test]
+    fn day_dividers() {
+        use chrono::{NaiveDate, TimeZone};
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+        let ms = |date: NaiveDate| Local.from_local_datetime(&date.and_hms_opt(12, 0, 0).unwrap()).unwrap().timestamp_millis();
+        let today = d(2026, 11, 19);
+        assert_eq!(day_label(ms(today), today), "Today");
+        assert_eq!(day_label(ms(d(2026, 11, 18)), today), "Yesterday");
+        assert_eq!(day_label(ms(d(2026, 11, 9)), today), "9 November");
+        assert_eq!(day_label(ms(d(2025, 12, 31)), today), "31 December 2025");
     }
 
     #[test]

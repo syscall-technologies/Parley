@@ -23,6 +23,8 @@ pub fn webview_login(authorize_url: &str) -> Option<Redirect> {
     let result: Rc<RefCell<Option<Redirect>>> = Rc::default();
     let sink = result.clone();
     let _webview = WebViewBuilder::new()
+        // Non-persistent data store: the Entra session must not outlive sign-out (tokens live in the Keychain).
+        .with_incognito(true)
         .with_url(authorize_url)
         .with_navigation_handler(move |url| match auth::parse_redirect(&url) {
             Some(redirect) => {

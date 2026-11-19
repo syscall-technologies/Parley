@@ -1,5 +1,5 @@
 [package]
-name = "msteams"
+name = "parley"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -12,8 +12,9 @@ gpui-component.workspace = true
 env_logger = "0.11.11"
 sysinfo = { version = "0.40.0", default-features = false, features = ["system"] }
 teams-login.workspace = true
+teams-media.workspace = true
 teams-store.workspace = true
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "signal", "time"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 gpui-kit-assets = "0.8.1"
 log = "0.4.34"
@@ -22,8 +23,15 @@ imagesize = "0.15.0"
 serde = { version = "1.0.229", features = ["derive"] }
 dirs = "7.0.0"
 url = "2.5.8"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSBitmapImageRep", "NSBox", "NSButton", "NSColor", "NSControl", "NSDockTile", "NSGraphics", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSResponder", "NSScreen", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSGeometry", "NSString"] }
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

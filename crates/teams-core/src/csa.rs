@@ -169,6 +169,14 @@ pub struct Chat {
     #[serde(deserialize_with = "crate::de::null_default")]
     pub members: Vec<Member>,
     pub last_message: Option<LastMessage>,
+    /// Meeting chats: the meeting's join link (`meetingJoinUrl`).
+    pub meeting_information: Option<MeetingInformation>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MeetingInformation {
+    pub meeting_join_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -231,6 +239,17 @@ mod tests {
         assert!(sb.favorites().is_empty());
         assert!(!sb.chats[0].is_muted);
         assert_eq!(sb.chats[0].last_message.as_ref().unwrap().content, "");
+    }
+
+    #[test]
+    fn meeting_chat_join_url() {
+        let json = r#"{"chats": [
+            {"id": "19:meeting_a@thread.v2", "chatType": "meeting", "meetingInformation": {"meetingJoinUrl": "https://teams.microsoft.com/l/meetup-join/a", "isCancelled": false}},
+            {"id": "19:meeting_b@thread.v2", "chatType": "meeting", "meetingInformation": null}]}"#;
+        let sb: Sidebar = serde_json::from_str(json).unwrap();
+        let url = |i: usize| sb.chats[i].meeting_information.as_ref().and_then(|m| m.meeting_join_url.clone());
+        assert_eq!(url(0).as_deref(), Some("https://teams.microsoft.com/l/meetup-join/a"));
+        assert_eq!(url(1), None);
     }
 
     #[test]

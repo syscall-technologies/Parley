@@ -18,6 +18,14 @@ const GUTTER: f32 = 56.;
 /// Scroll to this hour when a week is shown.
 const FIRST_VISIBLE_HOUR: f32 = 7.;
 
+/// Asks the shell to join a meeting in the app (the pre-join screen first).
+pub struct JoinMeeting {
+    pub meeting: teams_core::calling::MeetingRef,
+    pub title: SharedString,
+    /// What pressed Join (logged with every join).
+    pub source: String,
+}
+
 /// Asks the shell to open a conversation (the meeting chat).
 pub struct OpenConversation {
     pub id: String,
@@ -51,9 +59,12 @@ pub struct CalendarView {
     loading: bool,
     error: Option<SharedString>,
     scroll: ScrollHandle,
+    /// The pointer is over the in-app Join (see `ConversationView::join_hovered`).
+    join_hovered: bool,
 }
 
 impl EventEmitter<OpenConversation> for CalendarView {}
+impl EventEmitter<JoinMeeting> for CalendarView {}
 
 impl CalendarView {
     pub fn new(backend: Arc<Backend>, cx: &mut Context<Self>) -> Self {
@@ -68,6 +79,7 @@ impl CalendarView {
             loading: false,
             error: None,
             scroll,
+            join_hovered: false,
         };
         view.load(cx);
         view
@@ -309,7 +321,12 @@ impl CalendarView {
             _ => "Not responded",
         };
         let chat = e.meeting_chat().map(|c| (c.to_string(), SharedString::from(e.subject.clone())));
-        let join = e.skype_teams_meeting_url.clone().filter(|u| !u.is_empty());
+        let join = e.skype_teams_meeting_url.clone().filter(|u| teams_core::richtext::is_safe_link(u));
+        // In-app join: the dev meeting, or any meeting whose join link gives a `MeetingRef`.
+        let join_here = crate::call::dev_meeting(&self.backend)
+            .filter(|m| e.meeting_chat() == Some(m.thread_id.as_str()))
+            .or_else(|| join.as_deref().and_then(|u| teams_core::calling::meeting_from_join_url(u, &self.backend.tenant)));
+        let in_app = join_here.is_some();
         let button = |id: &'static str, text: &'static str, primary: bool| {
             div()
                 .id(id)
@@ -352,8 +369,26 @@ impl CalendarView {
                         .pt_2()
                         .flex()
                         .gap_2()
+                        .children(join_here.map(|meeting| {
+                            let title = SharedString::from(e.subject.clone());
+                            let hover = cx.listener(|view, h: &bool, _, _| view.join_hovered = *h);
+                            button("cal-join-here", "Join", true).on_hover(hover).on_click(cx.listener(
+                                move |view, event, _, cx| match crate::call::join_activation(event, view.join_hovered) {
+                                    Some(how) => cx.emit(JoinMeeting {
+                                        meeting: meeting.clone(),
+                                        title: title.clone(),
+                                        source: format!("calendar Join, {how}"),
+                                    }),
+                                    None => log::warn!("call: calendar Join ignored: a click without the pointer over the button"),
+                                },
+                            ))
+                        }))
                         .children(join.map(|url| {
-                            button("cal-join", "Join (browser)", true).on_click(move |_, _, cx| cx.open_url(&url))
+                            button("cal-join", "Join in browser", !in_app).on_click(move |_, _, cx| {
+                                if teams_core::richtext::is_safe_link(&url) {
+                                    cx.open_url(&url);
+                                }
+                            })
                         }))
                         .children(chat.map(|(id, title)| {
                             button("cal-chat", "Open chat", false).on_click(cx.listener(move |_, _, _, cx| {

@@ -1,0 +1,32 @@
+[package]
+name = "teams-media"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+cpal = { version = "0.18", default-features = false }
+libc = "0.2"
+log = "0.4.34"
+nnnoiseless = { version = "0.5.2", default-features = false }
+opusic-sys = { version = "0.7", default-features = false }
+rand = "0.10.3"
+serde_json = "1.0.154"
+str0m = { version = "0.25.0", default-features = false, features = ["aws-lc-rs"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-foundation = "0.3"
+objc2-io-surface = "0.3"
+objc2-screen-capture-kit = "0.3"
+objc2-av-foundation = { version = "0.3", features = ["objc2-core-media"] }
+objc2-video-toolbox = "0.3"
+dispatch2 = "0.3"
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["std", "AUComponent", "AudioComponent", "AudioOutputUnit", "AudioUnitProperties", "objc2-core-audio-types"] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }

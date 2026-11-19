@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="267.5 92.5 900 900">
+  <!-- Parley logo: two overlapping speech bubbles, a white "P" in the front one. Master artwork (docs/assets.md). -->
+  <defs>
+    <linearGradient id="parley-back" x1="0" y1="377" x2="0" y2="870" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#A39BFC"/>
+      <stop offset="1" stop-color="#6E65EE"/>
+    </linearGradient>
+    <linearGradient id="parley-front" x1="330" y1="215" x2="950" y2="800" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6158F0"/>
+      <stop offset="1" stop-color="#2723A0"/>
+    </linearGradient>
+  </defs>
+  <!-- back bubble, tail bottom-right -->
+  <path fill="url(#parley-back)" d="M720 377H990A115 115 0 0 1 1105 492V655A115 115 0 0 1 1012 768L1033 849A14 14 0 0 1 1012 864L860 770H720A110 110 0 0 1 610 660V487A110 110 0 0 1 720 377Z"/>
+  <!-- front bubble, tail bottom-left -->
+  <path fill="url(#parley-front)" d="M475 215H805A145 145 0 0 1 950 360V555A145 145 0 0 1 805 700H590L405 802A14 14 0 0 1 385 785L409 684A145 145 0 0 1 330 555V360A145 145 0 0 1 475 215Z"/>
+  <!-- geometric "P": 76-unit strokes, concentric bowl -->
+  <path fill="#fff" fill-rule="evenodd" d="M534 332H690A108 108 0 0 1 690 548H598V602A12 12 0 0 1 586 614H534A12 12 0 0 1 522 602V344A12 12 0 0 1 534 332ZM598 408V472H690A32 32 0 0 0 690 408Z"/>
+</svg>

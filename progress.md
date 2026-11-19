@@ -9,8 +9,8 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - M0–M4 and M6 are done.
   - **M5** (compose) is implemented, with its API verified live; the UI click-through is deferred.
   - **M7** (non-call features) is about two-thirds done.
-- **Phases 2 and 3** (meetings and screenshare, then Linux and Windows) haven't started.
-- 84 tests pass (`cargo test --workspace`). The ponytail quality review's must/should findings are all fixed (`ponytail-review-2026-11-02.md` and `review-fixes-report-2026-11-02.md` sit next to the repo, in `/Users/seb/orca/workspaces/msteams-rework/`). The working tree is committed. The full history is in `git log` and the dated entries below.
+- **Phase 2** (meetings and screenshare): M8 recon done (static 2026-11-03, Boss's captures 2026-11-04, startup netlog for the calling registration and TRAP). **M9 signaling works live** (2026-11-04: Meet now and the echo test call, alone, no media; we are not in the roster until media connects, which moved to M10). Only MCP is still unknown. Calls tab with call history done 2026-11-03. **Phase 3** (Linux and Windows) hasn't started.
+- 100 tests pass (`cargo test --workspace`). The ponytail quality review's must/should findings are all fixed (`ponytail-review-2026-11-02.md` and `review-fixes-report-2026-11-02.md` sit next to the repo, in `/Users/seb/orca/workspaces/msteams-rework/`). The working tree is committed. The full history is in `git log` and the dated entries below.
 
 ### What works today, against Boss's real tenant
 - **Sign-in and session:**
@@ -36,22 +36,30 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - The top search bar (⌘E) shows suggestions (floating above everything) and opens a results page with All, Messages, Files and People tabs.
   - Clicking a message hit or an Activity item opens the conversation at that exact message (paging older history if needed), tinted briefly, with the search terms marked.
 - **Activity:** feed with filters (Unread, @Mentions, Tag mentions), a text filter, Mark all as read, type badges, and opening the source chat or channel. Read state is stored on the server like Teams (per-item `isread` plus the mark-all bookmark), so it survives restarts.
-- **Calendar:** Day, Work week and Week grids; event details; Open meeting chat; Join (browser for now).
+- **Calendar:** Day, Work week and Week grids; event details; Open meeting chat; Join in the app (pre-join first) or in the browser.
+- **Meeting chats:** a Join in the header: in the app for any meeting whose join link gives a `MeetingRef` (2026-11-06; the dev meeting is also listed on top of Chats), with a globe button to join in the browser; meetup-join links in messages open the pre-join screen.
+- **Calls (history only):** Calls rail item with a missed-calls badge; History with All / Missed / Incoming / Outgoing, direction and duration, hover Chat. Placing calls comes with M9.
 - **Presence and notifications:** status menu, auto-Away after 5 minutes idle, native macOS notifications (needs the `.app` bundle), notification settings.
 - **Startup:** a pulsing splash until the first chat list is ready (with a timeout fallback).
 - **Security and robustness:** auth tokens only go to real AMS hosts over https; message links open only http/https/mailto; token expiry survives sleep; a revoked sign-in shows the login screen; HTTP and websocket timeouts.
+- **Zoom:** ⌘= / ⌘- / ⌘0 and View menu, 80–200 %, saved (2026-11-19).
 - **Settings:** Show hidden chats, Desktop notifications, Mentions/1:1 only, Resource bar, Theme (System, Light, Dark).
-- **Resources:** about 90–130 MB RAM and about 2–3 % idle CPU (release), against about 1.6 GB and 50 %+ for official Teams on the same Mac. A proper benchmark is still to do (M7).
+- **Resources:** about 90–130 MB RAM (footprint, which the status bar shows since 2026-11-05) and about 2–3 % idle CPU (release), against about 1.6 GB and 50 %+ for official Teams on the same Mac. A proper benchmark is still to do (M7).
 
 ### How to run
-- App: `cargo run -p msteams --release`, or `scripts/bundle-macos.sh release && open target/release/msteams.app` (the bundle is needed for notifications).
-- CLI probe: `cargo run -p probe -- <cmd>`. Commands: whoami, sync, chats, history, send, act, sendimg, search, listen, presence, manage, sections-selftest, nss-selftest, get <svc> <path>…
+- App: `cargo run -p parley --release`, or `scripts/bundle-macos.sh release && open target/release/Parley.app` (the bundle is needed for notifications).
+- CLI probe: `cargo run -p probe -- <cmd>`. Commands: whoami, sync, chats, history, send, act, sendimg, search, listen, presence, manage, sections-selftest, nss-selftest, `call meetnow|echo [secs]` (live call, alone, max 120 s; `PROBE_CALL_DUMP=<dir>` keeps callback bodies), get <svc> <path>…
 - Dev aids:
-  - `MSTEAMS_DEBUG_OPEN=<n | conv id | tab:activity|teams|calendar|settings | search:<q> | jump:<q> | activity:<n> | filter:<name>>`
-  - `MSTEAMS_DEBUG_NOTIFY=1`
-  - `MSTEAMS_DEBUG_THEME=light|dark` (overrides the saved theme, for screenshots)
+  - `PARLEY_DEBUG_OPEN=<n | conv id | tab:activity|teams|calendar|calls|settings | search:<q> | jump:<q> | activity:<n> | filter:<name>>`
+  - `PARLEY_DEBUG_OPEN=call:dev` joins the dev meeting directly (no pre-join screen); `prejoin:dev` shows its pre-join screen; `prejoin:dev:join` turns the camera on and the mic off there, presses Join now after 8 s and leaves 60 s later.
+  - `PARLEY_DEBUG_NOTIFY=1`
+  - `PARLEY_DEBUG_THEME=light|dark` (overrides the saved theme, for screenshots)
+  - `PARLEY_DEBUG_SIGNED_OUT=1` (the welcome screen; the session isn't read)
   - `RUST_LOG=…`
   - Screenshots: `target/tmp/shot.sh` runs a private instance and closes only its own PID.
+  - `PARLEY_DEBUG_CLICKS="wait:20;move:x,y;left:x,y;right:x,y;key:escape"`: real mouse and key input through gpui (`Window::dispatch_event`), for click tests without Accessibility access. Points are from the content's top-left, 28 pt under the window's title bar; steps are 1.5 s apart, counted from sign-in.
+  - `PARLEY_DEBUG_TRAY="<secs>:<menu item title>|close|shot:<png>;…"`: presses menu bar icon items through the real menu (for when a menu bar manager such as Thaw hides the icon), closes the window, or saves the icon as PNG; each step logs the menu.
+  - `PARLEY_DEBUG_SHARE_ONLY=<title>`: the share picker lists only that source (e.g. `Parley share test` from `tools/share-test-window.swift`), for scripted share clicks.
 - Requirements:
   - Rust 1.99.1 (pinned in `rust-toolchain.toml`) and Xcode's Metal toolchain.
   - Santa: `AllowedPathRegex` for this repo's `target/` (edited profile `~/Downloads/santa_standalone.msteams-rework.mobileconfig`).
@@ -85,27 +93,772 @@ These are listed in `plan.md` under "Deferred checks":
 2. **Polish:**
    - Edit still drops bold, list and code formatting (mentions, emoji, images and quotes are kept).
    - Deleting the newest message doesn't update the chat preview until the next resync.
-   - Emoji, GIF and sticker pickers; formatting toolbar.
+   - **In progress (Boss, 2026-11-02, reference screenshots in `target/tmp/specs/shots/teams-ref-1..4.png`):**
+     1. ~~Full-size image viewer~~ (done 2026-11-02, see log).
+     2. ~~Image hover actions~~ (done 2026-11-02). **Deferred by Boss (2026-11-03):** Share/forward and Favorite stay greyed out until captured.
+     3. ~~Message hover bar like Teams~~ (done 2026-11-02).
+     4. ~~Emoji picker popover~~ (done 2026-11-02).
+     5. ~~Emoji picker in the compose box~~ (done 2026-11-02).
+   - GIF and sticker pickers; formatting toolbar.
    - Pausing gpui's display link while idle.
 3. **Phase 2** (M8–M13): meeting recon captures, NGC signaling, media transport (ICE/SRTP), audio/video in, **screenshare out with ScreenCaptureKit + VideoToolbox (the original goal)**, then full meeting/calling parity.
 4. **Phase 3:** Linux (M14), then Windows (M15).
 
 ### Code map
 - `crates/teams-core`: protocol client, no UI.
-  - Auth: `auth`, `authz`, `session`, `secret`.
-  - Chat data: `chat`, `csa`, `mt`, `ams`, `richtext`, `activity`.
+  - Auth: `auth`, `authz`, `session`, `secret`; `migrate` (one-time move from the msteams-rework Keychain item and folders, 2026-11-05).
+  - Chat data: `chat`, `csa`, `mt`, `ams`, `richtext`, `activity`, `calls`.
   - Other services: `calendar`, `presence`, `notifications` (NSS), `search` (Substrate), `trouter`.
+  - Calls: `calling` (M9 signaling: Meet now, join, test call, mute, leave, MS-SDP offer, calling Trouter callbacks).
+- `crates/teams-media`: call media (M10): str0m ICE + DTLS-SRTP on its own thread (`Media`), the MP's MS-SDP answer parser (`msdp`); M11 audio: `opus`, `jitter`, `audio` (cpal devices, pipeline, RNNoise), `vpio` (macOS Voice Processing IO for echo cancellation).
 - `crates/teams-store`: SQLite cache (sidebar, messages, profiles, cursors, kv) and sync.
 - `crates/teams-login`: webview sign-in.
-- `app/`: the gpui desktop app.
-  - Window: `shell` (main window), `chat_list` (list builder), `conversation`, `composer`, `calendar`.
+- `app/`: the gpui desktop app (package and binary `parley`, bundle `Parley.app`, id `rs.parley.app`).
+  - Window: `shell` (main window), `chat_list` (list builder), `conversation`, `composer`, `calendar`, `calls`, `prejoin` (pre-join screen), `call` (in-call screen).
   - Search, settings and look: `search`, `settings`, `theme`, `avatar`, `links`.
-  - Infrastructure: `backend` (tokio bridge, caches), `platform` (dock badge, idle time), `stats`.
+  - Infrastructure: `backend` (tokio bridge, caches), `platform` (dock badge, idle time), `tray` (menu bar icon), `stats`.
 - `tools/probe`: CLI for protocol work.
 - `docs/protocol.md`: every endpoint we use, as observed and verified.
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-19: message text no longer lost, spacing like Teams, "Edited" in the header, video tiles
+
+- Boss: "the messages are not spaced correctly on parley compared to teams it does not make reading easy." Group chat, Tristan 12:19: the second paragraph ("**TL;DR** … `/tmp` …") drew as an empty grey bar, the two bullets below it were all bold, gaps were uneven and "Edited" floated between paragraphs and reactions.
+- Cause (cached message, same content as the GET): our HTML was complete. gpui-base's HTML view gives every "inline flow" paragraph (inline code, or an image beside text) the same element id `"p"` (HTML has no source spans), so two such paragraphs in one view share layout state: one drew empty (only its code background) and leaked its bold into the other.
+- Fix (no change to the crate): `richtext::blocks` cuts the HTML at top-level elements so no piece holds two flow paragraphs, and splits a list whose items have inline code in several places. Each piece is its own `TextView`, drawn with no gap between them. Plain paragraphs stay in one view, so selection across them still works; across pieces it doesn't. Known limit: a split `<ol>` restarts its numbering (`shortcut:` comment).
+- Spacing: paragraph gap 0 (Teams' `<p>` has no margin; its blank `<p>&nbsp;</p>` lines make the gaps), line height 1.43 (Teams' 20/14), 6 px only around quotes and code blocks. "Edited" sits next to the time in the header; a message without a header (same sender) shows it above its text, like Teams.
+- Video (Muhammad Khan 09:06): `<video itemtype=".../AMSVideo">` was dropped by the HTML view. It's now a tile: the AMS `views/thumbnail` JPEG fitted to 400×300, then "▶ Video 0:09", both linking to `views/video` (opened in the browser via `is_safe_link`). See protocol.md "Short videos in messages".
+- Tests: `inline_code_paragraphs_get_their_own_views` (the live shape, anonymised: nothing dropped, the bold paragraph and the list in separate views), `list_with_code_in_several_items_is_split`, `ams_video_becomes_a_tile`.
+- Verified (private debug instance, `target/tmp/shots-msgspacing/chat-{before,after}-{light,dark}.png`; Tristan's 6-block message is the multi-paragraph case. `PARLEY_DEBUG_OPEN=jump:Atlantis` didn't navigate, so the `long-*` shots show the same chat): the TL;DR line and `/tmp` are drawn, the bullets are normal weight, the list sits one blank line from the text like Teams, "Edited" is in the header, the video shows its thumbnail. Read-only; nothing was posted.
+- Not verified: whether `views/video` plays in the browser (it's 401 without the AMS cookie; Teams web sets it with `POST /v1/skypetokenauth`). No play-button overlay on the thumbnail (the HTML view can't stack them).
+
+## 2026-11-19: Teams message links open in the app
+
+- Clicking a Teams deep link in a message (`/l/message`, `/l/chat`, `/l/channel`, `/l/team` on `teams.microsoft.com` or `teams.cloud.microsoft`) now opens that chat or channel in Parley and jumps to the message (the existing search/Activity jump: expands a reply's thread, pages older history, highlights). Links to conversations we don't have, and anything else, still go to the browser; meeting links keep the join flow. In the call's meeting chat panel they go to the browser (opening a chat would hide the call).
+- `links::target` parses them, unit-tested (both hosts, encoded/plain, with/without `parentMessageId`, rejects meetings, new-chat links, other hosts, http). Dev aid: `PARLEY_DEBUG_OPEN=link:<url>` runs the same handler as a click.
+- Verified: private instance with Boss's example link (Alerts › Infra Alarms - Prod, message 1795084568018) opened the channel at the 11:36 Workflows post (`target/tmp/shots-msglink/channel-message.png`). Not verified: a real mouse click in a message (same handler, via `OpenLink`), a channel reply link, a link to a message older than the cached window.
+
+## 2026-11-19: channel replies grouped under their post again; inline images in one box
+
+- Boss: "threads answers are not properly put under the main message and image scaling should be all to the same max size". Alerts › Infra Alarms - Prod: a Workflows alert card with 9 replies showed each reply as its own post, out of order, with full-width screenshots.
+- Cause (read-only GET + the cache): `GET …/messages` gives every reply `rootMessageId`, but a Trouter push has `rootMessageId: null` and only `conversationLink …;messageid={root}`. The 6 replies that arrived by push were cached that way, so `thread_rows` made each its own thread (keyed by its own id, which also sorted them oddly). Replying to one of them would also have posted to the wrong root.
+- Fix: `Message::thread_root` (teams-core) falls back to `conversationLink`; the thread grouping, reveal/jump and Reply use it. Already-cached rows are fixed with no refetch. Replies whose post isn't loaded still share one card (unchanged).
+- Images: `richtext::fit_image` fits every image to `IMAGE_BOX` 400×300 (aspect kept, never up). Inline AMS images get fitted `width`/`height` in the display HTML (the HTML view draws at `width`) and an `image:{src}` link; a click opens the viewer on `imgpsh_fullsize`. Attachment thumbnails use the same box (was 360×240). Chats share the code, so they get it too.
+- Tests: `thread_root_falls_back_to_the_conversation_link`, `pushed_replies_join_their_post`, `ams_image_fitted_and_clickable`, `images_fit_the_same_box`, `thumbnails_fit_without_upscaling` updated. `cargo test --workspace` passes, `cargo build -p parley` has no new warnings.
+- Verified (private debug instance, `target/tmp/shots-threadgroup/`): channel light/dark: one card, "Show 8 earlier replies", the latest reply, Reply footer, images 400 pt wide; thread expanded (`jump:`) light/dark: replies in order; a scripted click on an inline image opened the viewer at full size. Nothing was posted.
+- Not done: Teams' "Open N replies from X" wording and its 1-reply preview (we keep "Show N earlier replies" + the last replies); inline images without width/height still draw at column width; the viewer's ←/→ steps only through attachments, not inline images.
+
+ (⌘= / ⌘+ / ⌘- / ⌘0)
+- Zoom like a browser's, 80–200 % in 10 % steps: `theme::Zoom` (a global) scales gpui-component's `Theme.font_size` (16 px) and `mono_font_size` (13 px); its `Root` makes that the window's rem size every frame, so everything in rems (all `text_sm`/`text_xs`, spacing like `px_2`/`gap_1`, inputs, buttons) follows. Actions `ZoomIn`/`ZoomOut`/`ZoomReset` in `main.rs`, bound to cmd-=, cmd-shift-= and cmd-+ (AZERTY), cmd--, cmd-0, plus a View menu (Zoom In, Zoom Out, Actual Size). The level is saved in the settings (`zoom`) by `Shell`'s observer and applied at start; `theme::apply` keeps it across theme changes. The observer also re-measures the chat, Activity and message lists (gpui's `ListState` caches row heights).
+- Converted from px to rems so the layout follows: message text (Teams layout, 15 px), reaction pills, Adaptive Card text sizes, chat list rows (64 px), team and channel rows, list pane (320 px) and rail (68 px) widths, top bar and its search box, list and conversation header heights, the conversation header avatar.
+- Still fixed px (readable at 80–200 %): avatars in the list and messages, icons, image and card sizes, max widths of messages and search pages, the hover reaction bar, badges (10 px), borders and radii, the call screens.
+- Dev aid: `PARLEY_DEBUG_ZOOM=<percent>` overrides the saved zoom and never saves one.
+- Verified: unit test `zoom_steps_and_clamps`; `cargo test --workspace` and `cargo build -p parley` clean. Private instance screenshots in `target/tmp/shots-zoom/`: `zoom-80.png`, `zoom-100.png`, `zoom-150.png` (Notes to self), and `keys-130.png` from real key events through `PARLEY_DEBUG_CLICKS` (cmd-= ×4, cmd-shift-= ×1, cmd-- ×2 from 100 %: 130 %, rows re-measured, no overlap).
+- Not verified: an AZERTY keyboard for real (both bindings are in place), the View menu by mouse, Calendar/Activity/Settings pages at 200 %.
+
+## 2026-11-19: chat list previews, sync gap after outages, date dividers
+- Previews: the CSA `lastMessage` of meeting chats is often a system event or recording, which the list stripped to raw text (Boss saw "1793696778387 8:orgid:…" for an `AddMember`). `shell::message_preview` now goes through `richtext::display` like the conversation: notices as their text ("Tyron … added … to the chat.", "Meeting recording available"), cards as their text, HTML stripped. Live pushes use it too (system events now update the preview; notifications are still only for real messages).
+- Sync gap: `sync_messages` now asks the server for messages since a `synced:{conv}` mark (kv), the newest message *fetched from the server*; Trouter pushes are still cached but no longer move it, so a push right after an outage or reconnect can't hide the messages missed before it. Caches without the mark fall back to the newest cached message once a first fetch happened (as before), else a first fetch.
+- Date dividers: chats get Teams' centred divider ("Today", "Yesterday", "9 November", "31 December 2025" for other years) above the first message of each day, which also starts a new header; the header then shows only the time, like Teams. Channels are unchanged.
+- Verified: unit tests `previews_match_the_conversation`, `pushes_dont_move_the_sync_mark`, `day_dividers`; `cargo test --workspace` and `cargo build -p parley` clean. Private instance screenshots in `target/tmp/shots-groupmsgs2/`: `unread.png` (US Cluster preview now reads "Tyron Jardine added … to the chat.", recordings read "Meeting recording available"), `group.png` (Today divider), `days2.png` (9 November divider, times only).
+- Not verified live: an actual Trouter outage (covered by the unit test only). Not done: dividers in channel threads.
+
+## 2026-11-19: quoted replies and code blocks drawn like Teams
+- Boss: "we are missing some UI design eg: on quoted messages, code blocks".
+- Found (cache, read-only): the official client can send a literal `Display Name` in a quote's `<strong itemprop="mri">`; the MRI is in its `itemid` and the quoted time (ms) in the `time` span's `itemid`. Teams code blocks are `<pre class="language-scss …"><code>` with `<br>` lines, `&nbsp;` spaces and the sender's highlight.js spans (`hljs-keyword`, `hljs-string`…), so colouring needs no new dependency. Details in docs/protocol.md.
+- Change: `richtext::blocks` splits display HTML into HTML, quote and code blocks (`to_display_html` no longer rewrites the quote author). The conversation draws a quote as a bordered card with an accent bar and "Name  dd/mm/yyyy HH:MM" (name from chat members or senders by MRI, else the quote's own), and code as one bordered block: header with code icon, language label ("SCSS") and a Copy button, numbered monospace lines, preserved blank lines and spaces, hljs colours (light and dark), horizontal scroll for long lines.
+- Verified: unit tests `quote_block_sender_and_time`, `code_block_lines_language_and_highlights`, `composed_code_block_splits_newlines`; `cargo test --workspace` passes. Before/after screenshots, light and dark, of a real quote (Tristan) and a real SCSS block (Karim): `target/tmp/shots-msgstyle/` (gitignored).
+- Not verified: the Copy button click (no click test run); language labels beyond a simple rule ("plaintext" → "Plain text", ≤4 letters upper-cased, else capitalised), so e.g. "javascript" shows "Javascript" not "JavaScript".
+
+---
+
+## 2026-11-19: group chats missed messages and showed a junk control row
+- Boss: in a group chat created today, Parley showed only the newest message plus "Chat updated (MemberConsumptionHorizonUpdate) · 01/01/1970 01:00"; Teams shows two system rows (member added, renamed) and an earlier message with an @mention.
+- Found: a read-only GET of the chat's history (`startTime=1`) returned all four messages, so nothing was dropped by the server, the mention or the type. The cache held only the two Trouter pushes (David's message and the id-less horizon update stored as id 0) and no cursors: the pushes arrived before the chat was ever opened, so `sync_messages` took the newest cached id as "already synced" and fetched only newer messages, and scroll-back had no cursor.
+- Fix: `Store::has_cursors`; `sync_messages` ignores cached messages until the first fetch (which always saves cursors), so such chats repair themselves on the next open. `Message::is_control` (`Control/*`, `MemberConsumptionHorizonUpdate`) is dropped on push and in `upsert_messages`; `Store::messages` skips old id-0 rows. Member added/removed/left and renames now read like Teams with names ("A added B and C to the chat.", "A changed the group name to X."), drawn as muted left-aligned rows with an icon and no time.
+- Verified: unit tests `member_events_use_names` (anonymised live shapes), `control_messages`, `control_messages_not_stored`, `has_cursors_marks_first_fetch`. Private instance on that chat: both system rows, Tristan's 11:15 message with the mention, David's 11:29, no junk row (`target/tmp/shots-groupmsgs/after-dark.png`; `before.png` is Boss's screenshot).
+- Not done: the "Today" date divider Teams draws above the first row. Not verified: DeleteMember/MemberLeft content shapes (assumed to match AddMember). Still open: a chat that was synced long ago and then gets a push after a Trouter outage would skip the gap the same way (no resync on reconnect).
+
+## 2026-11-19: chat list unread marker, conversation header avatar
+
+Boss: bold alone didn't show unread rows well enough, and the header had no picture.
+- Unread rows (chats, meetings, channels in Favorites and custom sections, and the Teams tree's channel rows) now get a faint accent tint (`primary` at 8 %, under the hover and selected colours, so selection still wins) and an 8 pt accent dot at the right edge beside the time. Bold kept; the Teams tree's channel rows are now bold when unread too.
+- The conversation header shows a 32 pt avatar left of the title, reusing the chat list's avatar logic (`picture_avatar`, pulled out of `row_avatar`): the photo with presence dot for 1:1, the composite for group chats, the team picture for channels (channels outside the list sections fall back to their team via the sidebar). Built in `update_conversation_subtitle`, so presence changes refresh the dot.
+- Verified: private-instance screenshots in `target/tmp/shots-listunread/` (unread filter light and dark, 1:1 light, group dark, channel light). Not verified: a 1:1 header with a real photo (the captured 1:1 partner has none), and the tint next to a selected unread row (opening a row clears its unread, so they rarely meet). The Teams tree only knows unread for channels that are also in a list section (unchanged limit).
+
+## 2026-11-06: late join to a running share (keyframe on a changed MP request)
+- Boss: joining a real call while a friend shared from the official client, the stage stayed on "Loading <friend>'s screen…"; the camera worked; a share started after the join worked. Unified log of the three joins: one VideoToolbox decoder per call (the camera), never one for the share.
+- Found (live, dev meeting, probes): on a late subscription the MP sends the sharer a new `controlVideoStreaming` without `KeyFrame` and forwards nothing until the sharer's next keyframe; the late viewer's PLI/FIR are ignored until then (tried every 1 s, PLI and FIR: 0 reached the sharer, so that change was dropped). The web client's Chromium senders keyframe on every changed request unless `KeyFrame=0`; ours only on `KeyFrame=1`. Details: docs/calling.md §26, docs/protocol.md.
+- Fix: `camera::wants_keyframe` (a changed request with no `KeyFrame` or `KeyFrame=1`) for the share and the camera. `PARLEY_DEBUG_SHARE_NO_REFRESH=1` turns off quality refreshes (a test aid: an official-like sender).
+- Verified: unit test `a_changed_request_asks_for_a_keyframe` (and the updated `parses_layer_requests`). Live: an official-like probe sharer with an early and a late viewer: before, the late viewer got no packet for 45–50 s (3 of 3); after, it decoded within ~7 s, and a late private app showed the share. Every probe and app left. Evidence: `target/tmp/shots-latejoin2/` (gitignored).
+- Not reproduced: Boss's direction. With Boss sharing from the official Mac client in the dev meeting, a late private Parley and a late probe both decoded within 5–12 s. The friend's call differs in something unknown (tenant or guest, platform, network); the receive path is unchanged.
+
+## 2026-11-06: frozen screen share after a re-share
+- Boss: his friend (official client) saw the shared screen frozen on a 10:33 menu-bar clock while it was 11:04. Cause, from macOS's unified log of that call (replayd and VideoToolbox lines for our process): share 1 captured and encoded normally until Parley's own Stop sharing at 10:33:56; the three re-shares after it (10:52, 10:52, 11:03) all ran at exactly 100 kbit/s and 5 fps, the target before the MP's first request. The MP never asked for them, so all their frames were dropped and the viewer kept share 1's last frame. The earlier "transparent Ghostty" share fits the same pattern. Details: docs/calling.md §15 "Frozen share after a re-share".
+- Fix: the media thread keeps the MP's last share request for the whole call and starts each new share with it (sent at once, keyframe first; a new request still replaces it). Every share stop and error path now logs at warn (SCK stop, `updateConfiguration`, encode and encoder-output errors, `VTSessionSetProperty`, a share still unasked after 50 frames). `probe share-bench` now stops and prints when SCK stops. `PROBE_KEEP_SHARE=1` makes a `--watch` probe stay subscribed to its first share through stops. `tools/share-test-window.swift --clock` draws the time, titled "Parley share test (clock)".
+- Verified: unit test `a_reshare_resumes_the_last_request`. Local 300 s `share-bench` of the clock window: the decoded clock advances throughout, 0 encoder errors. Ruled out from the logs: SCK stopping, display sleep or lock, encoder errors, bandwidth, a full channel. Live in the dev meeting, with two probes and the viewer kept subscribed: before the fix, a re-share the MP did not ask for sent 0 frames (target 100 kbit/s, while the MP sent 10 PLI/FIR for it). After the fix, re-shares the MP did not ask for reached the viewer: its decoded clock moved 11:47:16 → 11:47:32 → 11:47:41. Every probe left. Evidence: `target/tmp/shots-frozenshare/` (gitignored).
+- Not verified: the official client as the viewer, and why its share stage did not close at the 10:33:56 stop. The dev meeting was busy with other workers' shares, so some runs were confounded.
+
+## 2026-11-06: share takeover (one presenter at a time)
+
+**Why:** Boss: when his friend shared and he started sharing before the friend stopped, he saw a frozen image of the friend's share (Teams takes over: the other share stops, ours shows).
+
+**Found (live, two probes, dev meeting):** the MP flips the old presenter's share stream to `recvonly` in the roster (server-side, keeping its `mdRequestId`) and sends nothing else; the old presenter must notice and stop. We never did: A kept capturing and sending, still saying "You're sharing". The web client detects it from the roster (`checkOwnSharingStreamTakenOverViaRoster`, docs/calling.md §25).
+
+**Code:** `Endpoint::share_request` (`mdRequestId`), `Call::share_taken_over` (our stream echoes our last request without sending) → the backend stops the capture, sends the stop and shows "Sharing: someone else started presenting"; `calling::presenter` hides remote shares from our stage while we present; `VideoStage::frame` drops a frame whose CSRC is not the shown source (a presenter change on mid 11 no longer shows the previous sender's last frame); the call's end reason is logged. Tests `share_takeover_from_the_roster`, `presenter_on_the_stage`.
+
+**Verified:** live with private debug instances and probes in the dev meeting (shots and logs in `target/tmp/shots-takeover/`): app A taken over by probe B stops sharing and shows B's share; app B taking over from probe A shows no frame of A's. `cargo test --workspace` passes, `cargo build -p parley` no warnings. **Not verified:** the official client on either side (Boss's case had a friend on official Teams). Note: `PARLEY_DEBUG_OPEN=call:dev` leaves after 60 s by design. Another worker's endpoint was sharing in the dev meeting during runs 3–5, so our runs briefly took over its share.
+
+## 2026-11-06: no audio packets while muted
+- Boss: "don't send audio packets while we are muted to save CPU and bandwith". Muted, the call no longer denoises, Opus-encodes or sends mic frames; the RTP timestamp keeps following the 20 ms clock, the sequence number only counts sent packets, and the first packet after unmute has the marker bit (`AudioRtp`). `probe call meetnow … --mute-for N` mutes for N s. Details: docs/calling.md §24.
+- Verified: unit tests (`audio_rtp_after_a_mute_gap`, `tone_is_encoded_and_mute_sends_nothing`); live in the dev meeting, two probe endpoints: muted 90 s = 0 audio packets/s (was 50) and 0.7 % CPU (was 4.0 %), the call stayed up, B heard A's tone again at -22 dBFS right after unmute. Not verified: an official client hearing us after unmute, the app's own mute button (same `set_muted` path).
+
+## 2026-11-06: join any meeting in the app (calendar, meeting chat, meeting links)
+- Boss: "I can't join a meeting in the app fix that". In-app join was gated to the dev meeting. Now `calling::meeting_from_join_url` builds the `MeetingRef` from the meetup-join link (thread from the path, `Tid`/`Oid` from `context`, our tenant when `Tid` is missing), and calendar Join, the meeting chat header Join and meetup-join links in messages open the pre-join screen for it (`Shell::join_meeting`). "Join in browser" stays as a secondary button (calendar) / globe button (chat header), and is the only option when no `MeetingRef` can be built (no `Oid`, other hosts, channel meetings). The "In-app join for other meetings comes with video in" tooltip is gone. Details: docs/calling.md §23.
+- Verified: unit tests (`meeting_from_join_links`, `meeting_join_routes`); private debug instance: a real past calendar meeting's Join opened the pre-join screen, cancelled; its chat header shows Join + globe; `call:dev` joined the dev meeting alone and left after 60 s. Screenshots in `target/tmp/shots-joinany/` of the joinany worktree.
+- Not verified: a real join of a non-dev meeting (by rule), whether scheduled meetings need `meetingData`, clicking a meetup-join link in a message. In the in-call chat panel a meetup-join link does nothing (nobody listens for its join event there).
+
+## 2026-11-05: Parley app icon, logo and menu bar icon
+
+**What:** Boss's reference (two overlapping speech bubbles, white "P") redrawn as clean vector art (`app/assets/parley-logo.svg`), an app icon on Apple's grid (`parley-icon.svg`: white squircle tile, shadow) and `Parley.icns` (16–1024, @1x/@2x via `scripts/make-icons.sh`, committed). `scripts/bundle-macos.sh` copies the .icns and sets `CFBundleIconFile`; a bare `target/*/parley` run sets the Dock / About icon itself (`platform::set_app_icon`). The welcome / sign-in screen shows the logo above "Welcome to Parley". The tray icon is now the logo simplified as a template image (front bubble with the P cut out, back bubble partly visible behind a gap). `docs/assets.md` documents the files, regeneration and tray rules.
+
+**Verified:** bundle built; macOS renders the bundle's icon (NSWorkspace, light and dark) with its own squircle mask, not the legacy grey tile; tray button captured via `PARLEY_DEBUG_TRAY` shot (dark menu bar, with the unread dot) plus light/dark composites; welcome screen in light and dark (run with a scratch `HOME` so no session is found). `cargo test --workspace` passes.
+**Not verified:** a real Dock screenshot (Boss's Dock auto-hides, and I didn't switch the system to light mode); the About alert (unchanged code, it shows the app icon).
+
+## 2026-11-05: merged dev (lobby, pre-join, cards) into the in-call work
+
+**What:** `git merge dev` into the raise hand / reactions / meeting chat branch. Both sides kept: `CallCmd::{Hand, React, Admit}`, `CallUpdate::{HandFailed, Reaction, Lobby, AdmitError}`, `CallEvent::{Reactions, Admitted}` and dev's `Ended { sub_code }` with `end_reason`. The call screen has the lobby banner over the stage, the lobby waiting screen instead of the stage, and the People/Chat side panel (the People panel shows the lobby section and the raised hands). The lobby banner's View now also opens People (it no longer only hides the banner). The meeting chat's thread is now set in `Shell::start_call` for any meeting target, because the pre-join screen starts the call later. `docs/calling.md`: lobby §20, pre-join §21, raise hand / reactions / chat §22 (references updated).
+
+**Verified:** `cargo test --workspace` and `cargo build -p parley` pass with no new warnings. Live, private debug instance, dev meeting, alone, under 1 minute per join (4 joins: one ran to the 60 s auto-leave and was then killed, three left on SIGTERM with `call: left`): `prejoin:dev:join` shows the pre-join screen with the camera preview, then joins muted with the camera on. Scripted clicks: Raise lit Lower, put ✋ on our tile, showed the "1 raised hand: You" pill and the People panel's "Raised hands (1)". React showed the five-emoji menu and Like floated up our tile. Chat opened the meeting thread with its composer. People came back. Nothing was posted.
+
+**Not verified:** the lobby banner and its View button live (nobody was in the lobby, same as §20).
+
+## 2026-11-05: About Parley shows again; Sign out (status menu and tray)
+
+**About Parley did nothing:** gpui runs a menu action inside the active window's update, and `about()` updated that same window again (`show_main_window`, then `window.prompt`); a nested update of a window fails with "window not found", silently (`let _ =`). The receiver being dropped was not it (the NSAlert completion just ignores the closed channel), and there is only one window. Fix: `about()` defers to the next cycle (`cx.defer`).
+
+**Sign out:** at the bottom of the avatar status menu, and in the menu bar icon's menu while signed in (`tray::State::signed_in`). It asks first (native sheet: "Sign out of Parley? You'll need to sign in again, MFA included.", Sign out / Cancel). Then, in order:
+- leaves a running call (`leave_call_blocking`, as on quit);
+- `Backend::sign_out`: shuts its tokio runtime down (sync, Trouter, presence, downloads all stop; later calls on it are no-ops), closes the cache (swaps in an in-memory store: SQLite deletes its -wal by path on close), then `teams_core::session::SignOut::real().run()`: deletes the Keychain item (the same `secret` delete as `probe logout`), everything in `~/Library/Application Support/Parley` except `dev-meeting.json`, and `~/Library/Caches/Parley` (avatars);
+- the settings live in cache.sqlite (kv `settings`, there is no settings.json), so they are written back into a fresh cache: theme and preferences survive;
+- the shell is rebuilt (`*self = Shell::new`), which finds no session and shows the welcome screen; Sign in there is the normal path (`parley --login`, then `start`). The auto-away loop now stops when its backend is no longer the current one.
+A failure is shown (on the welcome screen if the Keychain item went, else in the status bar).
+New dev aid: `PARLEY_DEBUG_SIGNED_OUT=1` shows the welcome screen without reading or touching the session.
+
+**Verified:** unit tests: the wipe keeps only dev-meeting.json and removes the cache folder, and is fine with nothing there; tray entries (Sign out only when signed in). The ignored end-to-end test (`cargo test -p teams-core sign_out -- --ignored`, run): a fake session in a throwaway Keychain item, signed out, gone, a second run is a no-op; Boss's `parley-dev` item untouched.
+Private debug instances (`PARLEY_DEBUG_MIGRATE_DRY=1`, killed by PID): About Parley clicked through the real app menu (AX, System Events) shows the alert (`target/tmp/about.png`); `PARLEY_DEBUG_SIGNED_OUT=1` shows the welcome screen (`welcome.png`); with Boss's session, the status menu has Sign out (`menu.png`) and clicking it shows the confirmation sheet (`confirm.png`); the instance was killed at the sheet, and `parley-dev` and the cache were checked untouched afterwards. `cargo build -p parley` with no warnings; `cargo test --workspace` passes.
+**Not verified:** a real sign-out and sign-in again in the app (it would sign Boss out and need his MFA); the tray item click.
+
+## 2026-11-05: cards in messages (Adaptive Cards, link previews, hero/thumbnail, connector cards)
+
+**Why:** bot, Workflows and connector messages (Grafana alerts, Opsgenie, Leapsome) showed "Card message (cards are not displayed yet)", and Jira/Confluence/YouTube link previews were missing under messages.
+
+**Format** (`docs/protocol.md`, "Cards in messages"): `RichText/Media_Card` carries a base64 Bot Framework activity in `<Swift b64="…">` (its `attachments`); link previews are Adaptive Cards in `properties.cards` on HTML messages. Card images go through the AMS URL proxy (`…asyncgw…/urlp/v1/url/content?url=…`).
+
+**Code:**
+- `teams_core::cards` (new): `cards(&Message)` parses both places into one element tree (`Card`, `Item`, `Element`). Kept: TextBlock (size, weight, colour, subtle, wrap, maxLines, alignment), RichTextBlock (TextRuns: bold, italic, strikethrough, link), Image (size, px width/height, person, selectAction), ImageSet, Container (styles as a tint, selectAction), ColumnSet/Column (auto, stretch, weighted, px; vertical alignment; separators), FactSet, ActionSet and card actions, spacing and separators, `isVisible: false`. Hero and thumbnail cards and O365 connector `MessageCard`s (title, text, sections with activity header, facts, images; `potentialAction` OpenUri) map onto the same elements. Unknown elements (Media, inputs, …) are skipped; a card with nothing left is dropped. `markdown()` turns card markdown into CommonMark (single line breaks kept). Only http(s) URLs open.
+- `richtext::display`: a `Media_Card` with at least one card is an empty HTML body (the cards are drawn under it); otherwise the old notice stays.
+- `app/src/cards.rs` (new): draws cards natively under the message body (bordered, max 560 px): text through the markdown `TextView` (links open in the browser), Teams host-config sizes and spacing, colours from the theme (`Palette.good/warning/attention` added, light and dark). Action.OpenUrl buttons open the browser; Submit, Execute, ShowCard, ToggleVisibility (and connector ActionCard/HttpPOST) are disabled with the tooltip "Open in Teams to use this".
+- `conversation.rs`: the parsed cards are cached with the display (`Row.app_cards`) and drawn under the body; Copy text on a card message copies the card's text.
+- `ImageCache::resolve_max`: card images larger than 1120 px on a side are downscaled once downloaded (`image` crate, decoders gpui already builds). Opsgenie's 32 px alert icon is a 10000×10000 PNG: without this, opening that channel cost +200 MB (303 vs 102 MB footprint); with it, 111 MB once settled. The one-off decode still spikes memory for a few seconds.
+
+**Verified:**
+- Unit tests (12 new): scrubbed real cards from the cache (Workflows/Grafana alert, Opsgenie alert with facts and ShowCard actions, Leapsome birthday, Jira link preview), an announcement banner (skipped), broken Swift payloads, unknown/hidden elements, unsafe URLs, hero, thumbnail and connector cards (spec-shaped: none in the captures or the cache), markdown line breaks, RichText runs, card plain text, image downscaling. Every card message in Boss's cache parses (667 of 668; the miss is the announcement banner).
+- Screenshots of a private debug instance, light and dark: Workflows alert channel (markdown lists, links, View URL button, separator, footer), Atlassian ChatOps/Opsgenie alert (proxied icon, linked title, FactSet, disabled Acknowledge/Close/…), Confluence link preview in a meeting chat (icon, title link, "Open in Confluence" enabled, "Preview Page" and "Notify" disabled), YouTube preview in a channel thread. Nothing was sent or changed.
+
+**Not verified:** a full Jira preview header on screen (only its button row; Confluence has the same layout and is fully shown); clicking an OpenUrl button (no click step was run); hero/thumbnail/connector cards against real messages; ImageSet, weighted columns and container styles on screen (unit-tested only). Not done: the chat list preview for card messages still shows the Swift fallback text ("Card - access it on …").
+
+**Note:** the Metal Toolchain was missing for part of this session (`xcrun metal` failed, so a fresh `target/` couldn't build gpui's shaders); this worktree built from an APFS clone of `dev/target/debug`. It has been reinstalled since.
+
+## 2026-11-05: in-call raise hand, reactions and meeting chat
+
+**What:**
+- **Raise hand:** Raise / Lower in the call bar (lit yellow while up), `publishState` / `removeState` as the web client (capture a). Hands come from the roster's participant-level `publishedStates` (per user). A ✋ badge shows on tiles and in the participants list. A "✋ N raised hands: …" pill over the stage lists hands in raising order (`typeRank`) and opens People. The People panel also gets a numbered "Raised hands" list. Our button follows what we asked for until the roster agrees (`hands::MyHand`).
+- **Reactions:** React opens Teams' five (Like 👍, Love ❤️, Applause 👏, Laugh 😆, Surprised 😮; wire names `like/heart/applause/laugh/surprised`) as `sendMessage` `Reaction`. Incoming `receiveMessage` reactions float up the sender's tile (a gpui animation, 2.6 s; emoji, no artwork). Ours float at once (our endpoint's echo is dropped).
+- **Meeting chat:** Chat in the call bar opens the meeting thread (`MeetingRef.thread_id`) in a 360 pt side panel with the normal `ConversationView`. People and Chat toggle (one side panel at a time; People is still open by default). A red unread badge counts others' new text messages while the panel is closed (`chat::counts_as_unread`). The chat view only exists while open, so read receipts go out only then. A test call has no Chat button.
+- Code: `crates/teams-core/src/calling.rs` (bodies, `Participant::hand`, `parse_reactions`, `CallEvent::Reactions`, `Call::{raise_hand, lower_hand, react}`); `app/src/call/hands.rs` and `app/src/call/chat.rs` (submodules, so `call.rs` changes stay small); `backend` (`CallCmd::Hand/React`, `CallUpdate::Reaction/HandFailed`); `shell` forwards messages and window focus to the call; `video_stage` draws `tile_overlay`.
+- Dev aids: `probe call meetnow [secs] --hand-react` (raise 4 s, like 7 s, heart 9 s, lower 14 s); `PARLEY_DEBUG_SEND_DRY=1` makes `Backend::send` log instead of posting or uploading.
+- Docs: `docs/protocol.md` (publishState, removeState, sendMessage, receiveMessage, publishedStates), `docs/calling.md` §22 (§20 before the merge with the lobby work).
+
+**Verified:**
+- Unit tests for the payloads and their parsing (raise/lower/reaction bodies against capture a; roster hands and `receiveMessage` from capture d) and for the state (hand order, `MyHand`, floating reactions on the right tile and expiry, the unread rule). `cargo test --workspace` and `cargo build -p parley` pass with no new warnings.
+- Live, dev meeting, our own endpoints only, every call under a minute and left: the probe alone (raise → stateId, roster shows the hand, like/heart echoed, lower clears it).
+- Live, private app instance plus the probe as a second endpoint, with screenshots:
+  - The app's Raise shows Lower, the tile and roster ✋, and "1 raised hand: You".
+  - The probe's hand shows on our user (it's per user) and its lower cleared ours too: one hand per user.
+  - The probe's ❤️ floats up its "(other device)" tile, and our Like 👍 floats up our tile.
+  - Chat opens the meeting thread with its title and composer.
+
+**Not verified:**
+- Sending from the in-call chat panel: no message was posted anywhere. The scripted key events don't reach gpui's text input, so even the dry run didn't fire. It is the normal composer and `Backend::send`.
+- The unread badge with a real incoming message (needs someone else to post).
+- Another person's hand or reactions (only our own endpoints were used).
+
+**Notes:**
+- The chat panel uses the app theme (light in light mode) next to the dark stage.
+- The React menu covers the top of the side panel while open.
+- **Environment:** on 2026-11-05 the Metal Toolchain went missing after an Xcode reinstall, so fresh gpui build-script runs failed. Boss reinstalled it the same day; builds are normal again.
+
+## 2026-11-05: pre-join screen (camera preview, mic level, devices, join muted / with camera)
+Join (calendar, meeting chat header) now opens a pre-join screen instead of joining at once (`app/src/prejoin.rs`; the shell keeps it with the meeting it joins and draws it full window, like the call screen):
+- The meeting title; a 16:9 camera preview (off by default, Camera switch); a Microphone switch (on by default) with a 12-bar level meter; Microphone / Speaker / Camera dropdowns and the Echo cancellation / Noise suppression switches. These are the same saved settings as Settings → Devices: a change here is saved at once (`PreJoinSettings` → `update_settings`). Then Cancel or Join now.
+- **Camera:** the call's own capture (`webcam::Capture`, preview slot, `SelfView`, drawn with `video_tile::picture`), started off the UI thread. Preview only: nobody asks for layers, so nothing is encoded. Turning it off, Cancel and Join now drop the capture (synchronous `stopRunning`); a start that finishes after the switch went off, the camera changed or the screen closed is stopped at once (`Starts`, unit-tested). Picking another camera restarts it.
+- **Mic level:** `audio::LevelMeter` (new, teams-media): the mic alone on plain cpal, no processing, nothing sent, open only while the screen shows and the mic switch is on; RMS → -60…0 dBFS fill (`meter_fill`, unit-tested). It **never opens official Teams' virtual device** ("Microsoft Teams Audio", `MSLoopbackDriverDevice`; also when it is the system default): `audio::is_teams_loopback`, unit-tested, also used by VPIO's `io_for`. The speaker is not opened by the pre-join screen.
+- **Choices carry into the call** (`Choices::join_options` → `JoinOptions {muted, camera}`, unit-tested): `Backend::start_call(…, muted, …)` sets the media's mute right after it starts (silence from the first frame) and the post-join `updateEndpointState` carries `state{isMuted:true}` (the shape the Mute button already sends; an unmute before the media is up is kept). `CallView` starts with Mute on, and turns the camera on once connected (the path `PARLEY_DEBUG_CAMERA_ON` used). The test call and `call:dev` join directly as before (unmuted, camera off).
+- **Verified** (debug build, private instance, `PARLEY_DEBUG_CAMERA=synthetic PARLEY_DEBUG_CALL_AUDIO=silence`, dev meeting only, alone, about 60 s): `prejoin:dev` shows the screen (camera off, mic on with the default mic; the meter stayed nearly empty in a quiet room); `prejoin:dev:join` showed the synthetic bars in the preview with the mic off, joined with `JoinOptions { muted: true, camera: true }`: the post-join `updateEndpointState {isMuted:true}` succeeded (no warning logged), our tile and list entry showed muted and the button read Unmute (both drawn from our local state), the camera came on after connecting, and the call left at 60 s (`call: left`).
+- **Not verified:** Cancel and the camera switch by real clicks (the code path is the same capture drop the call uses), the light of the real camera going out after Cancel, the dropdowns by click, the mic meter moving with real speech (not tried, to keep the mic test silent), and another client seeing us muted at join (we were alone; the server's roster value for our endpoint was not checked).
+- Build note: Xcode's Metal toolchain is missing on this Mac again (`cannot execute tool 'metal'`); this worktree reused the dev worktree's compiled gpui shaders (a copy of its `target/debug`).
+
+## 2026-11-05: meeting lobby, both sides (admit, admit all, waiting screen, rejection reasons)
+- **Protocol** (`docs/calling.md` §20, `docs/protocol.md`): read from the web bundle (refetched, `calling-pluginless-24b5e59cf0d574dc.js`): `links.admit` / `links.admitAll` payloads, the `admitParticipantSuccess|Failure` and `admitAllStatus` callbacks, the roster's `lobby` endpoint key, `callAcceptance.controllerName: "lobby"` for us, and the lobby end sub-codes (5854 denied, 5855 timed out, 5807 lobby full) with Teams' wording.
+- **Code:** `teams-core::calling` builders and parsers (unit test `lobby_admit_and_wait` on bundle-shaped payloads), `CallEvent::Admitted`, `Ended.sub_code`, `end_reason`. The call runner tracks whether we wait in the lobby (`CallUpdate::Lobby`) and sends admits (`CallHandle::admit`). Call screen: organiser banner "{name} is waiting in the lobby" / "N people waiting in the lobby" with View, a "Waiting in lobby (N)" section on top of the participants list with Admit and Admit all, the system alert sound when the lobby grows, admit errors in the strip; lobby people are no longer listed as in the meeting. Attendee: "Waiting for someone to let you in" with Leave instead of the stage, timer from admission, the rejection reason in the ended strip. The probe logs `lobby` on `call/acceptance` and admit callbacks.
+- **Verified live:** only the organiser side's preconditions (dev meeting, `probe call meetnow 20` and `10`, alone, left with code 0): the admit links are present, `controllerName` is not `lobby`, `participantCounts.lobbyParticipants: 0`, `usersCanAdmitFromLobby: OrganizersAndPresentersOnly`.
+- **Not verified:** anyone actually in the lobby, either side, and the UI was not screenshotted with a lobby (no lobby without a second identity). The dev meeting lets the org straight in; a live test needs an anonymous join (not implemented) or a meeting-options change, both need the coordinator's OK. Deny is not implemented.
+- Note: the Metal toolchain is still missing, so this worktree built from an APFS clone of `dev`'s `target/debug`.
+
+## 2026-11-05: Reset status fixed (PUT with no body, not DELETE)
+- `DELETE /v1/me/forceavailability/` got 401 / 40102. The HARs only have the `PUT`, so I fetched the current web bundle. In `presence-service`, `forceAvailability` exists only as `PUT` (`body: i ? JSON.stringify(i) : void 0`), and its validator accepts an empty body. So the reset is the same `PUT` with no body. `presence::force_availability(None)` now sends exactly that, and a unit test covers the request body (`force_body`). Callers are unchanged (avatar menu, tray, `probe presence reset`).
+- **Not verified live:** Boss had set Appear offline himself, so no presence change was sent. Next time Boss's status is forced, check with `probe presence reset` and then `probe presence`.
+- Seen but not changed: the bundle sends Appear offline as `{"availability":"Offline","activity":"OffWork"}`. We send it without the activity. This is noted in `docs/protocol.md`.
+
+## 2026-11-05: renamed to Parley (app, bundle, Keychain, folders, env vars)
+
+**What:** the in-repo part of `docs/rename-parley.md`. Package and binary `parley`; bundle `target/<profile>/Parley.app` (name Parley, executable `parley`, id `rs.parley.app`, usage strings name Parley); `APP_NAME = "Parley"` (app menu, tray, Quit/Open Parley, notifications, welcome and splash with "Invoke the right of parley."); a new **About Parley** item in the app menu (version, tagline, Microsoft disclaimer, native alert); README.md with the name, tagline and long description. Sent to Microsoft: User-Agent `parley/<ver>`, DTLS cert CN `parley`. Unchanged on purpose: the dev meeting topic "msteams-rework dev meeting" (the app and probe find the existing meeting by it) and the probe's Meet now title; the `teams-*` crates; the repo folder and Orca workspace. Env vars `MSTEAMS_DEBUG_*` → `PARLEY_DEBUG_*`, `MSTEAMS_DEV_MEETING` → `PARLEY_DEV_MEETING` (code, docs, the snapshot above and every worker spec; history entries below keep the old names).
+
+**Migration** (`teams_core::migrate`, run first thing by the app and the probe; one `/usr/bin/security` existence check per start once done):
+- Keychain: `msteams-rework` → `parley` (release), `msteams-rework-dev` → `parley-dev` (debug). Existence is checked without reading the secret; only when the new item is missing and the old exists, it reads the old one, writes the new one, reads it back, and deletes the old one only then.
+- `~/Library/Application Support/msteams-rework` → `…/Parley` with one `rename` (cache.sqlite with its WAL, so the settings, and dev-meeting.json). Every reader now goes through `teams_core::data_dir()` (store, dev meeting path, probe).
+- `~/Library/Caches/msteams-rework` (avatars) is deleted; avatars now go to `~/Library/Caches/Parley/avatars`.
+- If the new item or folder exists, nothing happens (an old one left next to it stays).
+- `probe migrate --dry-run` shows what it would do; `PARLEY_DEBUG_MIGRATE_DRY=1` makes the app only log it (private instances).
+
+**Verified:** decision unit tests (new present → nothing; old only → migrate; neither → fresh) and a folder move test; the ignored end-to-end test with throwaway Keychain items and temp folders, in debug (`security`) and release (`keyring`): dry run changes nothing, the run moves all three, the old items are gone, a second start does nothing. Dry run against Boss's real items (debug and release probe): would move both Keychain items, the folder and delete the avatar cache; nothing changed afterwards. Private debug instance under a throwaway HOME: "Welcome to Parley" and the About alert (screenshots). `cargo test --workspace` passes; release `Parley.app` built.
+**Not verified:** the real migration (runs when Boss first starts Parley), and the release Keychain prompt itself.
+
+**What Boss should expect at the first start of Parley.app** (quit msteams.app first):
+- A Keychain prompt: "parley wants to use your confidential information stored in "msteams-rework"". Enter the login password and click Always Allow. Possibly a second one for deleting the old item. No new sign-in or MFA. As before, each release rebuild prompts again, now for the "parley" item.
+- macOS treats it as a new app (`rs.parley.app`): notifications are asked again, and microphone, camera and Screen Recording are asked again on first use. Re-pin it to the Dock (and re-add to Login Items if it was there).
+- Chats, settings and theme come back from the moved cache; avatars download again.
+
+## 2026-11-05: honest RAM in the status bar (footprint, not RSS); memory after a call, round 2
+
+**Why:** Boss's status bar showed RAM 269 MB (peak 284) after a call. Measured read-only at the same time: RSS 270 MB, phys_footprint 167 MB (73 MB IOSurface in 20 regions, 11 MB IOAccelerator). Idle footprint was about 121 MB in the previous round.
+
+**Code:**
+- `stats`: the status bar's RAM and peak are now `phys_footprint` (`proc_pid_rusage` `RUSAGE_INFO_V2`, one syscall per 2 s sample), the number Activity Monitor's "Memory" column shows. RSS also counts the shared framework pages a call maps in (VideoToolbox, AVFoundation, CoreAudio, Metal), which stay resident. macOS only (`libc` is now a macOS dependency of `app`). Other platforms keep sysinfo's RSS; on Linux, PSS or RssAnon from `/proc/self/smaps_rollup` would be the honest number (M14). Test `footprint_counts_dirty_memory`: writing 64 MB raises the footprint by at least 60 MB.
+- Dev aid `MSTEAMS_DEBUG_OPEN=call:dev:<n>` (n ≤ 5): n dev-meeting calls in one process, each after 90 s idle, each left after 60 s. `call:dev` is unchanged.
+
+**Measured** (private debug instance, window 2560×1682 px, dev meeting, alone: synthetic camera on in the app, and the probe sharing the synthetic window from a second endpoint of ours, `probe call meetnow 45 --share synthetic`; all 3 + 3 calls left cleanly; `footprint -v`, `vmmap`, `heap`):
+
+| | footprint | RSS | IOSurface regions |
+|---|---|---|---|
+| idle before the first call (settled, 50–90 s) | 90–93 MB | 163 MB | 2 drawables dirty + 1 clean |
+| during (camera + received share), calls 1/2/3 | 126 / 123 / 122 MB | 178–180 MB | 22 |
+| 25 s after leave, calls 1/2/3 | 117 / 114 / 113 MB | 176–178 MB | 18 |
+
+- **No per-call growth:** after-leave footprint 117 → 114 → 113 MB and 18 IOSurface regions after each call. The leftover self-view surfaces get new IDs each call, so they are replaced, not piling up.
+- **What stays after leave (+20–24 MB), all inside gpui's Metal renderer (`gpui-pre-apple` 0.3.10), not our media code:**
+  1. The window's third `CAMetalLayer` drawable (`maximumDrawableCount` 3; 2560×1682 BGRA = 16.8 MB here). Before the call it was clean (purgeable). The call's 30 fps redraws make it dirty, and it stays dirty.
+  2. The last three self-preview IOSurfaces (1280×720 `420f`, 4 MB; about 9 MB with a real 1080p camera), held only by gpui's `CVMetalTextureCache`, which gpui never flushes (`CVMetalTextureCacheFlush`). `heap` after leave: 3 `CVPixelBufferBacking`, 0 `CVPixelBuffer`, 0 `CVMetalTexture`. Our pools, the capture and the VideoToolbox sessions are gone. The received share's buffers are freed: the camera kept drawing after the share ended, and that ages them out of the cache.
+  3. About 3 MB of Malloc Small.
+- **Cross-check:** in one run the private window was occluded (not drawn), so the stage never subscribed to the share. With no drawing, the footprint went straight back to idle after leave (90 → 88–99 MB, 0 CoreVideo surfaces). The leftovers come from drawing, not from teardown.
+- **Boss's 73 MB of IOSurface** fits three drawables at his window size (a large Retina window is about 20–24 MB each) plus the preview surfaces of a 1080p camera. That is normal for the window, not a leak.
+- **Decision (Boss, option C):** gpui is not patched or vendored. Known upstream item: `MetalRenderer::draw` should call `CVMetalTextureCacheFlush` (frees item 2), and could drop to 2 drawables when idle (item 1). Both are in `gpui-pre-apple`'s `metal_renderer.rs`.
+
+**Not verified:** a release build and Boss's real camera (the numbers above are debug + synthetic camera, with the join backtrace switched off locally for the measurement). The gpui flush fix was not measured: a patched build was made out of tree, then dropped after the decision. This Mac lost Xcode's Metal toolchain (`xcodebuild -showComponent MetalToolchain`: uninstalled), so a fresh `target/` can't compile gpui's shaders; this worktree built from an APFS clone of `dev`'s `target/debug`. `cargo test --workspace` and `cargo build -p msteams` pass with no new warnings.
+
+## 2026-11-04: video CPU (no polling in the media loop, one redraw tick), moving shares 10/10, camera bitrate ladder
+
+**What** (branch `videoperf`, details and tables in `docs/calling.md` §19):
+- **Profile** (release with symbols, private instance, dev meeting, synthetic camera both ways): capture → scale → encode and decode are already zero-copy and in hardware (VideoToolbox scales on the hardware scaler and encodes out of process; the self-preview mirror is ~0.1 %). The avoidable cost was wakeups: the media loop woke every 5 ms while sending video and called `setsockopt` on every turn; decoded frames and the self-preview redrew the window independently; the synthetic camera made an IOSurface per frame.
+- **Fixes:** non-blocking media socket + `poll(2)`, encoders wake the loop with an empty datagram (`share::FrameTx`), `Stats::wakeups`; the stage redraws on one 33 ms tick; synthetic camera from a pool.
+- **Moving shares:** nothing is sent on mid 11 before the MP's first request (like the web client, whose share encoding stays inactive), the stream starts with a keyframe, and `max-br` is used in full (was half). `vdclc` is in our `syn` and handled (the MP still used HTTP). New `probe call meetnow --share synthetic` (moving 1640×1080 texture, no display needed).
+- **Camera:** bitrate also capped by the web client's ladder for the encoded size (`camera::bitrate_ceiling`, 720p 2.5 Mbit/s … 180p 175 kbit/s), ceiling 2 → 2.5 Mbit/s; the rest already matched (Constrained Baseline 42C02A, real-time, no reordering, keyframes on request only, `max-fps`).
+
+**Verified live** (dev meeting, our endpoints only, calls ≤ 90 s, all left):
+- Moving share forwarded in **10 of 10 runs** (295–582 frames of 1640×1080 decoded per run, 0 lost; the MP ramped `max-br` to 3081–3236; 1.5–2.2 Mbit/s). Run 1 with the SCK test window, runs 2–10 with the synthetic share (the screen was locked).
+- CPU, before → after, same scenario: instructions retired 209 → 160 M/s (−23 %), wakeups ~372 → ~308 /s, billed energy ~10 → ~6.2 mW, media-thread busy samples −40 to −47 %. Whole-process % of a core: 17–21 % → 13–21 % (display awake, 3 runs each), 14.6–16.9 % → 14.0–15.2 % (display asleep). Audio-only: 7.8 → 8.1 %, 106 → 108 M instructions/s (no regression).
+
+**Not verified / open:**
+- **Why** the MP held moving shares back is not proven: a control with the old sending (pre-request ≤ 150 kbit/s, half `max-br`) and the synthetic source was forwarded 6 of 6 tonight too (with 3–5× fewer frames). The old-vs-new comparison with the SCK moving window needs an unlocked screen.
+- The < 15 % target is met only in quiet runs; the Mac was loaded (load average 5–17) and the time-based CPU numbers spread ±4 points. No comparison with the official client in the same call (Boss away; earlier measurement 50 %+).
+- `vdclc` over MCP is unit-tested only; `ssbwe` is not sent; Opus encoding (~2 % of a core even when muted) left for after the echo-cancellation work.
+- Around 22:00 coreaudiod stopped answering new clients (any VideoToolbox encoder creation hung in the HAL); Boss restarted it. Cause unknown (several agents were opening audio devices).
+
+## 2026-11-04: echo cancellation and noise suppression (opt-in), paused before the call tests
+
+**What** (branch `echo`, details in `docs/calling.md` §14):
+- Settings → Devices: **Echo cancellation** ("Lets you use speakers without the others hearing an echo.") and **Noise suppression** ("Reduces background noise from your microphone."), both off by default and saved like the devices. A switch flipped during a call applies to it at once (`CallCmd::Processing` → `Running::set_processing`).
+- Echo cancellation: macOS Voice Processing IO (`teams-media/src/vpio.rs`), with mic and speaker in one unit, the saved devices set by UID, and ducking of other apps set to its minimum. It is used only with the mic and never on official Teams' virtual device. When it is off, the cpal path is unchanged. The jitter buffer, clocking and Opus are unchanged in both modes.
+- Noise suppression: RNNoise (`nnnoiseless`) on the mic frames, in both modes (VPIO's own noise suppression can't be switched on its own).
+- `probe audio-bench` (no call: plays a tone or noise through the pipeline and prints the mic level), `--aec` / `--ns` for `probe call`, and the mic's mean level in the probe's media line.
+
+**Verified** (bench only, built-in speakers at 25 %):
+- Echo: tone -39 → -66 dBFS, noise -41 → -61 dBFS with echo cancellation.
+- Live switch: works in both directions, with a gap of about 1 s.
+- CPU (% of one core): plain 4.6, with noise suppression 6.2, with echo cancellation 18.4, with both 20.
+- Ducking with the `Min` setting: -16 dB on other audio (the default is -60 dB). It can't be turned off.
+- Unit tests: settings default and round trip, path selection (including the Teams device), live processing, RNNoise on fan-like noise.
+
+**Incident:** VPIO opened repeatedly on the "Microsoft Teams Audio" loopback device (during the ducking test) left coreaudiod not answering new clients. Boss has to run `sudo killall coreaudiod`. That device is now excluded from VPIO and from the bench. I also kept playing test noise for about 10 minutes after Boss's pause message, because I hadn't checked the mailbox. I check it before every sound from now on.
+
+**Not done:** the echo bot call with and without echo cancellation, an external noise test in a call, and CPU in a real call. These wait for the coordinator's "resume", then Boss's by-ear check. A VPIO open blocks the media thread for about 1–1.5 s on a live switch. Bluetooth and USB devices with VPIO are untested.
+
+## 2026-11-04: menu bar (tray) icon: Open, status, unread, Leave call, Quit; Dock click reopens the window
+
+**What** (branch `tray`):
+- **`app/src/tray.rs`:** an `NSStatusItem` made directly with objc2 (no `tray-icon` crate: gpui owns the run loop, and AppKit menus need nothing more). Created once in `main` (`tray::init`), kept as a gpui global, so reopening the window never adds a second icon; it goes away with the process. Menu clicks go from an objc2 target class (`trayItemClicked:`, the item's tag) through a channel to a gpui task that runs the command with `&mut App`.
+- **Menu:** Open msteams; the current status as a submenu title with Available, Busy, Do not disturb, Be right back, Away, Appear offline (`presence::SELECTABLE`, current one checked, same `Shell::set_status` as the avatar menu); "N unread" (same count as the dock badge, now `Shell::unread_count`); "In a call" + Leave call (`CallView::leave`) during a call; Quit msteams (`cx.quit()`, whose hook leaves a call first). Names use `APP_NAME`.
+- **State:** `tray::attach` observes the main window's `Shell` (`tray_state`: status, unread, in call) and rebuilds the menu only when that changes. Closing the window drops the `Shell` (and its session), so the menu falls back to Open and Quit until the window is back.
+- **Open / Dock:** `main::show_main_window` activates the app and fronts the window, or opens a new one (new `Shell`, session restored from the Keychain). It also handles `on_reopen` (Dock icon clicked with no window open).
+- **Icon:** `app/assets/tray-icon.svg`, an 18 × 18 pt template SVG (placeholder: a speech bubble outline). With unread chats a dot is drawn top-right, cut out of the artwork (`with_dot`, works on any single `<svg>`). How to replace it: `docs/assets.md`.
+- Unit tests (4): menu with no session, status submenu with the current status checked (BusyIdle → Busy), unread and call items and their commands, the dot SVG transform.
+
+**Verified (private debug instance from the worktree, Boss's instance untouched):**
+- The status item exists (AX `AXExtrasMenuBar` of our pid, 36 × 24 pt) and its menu read through AX: Open msteams, Available ▸ (✓Available …), 8 unread, Quit msteams. It doesn't show on Boss's screen: Thaw keeps new items in its hidden section, and its AX exposure came and went, so the rest went through `MSTEAMS_DEBUG_TRAY` (real `NSMenu.performActionForItemAtIndex` → target → channel → command).
+- Status: Busy from the tray (once through AX, once scripted): `probe presence` read `Busy / Busy`; Available back: `Available / Available`; the submenu check moved with it.
+- Close the window → 0 windows, menu = Open + Quit; Open msteams → 1 window with the full menu again. Close again, then a real reopen Apple event (`kAEReopenApplication`, what a Dock click sends) to our pid → 1 window.
+- Echo test call (`MSTEAMS_DEBUG_OPEN=call:echo`, silence): menu showed In a call + Leave call; Leave call logged `call: left` and the items went away.
+- Quit msteams: the process exited (so the icon is gone).
+- The button rendered to PNG: the bubble outline with the unread dot, cut cleanly.
+- `cargo test --workspace` and `cargo build -p msteams` pass with no new warnings.
+
+**Not verified / found:**
+- Seeing the icon on a menu bar by eye (hidden by Boss's Thaw) and a physical Dock click (the same Apple event was sent instead).
+- **Pre-existing bug:** Reset status (`DELETE me/forceavailability/`) fails with HTTP 401 `{"substatuscode":{"value":40102}}`, from the app's avatar menu and from the probe alike; the HARs only have the `PUT`. So it isn't in the tray. After the test Boss's status was set back to Available with a `PUT`, which is a *forced* Available (no auto-Away) until the reset is fixed or Boss picks another status.
+
+## 2026-11-04: apps and bots stay out of chat names
+
+Installing Jira into a 1:1 adds a `28:` bot member, so untitled chats read "Jira, Jan Winter" with "JK"-style initials. `chat_name` (app/src/shell.rs) now leaves `28:` members out, unless only bots remain (Leapsome still reads "Leapsome"). New `one_on_one_partner` drives the row's partner (photo, presence, header status, notification titles, open-chat-with-person) and picture: a chat with one other person plus apps counts as 1:1 even when the server says it is a thread (`19:…@thread.v2` with Jan + Jira). Search, Activity and notifications take names from the chat rows, so they follow too. Unit test `bots_stay_out_of_chat_names_and_one_on_one`.
+
+Verified: a private debug instance against Boss's live cache logged the rows (temporary log line, removed). The Jira chats read "Jan Winter" (both the 1:1 and the Jan+Jira thread) and "Karim Barth" with their partner set, and the Confluence Cloud ones read "Aicha Diarra" and "Mathias Monstrey". No messages sent, no chats opened or changed. Not checked: the full-size screenshot (the window came up too small to read).
+
+## 2026-11-04: video polish: Teams grid and floating self view, cached call chrome, dominant-speaker rings, 1080p camera, share caps
+
+**What** (branch `videopolish`, after Boss's live test; details in `docs/calling.md` §18):
+- **Layout** (Boss's shot: two stacked full-width tiles over the call bar and under the status bar). The stage measures itself and places tiles absolutely: Teams' grid (2 side by side, 2 × 2, 3 × 3 …), 16:9, centred, clipped to the stage; window resizes re-lay it out. Our camera floats bottom-right (a fifth of the stage, 160–280 pt); alone we are the one tile; the share layout keeps the camera strip. `video_tile::{layout, gallery_rects, self_rect}`, unit-tested (inside the stage, no overlaps, 16:9, 1–12 tiles × 5 window shapes).
+- **CPU:** in this gpui a notify re-renders the view and all its ancestors; only cached siblings are reused. New `VideoStage` view (frames, self view, size, subscriptions) is the only thing frames and preview frames notify; the top bar and participants list are cached `Part` views of `CallView` (same code), redrawn on call changes only.
+- **Talking rings:** follow the MP's dominant speaker (MCP `dsh`, newest first) while that source is still in the audio CSRCs; CSRC-only without MCP. `speakers`, `mcp::take_dominant`, unit-tested.
+- **Camera (helper):** best capture format up to 1080p30 (`420f`), full-size mirrored IOSurface self view drawn with `surface()` (was 320×180 BGRA stretched ~4×), encode/request logging. Profile stays Constrained Baseline (the MP answers `42C02A`).
+- **Moving shares (helper):** the MP's `controlVideoStreaming` for our share went to the camera; requests are now routed by `sourceId`, the share starts ≤ 150 kbit/s, runs at half of `max-br`, re-forces dropped keyframes.
+- Dev aids: `MSTEAMS_DEBUG_CAMERA_ON=1` (camera on at connect), `MSTEAMS_DEBUG_CALL_AUDIO=silence`.
+
+**Verified live** (dev meeting, our endpoints only, every call < 2 min and left; screenshots in the session scratchpad):
+- App (debug): 1 remote camera = one big tile + our floating mirrored camera; 2 remotes side by side; a remote share on the stage with the strip and our camera at its corner; the top bar and status bar never covered.
+- Rings: app tone + silent probes → `dsh` `[840,201]`, only our ring; app silent + probe tone → `dsh` `[1266,840]`, only the probe's tile and list entry ring.
+- Camera (real FaceTime HD, helper): captured 1920×1080 at 30 fps; viewer decoded 1280×720 at ~27–29 fps, 0 lost; the MP ramped `max-br` to 1482 and we encoded up to 2 Mbit/s. Remote sharpness (mean |Laplacian|) the same before and after on a plain scene; the self view is clearly sharper.
+- Moving share: came through at ~1.9 Mbit/s (1640×1080, ~10 fps, 0 lost, B's `bwe` 0.6 → 12.5 Mbit/s) in **3 of ~11 runs** only.
+
+**Measured CPU (release, 1 remote synthetic camera + our synthetic camera):** first HEAD run 20.2 % of a core (main thread 446/2294 busy samples, `Window::draw` 336); back to back later under the same load HEAD 29.6 % (`Window::draw` 61) vs this branch 31.2 % (`Window::draw` 39–51) while decoding 1280×720 instead of 960×540. The window's drawing is now ~2 % of a core; the media thread (~10–12 %) and the display link dominate. The totals are noisy (other builds and agents ran) and the first run's heavy redraw did not reproduce, so the gain is shown by the profile, not by the total.
+
+**Not done / open:** why the MP forwards a moving share only sometimes (one request without `ssrc` then silence; ideas: `vdclc` in our `syn`, `ssbwe`, a smaller share); High profile (not negotiated); two real talkers and DTX'd clients for the rings; the official client as viewer (Boss's own devices don't see each other's cameras). Leftover: `target/before/` (5 GB build cache from the helper) can be deleted.
+
+## 2026-11-04: camera out: our webcam on mid 1, Camera button, self-preview
+
+**What:** our camera in calls (branch `camout`). Signaling as captured (applyChannelParameters `maxVideoSendCapabilities` + updateMediaDescriptions mid 1 `sendrecv`/`main-video`, tag `v_N`; off = mid 1 `recvonly`); AVFoundation capture (NV12 720p, device from Settings → Devices → Camera) or `MSTEAMS_DEBUG_CAMERA=synthetic` (colour bars + moving box); VideoToolbox H.264 with the share's settings; one RTP clock for mid 1 per call; the call bar's Camera button (joins off) and a mirrored self-preview in our tile from the captured frames. Code: `teams-media` `camera.rs`, `webcam.rs`; `calling::Call::start_camera/stop_camera`, `control_video_streaming`; `app/src/self_view.rs`; `probe call meetnow --camera N`. Details: `docs/calling.md` §17, `docs/protocol.md`.
+
+**Found (the reason nobody saw our camera at first):** the MP forwards a camera only after a viewer subscribes, and then tells the sender what to send over the `call/controlVideoStreaming` callback (`max-fs`, `max-fps`, `max-br`, `rid=1`, `KeyFrame`). Frames bigger than `max-fs` are dropped, and mid 1's layers are matched by RID, so we send RID "1" and encode only after a request, at the requested size (360p for two tiles, 180p in a strip, 720p for one big tile), like the web client, which encodes 0 frames while alone.
+
+**Verified live (dev meeting, synthetic camera, every call under 2 min and left):**
+- Roster: our `video` stream (sourceId 202/415) flips `sendrecv` ↔ `recvonly` with each toggle; 3 on → off cycles in one call (probe), all requests 200/202.
+- Joint runs with videoin: its probe decoded our camera 640×360 then 1280×720, 775 frames in 40 s, 0 lost; its app showed our tile (strip 320×180, gallery 640×360). Requests followed live (240 → 920 → 3600 macroblocks); 5 PLI/FIR answered with keyframes.
+- MP RR before the RID change: highest sequence number followed our stream across 3 camera-ons, 0 lost. After it the MP sends no RR for our camera SSRC (it doesn't know that SSRC from the offer, like the browser's), so delivery is checked on the viewer.
+- App (debug, private instance, synthetic): Camera button on → our tile shows the mirrored bars (`target/tmp/shots/camera-on2.png`); leave/SIGTERM went through the existing teardown (`call: left`).
+- Real webcam (Boss's go-ahead): the app opened "FaceTime HD Camera" for 9 s and turned it off again, then left. No prompt (access already granted) and no viewer, so nothing was encoded. **Not verified:** the real-camera preview picture, and that the green light goes out (the code stops the session synchronously); Boss to check.
+
+**Measured:** release probe, 720p synthetic camera on ~66 of 100 s (before request gating, so encoding all the time): 5.6 s user + 4.6 s sys over 112 s = **9 % of one core** for the whole process (12–15 % in `ps` while the camera is on), 52 MB max RSS. Debug app with the synthetic camera at 360p: 26 % CPU and 278 MB by its own resource bar (265 MB before camera-on). The synthetic generator is part of that; a real camera's capture runs in the system.
+
+**Merged with dev (video in), re-verified:** our app (synthetic camera, data channel now open) + our `probe --watch` as the viewer: the requests still come over the HTTP callback, and the viewer decoded 1280×720 at about 27 fps, 898 frames, 0 lost; the app's tile shows the mirrored self-preview (`target/tmp/shots/merged-camera-on.png`). The `sequence-number` now uses `teams_core::video::next_sequence`. Seen there, not ours: with two tiles in a 1280×873 window the video-in gallery overflows the stage (the top tile covers the call bar, the bottom one runs under the resource bar).
+
+**Not done / open:** one layer only (no simulcast); requests over MCP `vdclc` (not in our `syn`); presence while on camera. Release builds read the real Keychain, so a rebuilt release probe waits on a Keychain prompt; use the debug probe for live runs.
+## 2026-11-04: video in: other participants' cameras and screen shares in the call screen
+What: we now receive, decode and show remote cameras and screen shares (docs/calling.md §16).
+- **Protocol (bundle + live):** the MP sends a source only after a **source request**. The web client sends it as MCP `sr` on the SCTP data channel; the HTTP forms (`applyChannelParameters`, legacy `controlVideoStreaming`) answer 2xx but nothing comes. We open the in-band channel `main-channel` (str0m SCTP client), `syn` → the MP's `ack` → `sr` per receive line (`sourceId` from the roster, `streamMsid` = our line's `x-source-streamid`, size in macroblocks) → `sr_res ok`; heartbeats; the HTTP form stays as a fallback when the handshake fails. Cameras take the first free line of mids 2–10, a share goes on mid 11; `sourceId -1` stops a line.
+- **Surprises found live:** the MP sends with **our offer's PTs** (H.264 102 / RTX 103, not its answer's 107/99; str0m dropped them until registered); video CSRC = the source's roster `sourceId`; the MP forwards only within its downlink budget (`bwe.video_bw`, 360 kbit/s at the start); our own other device's share is forwarded (the web client shows it too).
+- **Media:** `depacketize` (RFC 6184 single NAL/STAP-A/FU-A, reordering, 150 ms wait for a NACK repair, then drop + PLI + wait for an IDR), `decode` (VideoToolbox, one session per line, re-made on new SPS/PPS = resolution change; output IOSurface full-range NV12 that gpui's `surface()` draws with no copy), `video` (one decode thread, a 4-deep queue that resets to a keyframe when full, latest frame per line, at most one UI wake per frame, hidden lines not decoded), `speakers` (talking rings from the audio CSRCs), transport-cc feedback on.
+- **UI** (`app/src/video_tile.rs`, `call.rs`): a gallery of 16:9 tiles (camera or avatar, name, mute, talking ring); someone sharing → the share on the stage fitted to its aspect ratio + a camera strip; subscriptions follow the layout (sizes by tile count and height, like the web client); our other devices get their own tile; the minimized call screen decodes nothing.
+- **Probe:** `probe call meetnow --watch` (subscribe to every other endpoint, decode counters, `PROBE_VIDEO_DUMP=<dir>` saves the last frame as PGM).
+
+Verified live (dev meeting; only our own endpoints and camout's, each call under 2 min, always left):
+- Remote share (our probe A → probe B): 1640×1080 decoded, correct picture. Remote camera (camout's synthetic camera → probe B): 640×360 then 1280×720 mid-stream, ~19–20 fps, 0 loss; camera off → unsubscribed. App: share on stage + camera strip, then gallery with the camera tile (screenshots in the session scratchpad, not in the repo).
+- CPU/RAM: probe B (debug build) with one 720p camera: 7.8 % of a core, 39 MB RSS. The app (debug) with a 1080p share + a 180p camera: 30–58 % of a core, ~275 MB RSS.
+
+Not verified / gaps:
+- **App CPU:** every decoded frame re-renders the whole window, including the chat list and conversation under the call screen (the shell draws them under the call overlay). Proposed fix: render only the call screen while it is visible (shell.rs); not done. A release build was not measured (a rebuilt release binary waits on a Keychain prompt).
+- A moving share at 1–2 Mbit/s was not forwarded in a 20 s call (the MP's downlink budget starts at 360 kbit/s); whether it ramps up with time and our TWCC feedback is open.
+- Talking rings ring on every tile with our test endpoints (they send continuous tone/silence, which the MP lists as CSRCs); real clients with DTX are expected to ring only while talking. Not verified.
+- The official client as the remote (Boss's check from another device); real packet loss (unit-tested only); more than one camera at once; colour: gpui's NV12 shader uses BT.601, senders BT.709 (slight hue shift).
+- Merge with camout: `teams_core::video::next_sequence` should also number camout's `maxVideoSendCapabilities`; both touch `Media::start`, the RtpPacket branch and `MediaEvent`.
+
+## 2026-11-04: macOS menu bar with Quit (⌘Q); Quit leaves a running call first
+
+Before this, the app had no menus, so the only way to quit was the Dock's right-click menu.
+- **Menu (`app/src/main.rs` `app_menu`):** one application menu named after `APP_NAME` (one constant, also passed to `set_app_identity`; change it there for the Parley rename). Items: Hide msteams (⌘H), Hide Others (⌥⌘H), Show All, a separator, Quit msteams (⌘Q). Each one is a gpui action with a key binding, and `set_menus` shows the binding as the menu shortcut. Quit calls `cx.quit()`. Closing the window still keeps the app running, unchanged.
+- **Quit during a call:** `cx.quit()` runs the existing quit hook (`Shell::watch_window` → `CallHandle::leave_blocking`). It sends the same `Leave` as the call screen and the SIGTERM path, and `run_call` does the usual teardown (hangup, then media stops). The wait is bounded by the new `LEAVE_TIMEOUT` (3 s, the value used before). Unit tests: `leave_blocking_returns_once_the_call_is_left` and `leave_blocking_gives_up_after_the_timeout`.
+- **No Edit menu:** none is needed. Text inputs bind ⌘C/⌘X/⌘V/⌘A themselves (gpui-base `input/base/state.rs` key bindings), and gpui handles key equivalents without a menu. This was checked in the code, not with a live clipboard test.
+- **Verified (private release bundle run from the worktree binary, Boss's instance untouched):**
+  - Through System Events: the menu bar shows "msteams" with the five items, with ⌘H, ⌥⌘H and ⌘Q as shortcuts.
+  - Clicking the red close button left the process running with 0 windows. Clicking Quit msteams then ended it.
+  - ⌘Q, sent through gpui with `MSTEAMS_DEBUG_CLICKS="wait:3;key:cmd-q"`, quit the app.
+  - Dev meeting (`MSTEAMS_DEBUG_OPEN=call:dev`, tone audio, alone, about 40 s): clicking Quit msteams logged `call: left` (the leave request succeeded) and the process exited within about a second.
+  - `cargo test --workspace` and `cargo build -p msteams` pass with no new warnings.
+- **Not verified:** a physical ⌘Q keypress (it was sent through gpui's dispatch, and the menu shortcut was checked through AX). It was not checked from the official client's side that we left the roster, though `call: left` means the server accepted the leave. Other "msteams" strings in the UI (the sidebar title, the Welcome screen, the notification title) still use literals and are left for the rename.
+
+## 2026-11-04: fix: a second screen share in the same call showed no picture
+
+Boss: share, Stop sharing, share again. We showed "You're sharing", but the official client showed a spinner, then a dark stage. Details: docs/calling.md §15 "Signaling", item 4.
+- **Cause:** each share restarted mid 11's RTP sequence number and timestamp at random on the same SSRC and SRTP context. Whenever the new number fell behind the last share's, the MP dropped the whole share (its RR kept the old highest sequence number and it sent no PLI). The bug predates the callmem change and hit about half of the re-shares. Reproduced live with the probe: share 2 restarted at seq ≈10094 after share 1 ended at 33465, and the RR stayed at 33465 throughout; share 3 landed ahead by luck and worked.
+- **Fix (`teams-media`):** `share::RtpClock` lives for the whole call on the media thread, so every share continues the sequence numbers (extended, so the SRTP rollover counter follows) and the 90 kHz timestamps. `Sharing` no longer has its own. Unit test `every_share_continues_the_rtp_numbering` (rollover, an 8 s pause, no step back). The signaling (`sequenceNumber` 1, `ss_<N>`) was already right and is unchanged.
+- **Diagnostics:** `ShareStats` gains `remote_seq` (the MP's RR highest sequence number) and `last_seq`; the probe prints `RR yes (seq <remote> of <ours>)`. `probe call meetnow <secs> --share <title> --shares N`: N stop→start cycles, with an 8 s pause after each.
+- **Verified (probe, dev meeting, alone, synthetic window only, after the fix):** 3 shares in one call, each with RR tracking our sequence numbers (2187→3228, 3330→3725, 3920→4376), 0 lost, and NACKs answered on shares 2 and 3. All signaling calls returned ok. `cargo test --workspace` and `cargo build -p msteams` pass with no new warnings.
+- **Not verified:** the app itself was not run (it uses the same `Running::start_share`/`stop_share` and `Call` code as the probe). The picture on the official client is still to be checked by Boss: share → stop → share → stop → share from the app. The "sharing" state is unchanged: it shows once the signaling succeeds, not once the MP reports packets, and stopping still tears down the capture, mid 11 and the UI.
+
+## 2026-11-04: memory after a call: share picker thumbnails leaked GPU memory (fixed); no per-call growth
+
+**Why:** Boss saw 288 MB during a call with sharing and 271 MB after leaving (120–160 MB idle before).
+
+**Measured** (private debug instances at opt-level 3, dev meeting, alone; `footprint`, `vmmap --summary`, `leaks`, `heap`, `malloc_history`; scripts and logs in `target/tmp/callmem/`):
+- Boss's instance after its call: footprint 240 MB, of which **153 MB `IOAccelerator (graphics)`** (gpui's GPU atlas), 50 MB IOSurface (window drawables), only 13 MB dirty malloc. The other running instance, with no call: 27 MB IOAccelerator.
+- **Cause, ours:** the share picker's thumbnails are raw `Arc<RenderImage>`s. gpui keeps those in the window's sprite atlas until `drop_image` is called (only its image cache does that). Every picker opening added **about 8.5 MB** of atlas textures that stayed for the life of the process: 5 open/cancel rounds in one call, IOAccelerator 10 → 51 MB, still 49–51 MB after Leave. With the fix: 10 → 18 → 10 MB on each opening and close, 8–10 MB after Leave.
+- **Leak check:** `leaks --atExit` on a probe call with 35 s of sharing: **0 leaks** (str0m, sockets, SCK, VideoToolbox, opus, cpal, jitter buffers, calling Trouter). `leaks` on the app after 2 calls: 3 leaks, 656 bytes (AppKit objects).
+- **5 cycles in one app process** (join → Share → the test window → 20 s → Stop sharing → Leave, each about 51 s, all left; `MSTEAMS_DEBUG_CLICKS`): footprint after each Leave **129, 131, 133, 128, 130 MB**, RSS 201–207 MB: flat, no per-call growth.
+- **Release-like numbers** (2 more cycles with the debug-only join backtrace switched off locally, not committed; a real release build would ask Boss for Keychain access): idle **121 MB footprint / 140 MB RSS**, peak while sharing **133 / 167**, after Leave **119 / 155**. Footprint returns to idle. The RSS that stays is clean, shared framework pages (CoreAudio, VideoToolbox, ScreenCaptureKit; `vmmap` "mapped file" resident 14 → 47 MB in debug), which the system reclaims when it needs to. It is not ours to free. **Footprint is the honest number** (Activity Monitor's "Memory"). Our status bar shows RSS.
+- **Debug builds only:** the join's backtrace log (`join_dev_meeting`, `cfg(debug_assertions)`) makes std parse and cache the binary's DWARF: about 22 MB of heap and 450 MB of mostly clean virtual memory after the first join. Not in release; left as is.
+- **Allocator retention:** after a call, Malloc Small is a few MB above the live heap. `malloc_zone_pressure_relief(NULL, 0)` 5 s after the call freed **0 bytes** and changed nothing (tried, not kept).
+
+**Teardown checked in code:** `run_call` leaves, stops the media thread (`Running::stop` joins it; `Media`, the `Rtc` and the UDP socket drop with the thread; `Pipeline` with the cpal streams and opus state drops there too), aborts the calling Trouter task and unregisters. `Capture::drop` stops the tick thread, stops SCK, removes the output, drops the last frame, and completes and invalidates the VideoToolbox session. `CallView` drops the picker and the outline window on Leave/Ended, and the shell drops the `CallView` on `CallClosed`. The picker thumbnails were the only thing left behind.
+
+**Code:**
+- `share_picker`: the thumbnails are dropped from the GPU atlas when the picker is released (`cx.on_release` → `cx.drop_image`). Dev aid `MSTEAMS_DEBUG_SHARE_ONLY=<title>`: the picker lists only that source (the synthetic test window), so scripted clicks cannot pick anything else.
+- `call`: **debug builds crashed the moment sharing started** (gpui's `debug_assert` "hover style already set": the red Stop sharing button added its own hover on top of `bar_button`'s). It now builds on `bar_button_unhovered`. Release builds were not affected (the last hover wins). The one crashed run could not send its leave; the server drops such an endpoint once media stops.
+- Test `thumbnails_leave_the_atlas_with_the_picker` (gpui `TestAppContext`): the thumbnail is in the atlas while the picker is shown and gone after it closes; it fails without the release hook. `cargo test --workspace`: 147 pass; `cargo build -p msteams`: no new warnings.
+
+**Not verified / open:** a real release build (Keychain prompt). In the first 5-cycle run, the 4th join stalled the UI for about 80 s and the process then stayed at about 59 % CPU redrawing the chat. That call ran 2 min, the only one over a minute. The cause is unknown (possibly App Nap or an occluded window); it did not happen again in the next 10 cycles. 25 joins of the dev meeting in total for this task (24 app, 1 probe), all alone. All were left except the crashed one, three of them by SIGTERM.
+
+## 2026-11-04: fix: the meeting chat Join did nothing (join guard lost its hover state)
+
+**Why:** Boss clicked Join in the dev meeting chat (release app) and nothing happened.
+
+**Cause:** the join guard (`call::join_activation`, previous entry) reads "pointer over the button" from a `Rc<Cell<bool>>` made in `render`. gpui keeps its own hover state per element and calls `on_hover` only when that changes, so after any frame between the pointer arriving and the click (the status bar's CPU line every 2 s, presence, typing) the new `Cell` stayed `false` and the click was refused (`call: meeting chat Join ignored: …`). The Calendar Join had the same pattern.
+
+**Code:**
+- `ConversationView::join_hovered` and `CalendarView::join_hovered`: the hover state lives in the view, set by the button's `on_hover` listener and read by its `on_click`. The guard is unchanged: a press with no pointer over the button (gpui's accessibility press) is still refused, Enter/Space still accepted. No other button uses the guard (Leave and Share don't have one).
+- Test `join_click_survives_a_rerender` (gpui `TestAppContext`, so `app` gets `gpui` with `test-support` as a dev-dependency, which adds test-only crates to `Cargo.lock`): accessibility-style press refused; pointer move → forced frame → click accepted; the old per-render `Cell` pattern refuses that click (the bug). `cargo test --workspace`: 146 pass; `cargo build -p msteams`: no new warnings.
+
+**Verified (private debug instances, `target/tmp/joinfix/`):** `MSTEAMS_DEBUG_CLICKS="wait:8;move:1225,80;wait:5;press:1225,80"` on the dev meeting chat, with joining stubbed (temporary edit, not committed): the old code logs `Join ignored`, the fix logs `join requested by meeting chat Join, mouse click`; a `press:` alone on the fix is still `Join ignored`. **One live join** (the fix, no stub): call screen, alone in the roster (`live-call.png`), left on SIGTERM after about 12 s (`call: left`).
+**Not verified:** the Calendar Join (the dev meeting isn't a calendar event; same change); Boss's release log (the app logs only to stderr). **Known gap, unchanged:** gpui's accessibility press moves gpui's idea of the pointer to the button's centre, so the next frame marks the button hovered and a second accessibility press after that frame would pass the guard (old code too).
+
+## 2026-11-04: M12 follow-up: screenshare colours, text sharpness, resolution/frame-rate settings
+
+Boss saw our share from official Teams and his phone: "text a little bit blurry, colours a bit faded". Then (added scope) Boss asked for optional Resolution and Frame rate settings up to 4K and 60 fps. Details and numbers: docs/calling.md §15 "Picture quality" and "Settings → Screen sharing".
+
+**Code:**
+- `screen`: SCK outputs **sRGB with the BT.709 matrix** (it gave the display's Display P3 before), and VideoToolbox writes BT.709 primaries/transfer/matrix into the SPS VUI. **Quality refresh:** once changed content has been still for 700 ms, or the bitrate has grown by half since the last keyframe, the last frame is re-encoded as a keyframe at the current bitrate (policy `share::refresh_due`, at most 20 % of the bitrate spent on such keyframes). `CaptureStats`/`ShareStats` count `refreshes`.
+- Probe: `share-bench … [--ramp] [--dump out.h264]` (start at the call's start target for 3 s; write Annex B for ffmpeg); the live share stats show `refresh N`. `tools/share-test-window.swift --large`: a borderless 2560×1440 pt window (a 5K display's pixels) parked off-screen (40 pt corner at the bottom left of the main display), for offline checks that do not cover the screen.
+- **Settings → Screen sharing:** Resolution (Auto / 1080p / 1440p / 4K-native) and Frame rate (Auto / 15 / 30 / 60), Teams-style dropdowns, saved in settings, used from the next call on (`Backend::start_call` takes the caps). Auto = 1080p, 30 fps, i.e. the policy above unchanged. `share::Quality`, `share::ceiling` (bitrate ceiling = 2.4 Mbit/s × pixels/1080p × fps/30, never below 2.4 Mbit/s; also the BWE maximum), `share::capped_fps` (the ladder relative to that ceiling, stretched to the cap). A red hint under the settings when they go past 1080p30. Probe: `--res 1080p|1440p|native --fps N` for `call meetnow --share` and `share-bench` (bench bitrate defaults to the ceiling). Screenshot (local, shows Boss's chat list): `target/tmp/sharequality-settings.png`; the section renders with Auto/Auto; the dropdowns and the hint were not clicked (that would change Boss's saved settings).
+- 4 new unit tests (refresh policy, ceiling, capped fps, settings → caps incl. old saved settings). `cargo test --workspace`: 142 pass; `cargo build -p msteams`: no new warnings.
+
+**Verified offline (decoding our own stream with ffmpeg):**
+- Colours: sRGB colour bars decoded back within a few levels (green (102,251,65) → (0,255,1); summed error over 8 bars 505 → 54); range limited as before; `ffprobe`: bt709 everywhere.
+- Text: a keyframe at the live start bitrate is 34.5–35.8 dB and stayed so on static content (repeats are skips); with the refresh it reaches 42.4 dB (= a fixed 2.4 Mbit/s encode, 43 dB) once the estimate is up. SCK's scaler equals ffmpeg area/lanczos.
+- **Resolution kept at ≤ 1920×1080** (level 4.2, what the web client sends; the MP's answer even says 720p). 2560×1440 is visibly sharper for a 5K display but needs level 5.0 and no Teams client is known to send it: left as an option for Boss (see below).
+
+**CPU/RAM, before → after** (release `probe share-bench`, synthetic 960×600 pt window → 1640×1080, 60 s of `top` 1 s samples after a 10 s settle, same Mac, M12 method; "before" = main at 61cd230):
+
+| Content | CPU | top POWER | RAM | sent |
+|---|---|---|---|---|
+| static | 1.4 % → 2.0 % | 1.4 → 2.0 | 17 MB → 17 MB | 53 → 146 kbit/s (3 refreshes in 70 s, cursor moves counted as changes) |
+| moving (60 Hz) | 5.6 % → 5.7 % | 5.6 → 5.7 | 17 MB → 17 MB | 2.3 Mbit/s, 28 fps (no refreshes) |
+
+**Live (1 probe run in the dev meeting, alone, 65 s, left: leave ok, `end` code 0; no new meeting, nobody invited):** static synthetic window. The target started at 173 kbit/s (TWCC 204), climbed to 2.4 Mbit/s in about 25 s; **3 quality refreshes** came as it climbed (at ≈ 586 kbit/s, 1.6 Mbit/s, 2.4 Mbit/s); 5 PLI/FIR at the start as before, 0 NACK, RR 0 lost, RTT 12 ms; the roster showed us sharing.
+
+**Settings scope, measured:**
+- Offline (release `share-bench`, `--large --moving` 5K-pixel window, 60 s of `top`): 1080p30 4.5 % CPU (27 fps, 2.3 Mbit/s), **1440p60 5.6 %** (51 fps, 4.8 Mbit/s), **4K60 3.9 %** (43 fps, 7.3 Mbit/s; the window itself draws no faster), 4K60 static 0.4 %; RAM 12–18 MB. VideoToolbox encodes 4096×2304 at level 5.1.
+- Live (3 more probe runs in the dev meeting, alone, 77 s each, each left: leave ok, `end` code 0; 4 live runs in total for this task): **the MP accepts >1080p and >2.4 Mbit/s** (no clamp, no rejection): 1440p60 twice, 4K60 once, the estimate climbed to 6.2 / 9.5 Mbit/s and the target to 5.3 / 8 Mbit/s, RR 0 lost, RTT 10–15 ms, 5 PLI/FIR at the start only, 0 NACK. Whole probe, `ps` CPU time over 40 s of sharing: **1440p60 12.6 % of a core, 63 MB RSS; 4K60 13.6 %, 59 MB** (M12 1080p live: 8.6–9.3 %, 23 MB).
+- **Not verified:** >30 fps on the wire (the estimate stayed below the 60 fps rung, about 7.8 Mbit/s at 1440p60; 30 fps max live), and whether any receiver shows >1080p or >30 fps (no viewer; the answer's fmtp still says 720p/30 fps). Hence the hint, not a block.
+**Not verified:** the picture on a receiver (no viewer in the runs): Boss's check below.
+
+### Boss's by-eye check (pending)
+1. Join the dev meeting ("msteams-rework dev meeting", join URL in `~/Library/Application Support/msteams-rework/dev-meeting.json`) from your phone and/or official Teams, camera and mic off.
+2. Share from us: `swift tools/share-test-window.swift &` then `cargo run --release -p probe -- call meetnow 90 --share "msteams share test"`; or the app: `cargo build --release -p msteams` (bundle as usual) and `MSTEAMS_DEBUG_OPEN=call:dev ./target/release/msteams.app/Contents/MacOS/msteams`, Share → a window or your screen.
+3. Expect: the colour bars saturated (pure yellow, cyan, green, magenta, red, blue; compare with the window itself), and text that sharpens visibly within about 10–25 s after the share starts (the refresh) and again about 1 s after scrolling stops.
+4. Result here: colours ☐ OK ☐ still faded; text ☐ sharp enough ☐ still blurry.
+5. Higher caps: the same with `--res 1440p --fps 60` (or Settings → Screen sharing → 1440p / 60 fps, then join): does the phone/Teams show the picture, sharper, smoother? Then `--res native`. Result: 1440p ☐ shown ☐ black/frozen; 4K ☐ shown ☐ black/frozen; 60 fps ☐ smoother ☐ no difference.
+
+## 2026-11-04: Join from a meeting chat (in-app for the dev meeting), the dev meeting in the chat list
+
+**Why:** Boss couldn't join the dev meeting from the app: Calendar Join only works for calendar events (a Meet now isn't one), and `MSTEAMS_DEBUG_OPEN=call:dev` is a dev aid that leaves after 60 s.
+
+**Code:**
+- `teams-core::csa::Chat.meeting_information.meeting_join_url` (CSA `meetingInformation`, in `docs/protocol.md`).
+- `call::meeting_join` (pure): a `19:meeting_…` chat gets a Join; in the app only for the dev meeting (thread id from `dev_meeting_file()`), otherwise the browser with `meetingJoinUrl` (tooltip "In-app join for other meetings comes with video in"); no Join without a join link. `call::DEV_MEETING_TITLE`.
+- Conversation header: Teams' purple **Join** with the camera icon on the right of meeting chats. No "meeting in progress" state: CSA has no field for it, so Join always shows.
+- Chat list: while the dev meeting file exists and the meeting isn't in the CSA sidebar (a Meet now without messages isn't), a "msteams-rework dev meeting" row goes on top of Chats (also under the Meeting chats filter).
+- Calendar: unchanged (in-app Join for the dev meeting was already there). Joining by click never auto-leaves; only the `call:dev` / `call:echo` env path does (unchanged).
+- **Join safety** (the coordinator asked for it after the unexplained join below): every in-app join logs its source (`call: join requested by meeting chat Join, mouse click` / `calendar Join, …` / `MSTEAMS_DEBUG_OPEN=call:dev`) plus our own stack frames in debug builds. `call::join_activation` accepts a mouse click only with the pointer over the button (gpui hover state), or Enter/Space on the focused button. gpui delivers an accessibility press as a synthetic mouse down/up at the button's centre with no pointer move, so that press is refused and logged (`Join ignored`). Tradeoff: VoiceOver can't press Join for now.
+- **Bug fixed:** the call screen overlay wasn't occluding, so clicks on it also reached the chat underneath. The live run showed it: the Leave click also pressed the meeting chat's Join, which sits at nearly the same spot. No second call started, because the call was still set at that moment. The overlay now uses `.occlude()`.
+- `MSTEAMS_DEBUG_CLICKS` gained `press:x,y` (down and up with no pointer move, like an accessibility press).
+- 3 new unit tests (meeting chat join URL parse, join decision, activation guard). `cargo test --workspace`: 141 pass; `cargo build -p msteams`: no new warnings.
+
+**Verified (private instance, screenshots in `target/tmp/joinui/`; local only, the picker shows Boss's windows):**
+- No call: the dev meeting row in the list (`list-1.png`); clicking it opens the chat with Join in the header (`stub-2.png`). Three repeats with joining stubbed made no join request. `press:` on Join logs `Join ignored` and doesn't join.
+- **Live, 1 approved click test** (dev meeting, alone, 25 s, ended by our leave): click row → click Join → call screen, alone in the roster (`live-4.png`) → Share → "Share content" picker (`live-6.png`) → Escape → Leave → back in the chat, which shows "Meeting ended · 25s" (`live-9.png`). Log: one `join requested by meeting chat Join, mouse click`, one `call: left`. The extra join request from the Leave click-through is the bug above.
+- **Unexplained join, before the guard:** in a setup run whose only scripted click was the dev meeting row, my instance ended up in the dev meeting (alone, under 30 s, left on SIGTERM: `call: left`). It didn't reproduce in 3 stubbed repeats, and I don't know the cause. The click-through bug can't explain it, because no call screen was up before. The log showed an accessibility client attached (`Accessibility activated`), so an external accessibility press on "Join" is possible; the new guard refuses that press, and the source log will show what triggered any future join.
+- **Not verified:** the `.occlude()` fix live (it needs another call); Browser Join for other meetings (would open the browser; logic unit-tested only); the Calendar Join path (the dev meeting isn't a calendar event).
+
+## 2026-11-04: dev meeting file restored to a stable location; no more accidental Meet now
+
+**Why:** `target/tmp/m11-meeting.json` (the dev meeting's join info, gitignored) was lost with the worktrees, and a probe run without it would create another Meet now (one more chat in Boss's list).
+
+**Code:**
+- `teams-core::calling`: `dev_meeting_path()` (`MSTEAMS_DEV_MEETING`, else `~/Library/Application Support/msteams-rework/dev-meeting.json`, shared by every worktree), `dev_meeting_file()` (the same, or the old `target/tmp/m11-meeting.json` when only that exists), and the pure `find_meeting_threads` / `dev_meeting_from_thread`. `teams-core::chat`: `recent_conversations` and `thread` (read-only chatsvc GETs, in `docs/protocol.md`).
+- Probe: `probe call dev-meeting-restore [--out <path>]` rebuilds the file read-only (the "msteams-rework dev meeting" meeting chat from the chatsvc conversation list, then `GET /v1/threads/<id>` → `{threadId, joinUrl}`; no meeting code or passcode exists for a Meet now). `probe call meetnow` refuses before connecting anything when there is no file, pointing to the restore, unless `--create-new` (replaces `PROBE_CREATE_DEV_MEETING=1`); `--print-only` shows which file and meeting it would join, without any network.
+- App: `call::dev_meeting` reads `dev_meeting_file()`, so the dev meeting works without `MSTEAMS_DEV_MEETING` once the shared file exists (Calendar Join, `MSTEAMS_DEBUG_OPEN=call:dev`).
+- 1 new unit test (conversation list match, thread → file). `cargo test --workspace`: 138 pass; `cargo build -p msteams`: no new warnings.
+
+**Verified (read-only GETs only, no call):** the meeting chat is not in the CSA sidebar but is in the chatsvc conversation list (`threadType: meeting`, `isCreator: true`, one match); the restore wrote `~/Library/Application Support/msteams-rework/dev-meeting.json` with the same thread as M12's; `probe call meetnow --print-only` picks that file; with no file, `probe call meetnow 10` exits 1 with the restore hint and makes no request.
+**Not verified:** a live rejoin from the new location (same content as the file M12 joined with, so expected to work); the app's Calendar Join with the shared file.
+
+## 2026-11-04: M12 screen sharing out: the MP receives our stream; measured live
+
+**Code:**
+- `crates/teams-media`:
+  - `screen` (macOS 14+): `sources()` (displays, then titled normal-layer windows, with app and pid), `thumbnails()` (SCScreenshotManager, BGRA), permission (`has_permission`, `request_permission`), and `Capture`: ScreenCaptureKit → GPU scale to fit 1920×1080, NV12 → VideoToolbox hardware H.264 Constrained Baseline, real time, low-latency rate control, no reordering, keyframes on request. Our own windows are excluded from display captures.
+  - Frame changes: SCK marks unchanged display frames `idle`, but **window captures are `complete` and fully dirty on every frame even when nothing changes** (measured), so each frame is compared with the previous one (NV12 planes, row memcmp). Unchanged content is re-sent once a second; keyframe requests re-encode the last frame within 50 ms.
+  - `share` (pure): bitrate = 85 % of min(TWCC, REMB) in 100 kbit/s – 2.4 Mbit/s; fps ladder 5–30 from the bitrate, capped at 15 for calm content (up to 30 only when frames change at the capture rate); keyframes at most every 500 ms (no PLI storm); `fit`, `frame_due`, `motion_cap`, `rows_equal`.
+  - `h264` (pure): AVCC → NAL units → RTP payloads (single NAL / FU-A, mode 1). str0m keeps its packetizer private and we run it in RTP mode.
+  - Media thread: mid 11 declared with our SSRC and RTX SSRC; H.264 PT 107 / RTX 99 (the MP's) registered in str0m's codec table and checked against the answer; BWE on (seed 600 kbit/s; desired 2.4 Mbit/s only while sharing); PLI/FIR, TWCC, REMB and mid 11 egress stats (RR, NACK, RTT) feed `ShareStats`. `Running::start_share/stop_share`, `MediaEvent::ShareStopped`.
+- `teams-core::calling`: `screen_sharer_body`, `media_descriptions_body`, `Call::start_sharing/stop_sharing` (requestId continues from the offer, tag `<participantId>;ss_<N>`), `Endpoint::sharing` from the roster's `applicationsharing-video` stream; the offer's mid 11 carries `ssrc-group:FID`.
+- App (by a helper worker, reviewed): **Share** button in the call bar (enabled once in the call), permission check with an explanation and an "Open System Settings" link when denied, a "Share content" picker with Screens and Windows grids and thumbnails (loaded off the UI thread, our own windows filtered out), a red "You're sharing <title>" bar with **Stop sharing** (the bar button turns red too), and a red 4 px click-through outline window around the shared display or window (follows a window every 250 ms). Backend: `CallHandle::share`, `CallUpdate::Sharing/ShareError`; a capture that ends by itself sends the stop. Dev aid: `MSTEAMS_DEBUG_SHARE_PICKER=1` opens the picker alone (screenshot `target/tmp/m12-picker.png`, local only: it shows Boss's windows).
+- Probe: `probe call meetnow [secs] --share <display|title>` (shares from 3 s after acceptance, stops 5 s before leaving, logs our roster sharing state and share stats); `probe share-bench <display|title> [secs] [--bitrate bps]` (capture + encode + packetize, no network). The probe now leaves on SIGTERM as well as Ctrl-C, and **refuses to create a new Meet now** when `target/tmp/m11-meeting.json` is missing (`PROBE_CREATE_DEV_MEETING=1` to override).
+- `tools/share-test-window.swift`: the synthetic window for automated runs ("msteams share test"; static pattern, `--moving` scrolls text and moves a bar at 60 Hz, App Nap disabled).
+- 12 new unit tests (packetizer, AVCC split, adapter, keyframe throttle, fps ladder, motion cap, frame decisions, fit, row compare, share bodies, roster sharing, offer FID). `cargo test --workspace`: 137 pass; `cargo build -p msteams`: no new warnings.
+
+**Dev meeting:** `target/tmp/m11-meeting.json` was missing in every worktree; it was rebuilt read-only from `GET chatsvc /v1/threads/<id>` (the "msteams-rework dev meeting" thread, found in the conversation list): thread id and join URL. It has no meetingCode/passcode, so the join is sent without `meetingData` (not yet tried live).
+
+**Offline measurement** (release `probe share-bench`, 60 s, `top -stats cpu,mem,power` at 1 s; synthetic window 1920×1264 px encoded at 1640×1080, about a 16:10 Retina display's 1662×1080; Boss's video meeting was running on the same Mac, so WindowServer is noisy):
+
+| Content | probe CPU | probe energy (top POWER) | probe RAM | sent | replayd (SCK) | WindowServer |
+|---|---|---|---|---|---|---|
+| static | 2.5 % | 2.5 | 17 MB | 3.2 fps, 70 kbit/s | 2.0 % (+1.5) | 55 % |
+| moving | 4.2 % | 4.2 | 18 MB | 28 fps, 2.3 Mbit/s | 2.1 % (+1.6) | 55 % |
+| no capture (baseline) | – | – | – | – | 0.5 % | 46 % |
+
+**Live (4 probe runs in the dev meeting, alone, each under 2 min, each ended by our leave → 204 and `call/end` code 0; no new meeting, nobody invited):**
+- Runs 1–2: synthetic window (`--moving`), 30–40 s of sharing. **Verified:** `updateParticipantProperties` 202 and `updateMediaDescriptions` 200 (`code 0`); **the roster shows our endpoint sharing 0.04 s later** (an `applicationsharing-video` stream `sendonly`), and not sharing right after the stop. **The MP's RTCP receiver reports for our sharing SSRC arrive** (0 packets lost, RTT 11–22 ms). **TWCC feedback works:** the estimate climbs from 240 kbit/s to 2.8–4.5 Mbit/s within 6 s, so the target reaches the 2.4 Mbit/s ceiling at 30 fps on moving content. **No PLI storm:** 5 PLI/FIR at the start of each share (the MP asking for a keyframe as receivers attach), none after; 0 NACKs. No REMB was received (the MP relies on TWCC). The join without `meetingData` (the recovered dev meeting file) works. Run 1 counted 21 "encode errors": they were frames VideoToolbox's low-latency rate control dropped at the start (status 0, `FrameDropped`); now counted as `dropped` (17–30 per share, all in the first seconds).
+- **Known gap found:** after a share stops, str0m keeps padding at 50 kbit/s (about 145 small packets/s) until the call ends (it pads whenever BWE has an estimate and a sending media has TWCC; no per-media switch). Before the first share there is no padding. Needs a str0m change; documented in docs/calling.md §15.
+- Runs 3–4: **the real main display** (Boss allowed it for the measurement), a 5K M28U (5120×2880 backing) → 1920×1080. Optimized build (dev profile at opt-level 3, debug keychain), whole probe process (Trouter, HTTP/TLS, audio silence, SRTP, pacing included), `top` 1 s samples over 60 s of sharing:
+
+| Content (live, 5K display) | probe CPU | energy (top POWER) | RAM | sent | replayd (SCK) | WindowServer |
+|---|---|---|---|---|---|---|
+| Boss's screen as it was (light activity, ~15 changed frames/s) | 8.6 % | 8.9 | 23 MB | ~15 fps, ~360 kbit/s | 0.9 % | 10.5 % |
+| + moving test pattern window (60 Hz) | 9.3 % | 9.6 | 23 MB | 15–30 fps, ~1.2 Mbit/s avg | 1.4 % | 23.6 % (pattern drawing included) |
+
+  The live probe costs more than the offline bench (2.5–4.2 %): SRTP, the pacer and the padding, the call's own work (M10: 1.9 % for an audio-only call), and frame comparisons on a busier source. `powermetrics` (GPU / media engine power) was not run (needs sudo).
+- **Not verified:** the picture itself (no other participant; Boss's check A below), the app's Share round trip (button, picker → share, outline, red bar, Stop: it needs clicks in a call; Boss's check A.4). Not done: presence `Presenting` while sharing; system audio sharing; AV1; simulcast/layers; resolution changes with bandwidth (only fps and bitrate adapt); the shared window moving to another display (SCK follows it, the outline only follows its frame).
+
+### Deferred checks (Boss)
+**A. See the picture.** In the dev meeting (join URL in `~/Library/Application Support/msteams-rework/dev-meeting.json`, "msteams-rework dev meeting"): join from your phone (Teams app) or official Teams first, camera and mic off. Then in this repo:
+1. `swift tools/share-test-window.swift --moving &` (the test pattern window).
+2. `cargo run -p probe -- call meetnow 90 --share "msteams share test"`.
+3. Expect on the phone/Teams: "Sebastien is presenting" after about 5 s, the colour bars and scrolling numbered lines, a red bar moving left and right, and a mouse cursor if it is over the window. Text should be readable on a laptop; it stops about 5 s before the probe leaves.
+4. Or in the app: `cargo run -p msteams`, join the dev meeting, **Share** → pick a window → check the red outline around it and the red "You're sharing" bar → **Stop sharing**.
+
+**B. Official Teams vs us, same content (the M12 comparison; our rows are in the live table above, the official-Teams rows are missing).** Same Mac, nothing else heavy running, power adapter state the same for both runs, each run 60 s after a 10 s settle, alone in a meeting (or with your phone as viewer for both):
+1. Content: a Retina display showing the static pattern (`swift tools/share-test-window.swift --fullscreen`) for the idle run, and `--fullscreen --moving` for the moving run. Quit it with ⌘Q.
+2. Official Teams: start sharing that display (Share → Screen). In a terminal: `top -l 61 -s 1 -stats pid,command,cpu,mem,power | grep -E "Microsoft Teams|MSTeams|replayd|WindowServer"` and keep all Teams processes (main, helpers/renderer, "Microsoft Teams WebView"/GPU helper): sum CPU and POWER per sample, average over 60 s; RAM = sum of `mem` (or `footprint -p <pid>` for each). Also Activity Monitor → Energy → "12 hr Power" is too coarse; use the "Energy Impact" column averaged by eye over the minute.
+3. Us: `cargo build --release -p msteams` (or the probe: `cargo run --release -p probe -- call meetnow 90 --share display`), share the same display, same `top` command filtered on `msteams|probe|replayd|WindowServer`.
+4. Write both rows (CPU %, POWER, RAM, fps/bitrate if visible in the viewer's stats) into this table. Optional with sudo: `sudo powermetrics -i 1000 -n 60 --samplers tasks,gpu_power,ane_power` gives per-task energy and GPU/media-engine power for both.
+
+## 2026-11-04: M11 step 1: call audio both ways, the in-app call screen
+
+**Code:**
+- `crates/teams-media`:
+  - `opus`: a thin safe libopus wrapper (48 kHz mono, VoIP, 32 kbit/s, inband FEC; decode, FEC and PLC). Dep `opusic-sys` without its cmake build, linked statically against Homebrew's `libopus.a` (`.cargo/config.toml`; needs `brew install opus`).
+  - `jitter`: pure jitter buffer (3-packet prime, in order, FEC from the next packet, PLC, silence and re-prime after 5 misses, cap 15).
+  - `audio`: device lists (`input_devices`/`output_devices`, cpal 0.18, ids persisted as cpal `DeviceId` strings), `Source` (mic, tone, silence) and `Sink` (speaker, discard), a streaming linear resampler, and `Pipeline` (codec, jitter buffer, device queues, talking detection, stats). Devices run at their own rate; we never change it.
+  - `Media::start` takes an `AudioConfig`; the media thread encodes our frame and plays out 20 ms each tick. New events `Speaking(bool)` and `AudioError`; `Running::set_muted`.
+- `teams-core::calling::merge_roster` (rosterUpdate is a delta).
+- `probe call echo|meetnow [secs] [--tone|--audio]` (tone: synthetic out, bot decoded, nothing played; audio: mic and speaker, for Boss only), compact media stats with dBFS levels, `probe audio-devices` (lists devices, plays 1 s of silence on the default speaker). `probe call meetnow` now creates the dev Meet now once (`target/tmp/m11-meeting.json`) and rejoins it on later runs.
+- App: `Backend::start_call` (calling Trouter, join or echo test, media on acceptance, mute, keepalive; always leaves and unregisters), `app/src/call.rs` (dark stage: title, timer, tiles with our talking ring, participants panel, Mute/Unmute, red Leave, back arrow with a purple "Return to call" bar). Settings → Devices: Microphone and Speaker dropdowns (saved in settings, `None` = system default), "Make a test call". Calendar: in-app **Join** only for the dev meeting (`MSTEAMS_DEV_MEETING=<json>`); every other meeting keeps "Join (browser)". Leave runs on Leave, window close and quit (blocking, at most 3 s) and on SIGTERM/SIGINT. `NSMicrophoneUsageDescription` in the bundle's Info.plist. Dev aids: `MSTEAMS_DEBUG_OPEN=call:echo|call:dev` (auto-leave after 60 s), `MSTEAMS_DEBUG_CALL_AUDIO=tone`.
+- 10 new unit tests (Opus round trip with PLC/FEC, jitter ordering/FEC/late/DTX/overflow, resampler, tone + mute, decode order, roster merge).
+
+**Live (Boss's tenant; alone or with the echo bot; nobody called or invited; every call under 1 min; no mic audio captured):**
+- 2 probe echo calls with `--tone`: our -23 dBFS tone comes back from the bot at **-23 dBFS**, 1391–1406 packets decoded, 0 FEC, 10 PLC. CPU (opt-level 3 dev build, whole probe): **6.4 % of one core**, 24 MB.
+- **The echo test call creates no chat** (conversation list compared before and after); Boss's 2023 1:1 with the echo bot only moves up.
+- **Exactly one new Meet now** ("msteams-rework dev meeting", info in `target/tmp/m11-meeting.json`), then rejoined 3 times (probe once, app twice).
+- App, private instance: echo call (screen, roster with the bot, timer, talking ring), Mute by real click (200, roster muted), Leave by real click (204), dev meeting join (alone in the roster), SIGTERM → "call: left" → exit, 60 s auto-leave. Screenshots in `target/tmp/m11/`.
+- **My mistake:** one app run in the dev meeting was killed by my screenshot script at 18 s, before its scripted Leave. That leg ended without a leave; the server drops it once media stops. This is why SIGTERM now leaves first.
+- **Not verified:** the mic and speaker path by ear (Boss, below); the window-close and quit hooks (same blocking leave as the auto-leave, but not triggered: the app has no quit shortcut to inject, and quitting by app id would hit Boss's instance); whether a Meet now shows in Calendar (if not, the Calendar Join only appears for a dev meeting that is a calendar event); the speaker underrun behaviour on Bluetooth devices.
+- **Not done:** echo cancellation (Voice Processing IO): use headphones. Planned approach in `docs/calling.md` §14.
+- Side effect: a release probe build was briefly waiting on a keychain prompt (release uses the real keychain item); I killed it, so only debug-keychain builds were used after that.
+- **Tests:** `cargo test --workspace` passes (126, 12 in teams-media); `cargo build -p msteams` has no new warnings.
+
+### Deferred checks (Boss, by ear, with headphones)
+1. `cargo run -p probe -- call echo 40 --audio` (terminal needs microphone access). Expect the bot's English prompt in your default output, then say something after the beep; about 10 s later you hear yourself. The stats line shows `mic peak` around -30…-10 dBFS while you talk. It hangs up after 40 s (Ctrl-C also leaves).
+2. App: `cargo run -p msteams`, Settings → Devices: pick your headset in Microphone and Speaker, then **Make a test call**. Expect the dark call screen, "Test call bot" joining, the timer, the prompt in the headset, your tile's purple ring while you speak, and your voice played back.
+3. In that call: **Mute** (ring stays off, mic-off icon on your tile; the bot plays back silence), **Unmute**, then **Leave** (the screen closes).
+4. Start another test call and close the window with the red button while in the call: the window should close within about 3 s. Check in official Teams that no test call is still shown as active.
+5. Same with Quit from the Dock menu.
+6. Optional, dev meeting: `cargo run -p msteams`, then `MSTEAMS_DEBUG_OPEN=call:dev` (or Calendar Join if it shows there). You are alone in it; Leave.
+
+---
+
+## 2026-11-04: M10 step 1: media connects to the MP, we are in the roster
+
+**Code:**
+- `crates/teams-media` (new crate). Deps: `str0m` 0.25 (default features off, `aws-lc-rs` backend, already in the lockfile through rustls), `rand`, `log`.
+  - `msdp::parse_answer`: the MP's MS-SDP answer → ICE ufrag/pwd, fingerprint, setup, ice-lite, standard candidates (`tcp-pass` → `tcp … tcptype passive`, `MTURNID` dropped), and per m-line the mid, kind, direction, label, `x-source-streamid`, `x-ssrc-range` and PTs, matched by codec name.
+  - `Media`: owns the host-candidate UDP socket and a str0m `Rtc` (RTP mode, the offer's extension ids). `local()` gives the offer its ICE credentials and fingerprint. `start(answer)` applies the answer through the Direct API (ICE controlling, DTLS client because the MP is `passive`, audio mid 0 tx/rx streams) and runs the canonical str0m loop on a `media` thread: Opus silence every 20 ms once connected, events (ICE state, connected + DTLS version, stats every 5 s) through a callback.
+- `calling::OfferParams` gained `audio_ssrc` (the offer's mid 0 `x-ssrc-range`, which the media stack sends with).
+- `probe call`: the offer is built from `Media::local()`; media starts on `call/acceptance`; the echo bot's `/add` now runs in the background (it only returns once our media is up); leave, then stop media and print its counters.
+- 3 new unit tests (the capture-d answer, trimmed and redacted: credentials, PTs by name, ranges, stream ids, candidates accepted by str0m; invalid answers; candidate conversion), plus an SSRC check in the offer test.
+
+**Live (4 runs, Boss's tenant, alone, each under 1 min, each ended by our leave → 204 and `call/end`):** 2 Meet now (30 s), 2 echo test calls (40 s, 30 s).
+- **Verified:** ICE Checking → Completed in 40–70 ms from our LAN host candidate (192.168.x, home NAT) to the MP's public relay address on UDP 3478 or 3480. DTLS 1.2 completes 100–220 ms after `call/acceptance`. That works with dimpl, so the MP's certificate is ECDSA and we stay on `aws-lc-rs`. **Our endpoint appears in `rosterUpdate` `in call`** 0.1–1.5 s later, and mute/unmute show in the roster. Root evt 115 arrived in 3 of 4 runs, evt 116 after leave.
+- **Echo test call:** the bot joins the roster and its audio comes back on SSRC 1000 / PT 111: 1413 RTP packets (88.7 KB) in 40 s, 1147 (79.7 KB) in 30 s. Received only, not decoded or played. With media started on acceptance, the bot's `/add` took 1.33 s instead of 8.5 s.
+- **CPU:** release probe, Meet now 30 s: 0.80 s CPU over 41.8 s = 1.9 % of one core, 25 MB RSS (whole process). Debug, echo with incoming audio: 4.4 %, 31 MB.
+- **Not as expected:** `POST getAllParticipants` still returns `{"participants":[]}` while we are in the roster, so the roster must come from `rosterUpdate`.
+- **Not done:** TURN (TRAP) and ICE-TCP fallback (UDP worked every time, so they were never needed); the data channel and MCP `syn` (not needed for the roster); video receive streams; real audio. The app is unchanged.
+- Side effect: two more "msteams-rework probe" Meet now chats in Boss's chat list (nothing posted, nobody invited).
+- **Tests:** `cargo test --workspace` passes (116, of which 3 in teams-media), `cargo build -p msteams` has no new warnings.
+
+---
+
+## 2026-11-04: M9 signaling: Meet now and the echo test call, live, no media
+
+**Recon (offline):** Boss's `captures/startup-netlog.json` was parsed with throwaway Python in the session scratchpad (nothing copied into the repo, tokens and ids redacted). It answers the two M8 leftovers: the calling Trouter registration (`ua:"SkypeSpaces"` socket, registrar `appId:"SkypeSpacesWeb"`, `templateKey:"SkypeSpacesWeb_2.6"`, `context:""`, TTL 3600) and TRAP (`GET https://teams.cloud.microsoft/trap/tokens`, `X-Skypetoken` + `api-version: 2`, `expires: 604800` = 7 days; URL from ECS `MDN_TRAP`). `docs/calling.md` §2, §4, §7, §10 updated.
+
+**Code:**
+- `trouter`: a `Client` profile (ua, appId, templateKey, reply builder); `run` keeps the chat profile, `run_as` runs another. Request bodies flagged `X-Microsoft-Skype-Content-Encoding: gzip` are inflated (base64 → gzip, zlib fallback), headers matched case-insensitively. `unregister` (`DELETE registrar/<epid>`).
+- `calling` (new): `TROUTER` profile whose reply acknowledges `call/acceptance` in the Trouter reply body; builders for MT Meet now, the meeting epconv body, the join/test-call body (`callInvitation` + offer), the echo-bot `/add`, `updateEndpointState` (mute), leave and keepalive; parsers for Meet now, conversation, `call/acceptance`, roster, root `evt` pushes and callback paths; a `Call` that routes callbacks and holds the links; the MS-SDP offer in the web client's 13-line shape (Opus/G.711/G.722 + H.264 only, one host candidate on a real UDP socket, DTLS fingerprint of an `rcgen` self-signed cert). New deps: `flate2`, `rcgen` (ring).
+- `probe call meetnow|echo [secs]` (default 30, max 120): logs the sequence with timings; mute, unmute and one keepalive after acceptance; keeps the broker long-poll; always leaves (error, Ctrl-C, timeout) and unregisters the calling socket.
+- 13 new unit tests (capture-shaped, redacted payloads): callback links/paths, the acceptance ack reply, Meet now parse, epconv/join/test-call/add/mute/leave bodies, conversation/acceptance/roster/root-event parsers, `Call` routing, offer shape, fingerprint, gzip bodies.
+
+**Live (5 runs, Boss's tenant, alone, each under 2 min 10 s, each ended by our leave → 204 and `call/end`):** 1 echo test call (20 s) and 4 Meet now (30, 120, 25, 20 s).
+- **Verified:** calling socket connect + registration; MT create → epconv 201 → join 200; `conversationUpdate` ×4 and `call/acceptance` with the MP's SDP answer (setup:passive, no ice-lite, relay candidates on 3478) arrive on our calling socket, ~0.8 s after the join; our acknowledgement in the Trouter reply is accepted; `updateEndpointState` (post-join, mute, unmute) 200; `callLeg` keepalive 200; leave 204; the echo bot `/add` 202 (after ~8.8 s); broker long-poll 202 with no message.
+- **What the MP does without ICE:** nothing; 0 packets to our host candidate, and the call stayed up for the whole 120 s run (no drop observed within 2 minutes).
+- **Not met: the roster.** No `rosterUpdate`, no evt 115, and `POST getAllParticipants` returns `{"participants":[]}`. In capture d the roster came ~1 s after acceptance, once ICE+DTLS connected, so roster presence needs media. The coordinator chose to move this check to M10 (plan.md). The cc `participantLegs` GET needs a SEAL token (401).
+- **Only unit-tested:** `rosterUpdate`, root `evt` and `conversationEnd` parsing (never received live); incoming calls on the calling registration.
+- Side effect: four "msteams-rework probe" Meet now meeting chats now exist in Boss's chat list (nothing was posted in them; nobody was invited).
+- **Not changed:** the app (Calendar Join still opens the browser).
+- **Tests:** `cargo test --workspace` passes (113, of which 75 in teams-core), `cargo build -p msteams` has no new warnings.
+
+---
+
+## 2026-11-04: M8 part 2, call captures analysed (research and docs only, no app code)
+
+Boss's web-client captures `call-a-meetnow.har`, `call-b-testcall.har`, `call-c-screenshare.har` and capture d (plus the `call-*-webrtc.txt` dumps) were parsed offline with throwaway Python scripts in the session scratchpad. Nothing was replayed or called. `docs/calling.md` is updated (§3–§7 confirmed or corrected inline, new §5d–5f, "Our offer on the wire", §10 statuses and a "Next capture" recipe), with short notes in `docs/protocol.md` and `plan.md`.
+
+- **Confirmed:**
+  - epconv, conv, cc and broker all accept `X-Skypetoken` (no 401). The exact `X-Microsoft-Skype-Client`, `endpointCapabilities 73463`, `clientEndpointCapabilities 114259690` and `endpointMetadata {holographicCapabilities:3}` are known.
+  - Callback URLs are `<surl>callAgent/<session>/<8hex>/…` on a normal `/v4/f/` surl.
+  - Screenshare is reinviteless (`updateParticipantProperties` + `updateMediaDescriptions` mid 11 `sendonly`, tag `<participantId>;ss_N`). The camera works the same way on mid 1, plus `applyChannelParameters`.
+  - Mute, raise/lower hand, reactions and leave bodies are known. There is one host candidate and no trickle.
+- **Corrected:**
+  - Meet now = MT `privateMeeting/schedulingService/create`, then epconv **without** `callInvitation`, then a join POST with the SDP to `conversationController`. The test call = epconv with SDP, then `/add` the `28:` echo bot.
+  - There is no `applicationType`. The SDP has `b=CT:4000`, `RTP/SAVP` on video, no Opus `usedtx`, `SATINFB` offered first and AV1 offered. The offer has 13 m-lines: audio, 6 send/recv video, 4 recv-only video, sharing, x-data.
+- **Broker `subscribe`** is a 20 s long-poll that only ever returned an empty `message`. It is not the callback channel.
+- **Capture d** (`call-d-netlog.json` with raw bytes, `call-d-rtcstats_dump.txt`, sent by the coordinator mid-task): the Trouter websocket frames were decoded from the TLS plaintext.
+  - Calling uses its **own** Trouter socket (`go-eu…/v4/c?…&dom=teams.cloud.microsoft`).
+  - The SDP answer and the cc links arrive in `call/acceptance` (gzip body). There is no `mediaAnswer` callback. The ack is the Trouter reply body, and `callKeepAliveInterval` is 2700 s.
+  - The roster, `conversationUpdate`, `receiveMessage`, `call/end` and root `evt` 115/116 shapes are documented.
+  - **The MP answer:** no ICE-lite; relay candidates on UDP 3480 / tcp-pass 3478 with `MTURNID`; `setup:passive` (we are the DTLS client); its own PTs (H.264 107 `42C01E` up to 720p30 at 2 Mbit/s, AV1 116 on sharing); `x-source-streamid` = roster `sourceId`.
+  - TURN hosts are `gateway-eu.az.relay.teams.cloud.microsoft` (3478 UDP, 443 TCP/TLS). One `setRemoteDescription` per call (sharing is reinviteless).
+- **Still open:** the calling registrar values and the TRAP URL (one startup netlog, no call needed), and the MCP data-channel schemas (need our own media).
+- **Safety:** offline only. No calling endpoint was contacted, no Trouter was opened and nothing from the captures was copied into the repo (ids, names, tokens redacted in the docs).
+- **Tests:** no Rust code changed, so `cargo test` / `cargo build` were not re-run.
+
+## 2026-11-03: Calls app, call history (no media)
+
+A **Calls** rail item (phone icon, after Calendar like Teams' rail) opens a full-width History page, read from the `48:calllogs` pseudo-conversation (format in `docs/protocol.md`, "Call history"). Read-only: no calls are placed and the history and its horizon are never written.
+
+- `teams-core::calls`: `CallLog::from_message` parses `properties.call-log` into direction, outcome (answered/missed/declined), kind (1:1, group, meeting, phone), the other people (bots and call park left out), the chat thread, start time and duration. `is_missed` = incoming and not answered (declined counts, like a missed call). `teams-core` now depends on `chrono` (std only) for the RFC 3339 times.
+- `app/src/calls.rs` (`CallsView`, made at sign-in for the badge): filter chips All / Missed / Incoming / Outgoing; rows with avatar, name (missed in red), a direction icon with "Incoming" / "Outgoing" / "Missed" / "Declined" and the kind, duration, and time ("14:05", "Yesterday 14:05", weekday, then the date). Names missing from the log come from cached profiles, then one middle-tier lookup (`Backend::names`). On hover: **Chat** (the 1:1 through the existing open-chat path, or the group/meeting chat by `threadId`) and a disabled **Call** with the tooltip "Calling arrives with M9"; the header has the same disabled Call button. Pushes on `48:calllogs` refresh the page.
+- **Missed-calls badge:** the payload supports it. Missed calls newer than the call history's `consumptionhorizon` (or our own saved "seen" id, kv `calls_seen`, whichever is newer) are counted on the rail. Opening the Calls tab clears it locally only, since we don't write the horizon; official Teams opening its history clears it too (on the next sign-in or tab load).
+- Dev aid: `MSTEAMS_DEBUG_OPEN=tab:calls`.
+- Tests: `incoming_one_on_one_answered`, `multi_party_with_one_other_person_is_one_on_one`, `group_and_meeting_calls`, `missed_and_declined_count_as_missed_only_when_incoming`, `horizon_and_durations` (redacted real payloads), `when_is_relative_to_now`. All 50 live entries were also parsed in a throwaway test (43 one-to-one, 7 group, 3 of them missed or declined). 100 tests pass; `cargo build -p msteams` adds no warnings.
+- **Click-tested** (private instance, `MSTEAMS_DEBUG_CLICKS`; screenshots in `target/tmp/calls/` of the calls worktree): the page in light and dark, the Missed chip (3 red rows), hover actions on a row, the Call tooltip, and Chat on a 1:1 row opening the Dorian Scholz chat.
+- **Not verified:** the badge on screen (no missed call is newer than the live horizon, and we can't make one without placing a call; the count is unit-tested), Chat on a group-call row (opens `threadId`, same `OpenConversation` path as the calendar), a phone (PSTN) or meeting entry (none in the history; kinds inferred from `4:` MRIs and `19:meeting_` threads), and live pushes on `48:calllogs`.
+
+## 2026-11-03: M8 call recon, static (research only, no app code)
+
+New `docs/calling.md` with endpoints, sequences, payload shapes, MS-SDP, open questions and a **capture checklist for Boss** (§11: Meet now alone, test call, screenshare alone).
+
+- **HARs:** no calling traffic in any of the four. The only calling-related loads are the `calls-main-app` / `calling-app` UI bundles; there is no `epconv`/`cc`/flightproxy/TRAP request and no calling Trouter registration.
+- **Live (read-only):**
+  - `probe gtms calling` lists the `calling_*` hosts (flightproxy `epconv`, `emea.cc.skype.com`, `kd`, `udp://…:3478`, registrar, Trouter).
+  - `GET 48:calllogs/messages` works. Each record is a JSON string in `properties["call-log"]`; documented in `docs/protocol.md`.
+- **Web calling stack, static reverse engineering:**
+  - Fetched by chunk id from the live `runtime-<hash>.js`: `calling-pluginless` (3.2 MB), `cmd-trouter`, `services-calling-service-adapters` and the waimea session. Everything is under gitignored `target/tmp/callrecon/`, with notes in `notes-*.md`.
+  - **Signaling:** NGC. POST to `calling_conversationServiceUrl`, then server-returned links. Callbacks are Trouter URLs `<surl>callAgent/<session>/<causeId>/call|conversation/...`. Incoming 1:1 calls arrive as eventId 107 (`gp`/`cp` payload) → attach → acceptance.
+  - **Media:** standard WebRTC rewritten to MS-SDP (`RTP/SAVP` labels, `x-ssrc-range`, `m=x-data`); no trickle; standard TURN with TRAP credentials; DTLS-SRTP; H.264 42C02A send and Opus `usedtx`; screenshare is an extra `m=video` labelled `applicationsharing-video`.
+  - **Data channel:** an MCP control channel.
+- **Rust media stack recommendation:** str0m 0.25 (sans-IO) plus `turn-client-proto`/`-rustls` for TURN; webrtc-rs `rtc` 0.21 is plan B. Main risks: no RSA in dimpl (fallback: the openssl feature), and we must write our own TURN TCP/TLS and the MS-SDP translator.
+- **Not verified:** all signaling and media shapes are static-only. Every **[capture]** item in `docs/calling.md` is open, mainly:
+  - the calling Trouter registration values
+  - the token type epconv accepts
+  - the `X-Microsoft-Skype-Client` value
+  - the TRAP URL
+  - the real wire SDP (ours and the media processor's).
+- **Safety:** no call or meeting was started, nothing was POSTed to a calling endpoint, and no new Trouter registration was made.
+- **Tests:** no Rust code changed, so `cargo test` / `cargo build` were not re-run.
+
+## 2026-11-02: Image viewer and image actions like Teams (Boss request)
+
+Reference: `target/tmp/specs/shots/teams-ref-3.png` (viewer) and `teams-ref-4.png` (hover actions) in the dev workspace. One commit per item:
+
+1. **Viewer.** Header bar with ←, sender, file name, time and **Show message** (closes the viewer and jumps to the message), zoom out/in (×1.25, 25–400 %, scrollable when larger than the pane), and download. ‹ › and Left/Right go through the conversation's images, with no wrap-around; there's a thumbnail strip at the bottom; Esc or ← closes the viewer and gives the composer focus back. Right-click on the image: **Copy image** (the original PNG/JPEG on the macOS clipboard through gpui's `ClipboardItem::new_image`) and **Download** (to `~/Downloads` under the file's name, `name (1).png`… if taken; a "Saved to …" notice). A click beside the image no longer closes the viewer (Teams doesn't either). `ImagePreview` now carries the file name.
+2. **Hover actions on inline images.** A Share icon and "…" at the image's top-right. The menu has Open in browser, Download, Share, Copy link and Favorite. Open in browser and Copy link use the file's OneDrive sharing link (`fileInfo.shareUrl`, else `objectUrl`). **Share and Favorite are disabled** (tooltip "Needs a capture"): the HARs have neither a message/file forward nor a file favorite (see `docs/protocol.md`).
+
+- Dev aid `MSTEAMS_DEBUG_CLICKS` (real gpui input events, see How to run): no Accessibility permission was available for Orca Computer Use, and this drives the real handlers.
+- Tests: `downloads_never_overwrite`, `viewer_steps_without_wrapping`, `image_file_url_without_share_link_is_the_file`, plus the share link in `image_attachments_are_previews`. 94 tests pass after rebasing on dev (with the emoji work); `cargo build -p msteams` adds no warnings.
+- **Click-tested** (private instance, the Dorian Scholz chat, `MSTEAMS_DEBUG_CLICKS`; screenshots `target/tmp/specs/shots/images-*.png` in the dev workspace):
+  - Opening the viewer from a thumbnail; Right ×2 to the last image (› hidden); zoom in; viewer download twice (`… .png`, then `… (1).png`, both 746 KB PNGs, then deleted).
+  - Right-click → menu → Copy image (the clipboard held a 949 KB PNG; Boss's clipboard text was restored afterwards).
+  - Show message; Esc.
+  - Hovering shows the overlay; "…" opens the menu; Copy link (copied the `:i:/g/` link); Download from the menu (notice shown, file deleted after).
+- **Only built:** Open in browser (it calls `cx.open_url` with the same URL as Copy link), zoom out, clicking strip thumbnails, the ‹ button (the › and Left/Right paths were tested), and the Share/Favorite tooltips.
+- Known: when an image is the first thing in a message, the message hover bar (reactions) overlaps the top of the image overlay; that bar is being reworked separately.
+
+## 2026-11-02: Teams hover bar, emoji picker for reactions and compose (Boss request, items 3–5)
+
+Reference: `target/tmp/specs/shots/teams-ref-1.png` (hover bar) and `teams-ref-2.png` (picker), in the dev workspace. One commit per item:
+
+4. **Emoji picker** (`app/src/emoji_picker.rs`, data in `teams-core::emoji`). A popover with "Find something fun" search (every word must start a word of the CLDR name or keywords, name hits first; Enter picks the first hit), Recent (kv `recent_emoji`, newest first, max 30), and Teams' 9 category tabs along the bottom. The table (`crates/teams-core/src/emoji_data.tsv`, 1555 emoji, generated by `tools/gen_emoji.py`) has Teams' reaction key for each emoji. The keys come from Teams' own emoticon catalog, a public CDN JSON found through the desktop client's cache (documented in `docs/protocol.md`, "Emoji picker catalog"); names and keywords come from Unicode emoji-test.txt and CLDR (Unicode License V3, in the file header). Only emoji Teams offers are listed (no flags), so every key we send is one official Teams draws. `chat::reaction_emoji` now checks this catalog first. That fixed 9 wrong guesses in `NAMED_EMOJI` (e.g. `angry` is 😠, `cat` is 🐈) and decodes keys such as `angel`.
+3. **Hover bar** like Teams: 👍 ❤️ 😆 🤔 👀 (`like`, `heart`, `laugh`, `think`, `1f440_eyes`, the exact set the HARs load), "More reactions" (opens the picker; the pick is sent as a reaction), a separator, Quote (99, the existing quote/reply), and "…" (the right-click menu, now shared). It floats at the message's top-right in the Teams and Bubbles layouts and in channel cards (card messages now span the card width so the bar sits at the card's corner). The bar stays up while its picker or menu is open. Dev aid: `MSTEAMS_DEBUG_EMOJI=bar|react[:query]|compose[:query]`.
+5. **Composer**: a smiley button next to the hint opens the same picker; the pick goes in at the cursor and updates Recent.
+
+- Verified:
+  - Live in `48:notes` (via `probe act`, the same `set_reaction` the app uses): `angel`, `1f440_eyes` and `think` were accepted, read back, and drawn as 😇 👀 🤔 by our pills. All three were then removed (users list empty).
+  - Private-instance screenshots, in `target/tmp/emoji/` of the feat-emoji worktree: the bar (Teams dark, Bubbles light, channel card light and dark), the picker (Smilies tab dark, "heart" search light), and the composer picker ("cat" search dark, Smilies light).
+- Not verified (no pointer control from here; the screenshots use the debug aid):
+  - Real mouse hover and clicks on the bar.
+  - Esc and click-outside closing the picker (both handled by gpui-component's Popover).
+  - Whether Esc in the composer picker also cancels a reply or edit in progress.
+  - Official Teams showing a reaction picked here (the keys are Teams' own, so it should).
+- Tests: `table_loads_with_teams_keys`, `reaction_keys_round_trip` (every picker key decodes back to its emoji), `search_by_name_and_keywords`, `recent_is_newest_first_unique_and_capped`. 91 tests pass; `cargo build -p msteams` adds no warnings.
+
+## 2026-11-02: Chats look like Teams (inline screenshots, emoji keys, left-aligned layout)
+
+Boss compared the Dorian Scholz chat with official Teams (`target/tmp/specs/shots/teams-official-dorian.png` vs `ours-dorian.png` in the dev workspace). Three fixes, one commit each:
+
+1. **Image attachments inline.** Pasted screenshots are OneDrive files in `properties.files`, shown by us as 📎 links. They carry `filePreview.previewUrl`, an AMS `views/imgo` URL (a ~42 KB downscaled JPEG); the web client draws thumbnails from it (`teams3.har`), and our skype-token AMS fetch gets it (checked live, read-only). `richtext::attachments` now classifies files (image type + AMS preview → `ImagePreview`, else a link). The conversation shows a wrapping row of thumbnails (fit 360×240, never upscaled); a click opens `views/imgpsh_fullsize` (the original) over the conversation, and another click closes it. Documented in `docs/protocol.md` ("Image file attachments").
+2. **Emoji keys.** `launch` showed as text. `chat::reaction_emoji` now has a table of Teams' named keys (about 95, from inline emoji `alt`s and reaction keys in the HARs and Boss's cached chats; all of them map), handles `-toneN` skin tones, and turns custom org emoji (`name;{ams id}`) and unknown keys into `:name:`, never a bare key. Inline emoji without `alt` fall back to their `itemid`. Used by reactions, Activity and the chat list.
+3. **Teams layout (default).** Chats: every message on the left with a 32 px avatar, bold name + time per group, 15 px text without a bubble, a 3 px accent bar on our messages, a hover background, bigger reaction pills (count only above 1) followed by a "+" add-reaction button that opens the quick reactions inline. "Seen" sits at the right under our newest message. Settings → Appearance → **Message layout: Teams / Bubbles** keeps the old style (stored in settings, applied as a gpui global; `MSTEAMS_DEBUG_LAYOUT=teams|bubbles` overrides it for screenshots). Channel cards are unchanged.
+
+- Tests: `image_attachments_are_previews`, `emoji_without_alt_uses_its_key`, `thumbnails_fit_without_upscaling`, and more cases in `reaction_keys_to_emoji`. 87 tests pass; `cargo build -p msteams` adds no warnings.
+- Verified (private-instance screenshots in the dev workspace, `target/tmp/specs/shots/convparity-*.png`): the Dorian chat in Teams layout light and dark (inline screenshots, 🚀 and 👍 pills, accent bar, Seen), in Bubbles (light), the Settings page with the new option, and CI/CD Infrastructure › AWS Alarms (cards and the jump marks unchanged).
+- Not verified by click: opening and closing the full-size viewer, the add-reaction button and its picker, switching the layout in Settings, the hover toolbar and right-click menu in the new layout (code paths unchanged).
+- Some emoji names are best guesses where no `alt` was seen (e.g. `follow` 👉, `stone` 🗿, `holidayspirit` 🎄); custom org emoji show as `:name:` rather than their AMS image.
+
+## 2026-11-02: Light theme separates the window areas, like Teams (Boss request)
+
+- Bug: in light mode the top bar, rail and chat list were all `#ebebeb`, the conversation was `#f5f5f5`, and the default divider (`#e5e5e5`) was barely visible against them, so the areas blended together.
+- The new `Palette::list_pane` gives the Chat/Activity list its own surface: `#f5f5f5` in light, and `#141414` in dark (same as before). The rail and top bar stay `#ebebeb`, the conversation body (`chat_bg`) is now `#fafafa` under its white header, and the light `theme.border` is `#e0e0e0`, so the existing 1px dividers between panes and under the headers show. The dark palette is unchanged.
+- Verified: private-instance screenshots in light (chat with an open conversation, Activity, calendar, settings) and dark (chat, unchanged), in `target/tmp/lightsep/` (gitignored). `cargo test --workspace` and `cargo build -p msteams` are clean. Not checked: the search results page (it uses the same pane chrome).
 
 ## 2026-11-02: Search-term marks readable in dark theme
 

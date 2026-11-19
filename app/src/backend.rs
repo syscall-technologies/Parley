@@ -12,7 +12,10 @@ use teams_core::chat::{self, Message};
 use teams_core::csa::Sidebar;
 use teams_core::presence::{self, Availability, PresenceBatch};
 use teams_core::trouter::{self, Event};
-use teams_core::{Session, ams};
+use teams_core::session::SignOut;
+use teams_core::{Session, ams, calling};
+use teams_media::audio::AudioConfig;
+use teams_media::share::Quality;
 use teams_store::{Store, sync};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -24,7 +27,9 @@ pub type Result<T> = std::result::Result<T, String>;
 pub const VISIBLE_MESSAGES: u32 = 200;
 
 pub struct Backend {
-    rt: Runtime,
+    /// Taken at sign-out, which stops every task (sync, Trouter, presence, downloads).
+    rt: Mutex<Option<Runtime>>,
+    handle: tokio::runtime::Handle,
     session: Arc<Session>,
     store: Arc<Mutex<Store>>,
     /// Our user's object id (without the `8:orgid:` prefix).
@@ -37,6 +42,8 @@ pub struct Backend {
     surl: Arc<Mutex<Option<String>>>,
     images: Arc<ImageCache>,
     avatars: Arc<AvatarCache>,
+    /// The running call's commands, for leaving on SIGTERM/SIGINT.
+    active_call: Arc<Mutex<Option<mpsc::UnboundedSender<CallCmd>>>>,
 }
 
 /// A change to the chat list sections (CSA conversation folders).
@@ -146,7 +153,8 @@ impl Backend {
         let avatars = Arc::new(AvatarCache::new(session.clone(), rt.handle().clone(), image_ready.clone(), me.clone()));
         let images = Arc::new(ImageCache::new(session.clone(), rt.handle().clone(), image_ready));
         Ok(Arc::new(Self {
-            rt,
+            handle: rt.handle().clone(),
+            rt: Mutex::new(Some(rt)),
             session,
             store: Arc::new(Mutex::new(store)),
             me,
@@ -156,6 +164,7 @@ impl Backend {
             surl: Arc::default(),
             images,
             avatars,
+            active_call: Arc::default(),
         }))
     }
 
@@ -164,7 +173,7 @@ impl Backend {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        self.rt.spawn(f)
+        self.handle.spawn(f)
     }
 
     /// Sends a draft, then syncs the conversation so the new message is cached
@@ -182,6 +191,11 @@ impl Backend {
                     html = html.replacen(&needle, &chat::mention_html(out.mentions.len(), name), 1);
                     out.mentions.push(chat::Mention { mri: mri.clone(), display_name: name.clone(), mention_type: "person".into() });
                 }
+            }
+            // Dev aid for private instances: log what would be posted, post (and upload) nothing.
+            if std::env::var_os("PARLEY_DEBUG_SEND_DRY").is_some() {
+                log::info!("send (dry run) to {conv}: {html} ({} images)", draft.images.len());
+                return Ok(());
             }
             for img in draft.images {
                 let (w, h) = display_size(img.width, img.height);
@@ -278,6 +292,58 @@ impl Backend {
         })
     }
 
+    /// Newest call log seen (saved), for the first draw of the missed-calls badge.
+    pub fn cached_calls_seen(&self) -> i64 {
+        calls_seen(&self.store.lock().unwrap())
+    }
+
+    /// Newest call log seen: Teams' `consumptionhorizon` on `48:calllogs` or ours, whichever
+    /// is newer. Read-only: we never write the call history's horizon.
+    pub fn calls_seen(&self) -> JoinHandle<i64> {
+        let (session, store) = (self.session.clone(), self.store.clone());
+        self.spawn(async move {
+            match chat::conversation_properties(&session, teams_core::calls::CALL_LOGS).await {
+                Ok(props) => {
+                    if let Some(id) = teams_core::calls::horizon_id(&props) {
+                        save_calls_seen(&store.lock().unwrap(), id);
+                    }
+                }
+                Err(e) => log::warn!("call log horizon: {e}"),
+            }
+            calls_seen(&store.lock().unwrap())
+        })
+    }
+
+    /// Opening the Calls tab clears the badge here only.
+    pub fn mark_calls_seen(&self, id: i64) {
+        save_calls_seen(&self.store.lock().unwrap(), id);
+    }
+
+    /// Display names by MRI: cached profiles, then one middle-tier lookup for the rest.
+    pub fn names(&self, mris: Vec<String>) -> JoinHandle<Result<HashMap<String, String>>> {
+        let (session, store) = (self.session.clone(), self.store.clone());
+        self.spawn(async move {
+            let mut names = HashMap::new();
+            let mut missing = Vec::new();
+            for mri in mris {
+                match store.lock().unwrap().profile(&mri).ok().flatten().and_then(|p| p.display_name) {
+                    Some(name) => {
+                        names.insert(mri, name);
+                    }
+                    None => missing.push(mri),
+                }
+            }
+            // Only people: phone numbers (`4:`) have no profile.
+            missing.retain(|m| m.starts_with("8:"));
+            if !missing.is_empty() {
+                let fetched = teams_core::mt::fetch_short_profiles(&session, &missing).await.map_err(|e| e.to_string())?;
+                store.lock().unwrap().upsert_profiles(&fetched, sync::now_ms()).map_err(|e| e.to_string())?;
+                names.extend(fetched.into_iter().filter_map(|p| Some((p.mri, p.display_name?))));
+            }
+            Ok(names)
+        })
+    }
+
     /// Fire-and-forget read receipt up to `message`.
     pub fn mark_read(&self, message: Message) {
         let session = self.session.clone();
@@ -292,6 +358,36 @@ impl Backend {
     pub fn read_horizons(&self, conv: String) -> JoinHandle<Result<Vec<chat::Horizon>>> {
         let session = self.session.clone();
         self.spawn(async move { chat::consumption_horizons(&session, &conv).await.map_err(|e| e.to_string()) })
+    }
+
+    /// Downloads an image attachment's original (AMS `imgpsh_fullsize`), e.g. for the clipboard.
+    pub fn fetch_image(&self, url: String) -> JoinHandle<Result<Image>> {
+        let session = self.session.clone();
+        self.spawn(async move {
+            let bytes = ams::fetch(&session, &url).await.map_err(|e| e.to_string())?;
+            let format = sniff_format(&bytes).ok_or("not an image")?;
+            if !within_decode_budget(&bytes) {
+                return Err("image too large".into());
+            }
+            Ok(Image::from_bytes(format, bytes))
+        })
+    }
+
+    /// Saves an image attachment's original to ~/Downloads as `name`, or `name (1)`… if taken.
+    pub fn save_image(&self, url: String, name: String) -> JoinHandle<Result<std::path::PathBuf>> {
+        let session = self.session.clone();
+        self.spawn(async move {
+            let bytes = ams::fetch(&session, &url).await.map_err(|e| e.to_string())?;
+            let format = sniff_format(&bytes).ok_or("not an image")?;
+            let name = image_file_name(&name, format);
+            let dir = dirs::download_dir().ok_or("no Downloads folder")?;
+            let path = (0..)
+                .map(|n| dir.join(numbered_name(&name, n)))
+                .find(|p| !p.exists())
+                .expect("unbounded range");
+            write_quarantined(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(path)
+        })
     }
 
     /// Starts the Trouter push channel; events arrive after the cache is updated.
@@ -515,6 +611,46 @@ impl Backend {
         })
     }
 
+    /// Starts a call (M11): its own calling Trouter socket, the join, then media on the
+    /// MP's answer. Updates arrive on `updates`; the call always ends with
+    /// [`CallUpdate::Ended`], after our leave when we were in.
+    /// `quality`: the screen sharing caps (Settings → Screen sharing); `camera`: the saved
+    /// camera (`None` = the system default). The camera starts off; `muted`: join muted (the
+    /// pre-join screen's mic off), so no mic audio is ever sent before an unmute.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_call(&self, target: CallTarget, audio: AudioConfig, muted: bool, quality: Quality, camera: Option<String>, updates: mpsc::UnboundedSender<CallUpdate>) -> CallHandle {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let me = calling::Me {
+            mri: format!("8:orgid:{}", self.me),
+            display_name: self.my_name.clone(),
+            endpoint_id: trouter::uuid_v4(),
+            participant_id: trouter::uuid_v4(),
+        };
+        let session = self.session.clone();
+        *self.active_call.lock().unwrap() = Some(cmd_tx.clone());
+        let active = self.active_call.clone();
+        let preview = teams_media::camera::PreviewSlot::default();
+        let webcam = Webcam { device: camera, preview: preview.clone() };
+        // Video in (§16): the decode thread wakes the call screen, at most once per drawn frame.
+        let wake = updates.clone();
+        let video = teams_media::video::VideoFrames::new(move || {
+            let _ = wake.send(CallUpdate::Frames);
+        });
+        let endpoint_id = me.endpoint_id.clone();
+        let frames = video.clone();
+        self.spawn(async move {
+            let _done = done_tx;
+            let r = run_call(session, me, target, audio, muted, quality, frames, webcam, cmd_rx, &updates).await;
+            *active.lock().unwrap() = None;
+            if let Err(e) = &r {
+                log::info!("call: ended: {e}");
+            }
+            let _ = updates.send(CallUpdate::Ended(r.err()));
+        });
+        CallHandle { cmd: cmd_tx, done: done_rx, video, endpoint_id, preview }
+    }
+
     pub fn settings(&self) -> crate::settings::Settings {
         let json = self.store.lock().unwrap().get_kv("settings").ok().flatten();
         json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
@@ -524,6 +660,20 @@ impl Backend {
         let json = serde_json::to_string(settings).unwrap_or_default();
         if let Err(e) = self.store.lock().unwrap().set_kv("settings", &json) {
             log::warn!("save settings: {e}");
+        }
+    }
+
+    /// The emoji picker's Recent list, newest first (kept apart from `settings`, which the
+    /// shell saves from its own copy).
+    pub fn recent_emoji(&self) -> Vec<String> {
+        let json = self.store.lock().unwrap().get_kv("recent_emoji").ok().flatten();
+        json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
+    }
+
+    pub fn save_recent_emoji(&self, recent: &[String]) {
+        let json = serde_json::to_string(recent).unwrap_or_default();
+        if let Err(e) = self.store.lock().unwrap().set_kv("recent_emoji", &json) {
+            log::warn!("save recent emoji: {e}");
         }
     }
 
@@ -601,6 +751,569 @@ impl Backend {
     }
 }
 
+impl Backend {
+    /// Signs out: stops every task, closes the cache, deletes the Keychain item and the local
+    /// data (`SignOut`), then puts `settings` back into a fresh cache. The caller has left the
+    /// call. Later calls on this backend do nothing (their tasks are cancelled).
+    pub fn sign_out(&self, settings: &crate::settings::Settings) -> Result<()> {
+        if let Some(rt) = self.rt.lock().unwrap().take() {
+            rt.shutdown_background();
+        }
+        // SQLite deletes its -wal by path on close: close it before the files go.
+        *self.store.lock().unwrap() = Store::open_in_memory().map_err(|e| e.to_string())?;
+        SignOut::real().run().map_err(|e| e.to_string())?;
+        let store = Store::open(&teams_store::default_path()).map_err(|e| e.to_string())?;
+        store.set_kv("settings", &serde_json::to_string(settings).unwrap_or_default()).map_err(|e| e.to_string())
+    }
+
+    /// SIGTERM and SIGINT (a `kill`, Ctrl-C in a terminal) leave the call before exiting;
+    /// window close and quit go through `CallHandle::leave_blocking`.
+    pub fn exit_on_signal(&self) {
+        let active = self.active_call.clone();
+        self.spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else { return };
+            tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
+            let cmd = active.lock().unwrap().clone();
+            if let Some(cmd) = cmd {
+                let _ = cmd.send(CallCmd::Leave);
+                for _ in 0..30 {
+                    if active.lock().unwrap().is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+            std::process::exit(0);
+        });
+    }
+}
+
+pub enum CallTarget {
+    /// The echo bot's test call (creates no meeting chat).
+    EchoTest,
+    Meeting(calling::MeetingRef),
+}
+
+pub enum CallUpdate {
+    /// ICE and DTLS are up: we are in the call.
+    Connected,
+    /// The roster, with every delta merged.
+    Roster(Vec<calling::Participant>),
+    /// We started or stopped talking (mic level, unmuted).
+    Speaking(bool),
+    AudioError(String),
+    /// We started sharing this source (`Some`) or stopped (`None`).
+    #[cfg(target_os = "macos")]
+    Sharing(Option<teams_media::screen::Source>),
+    /// Sharing could not start, or stopped by itself (the window closed...).
+    ShareError(String),
+    /// Our camera is on (sending, the server told) or off.
+    Camera(bool),
+    /// The camera could not start (permission, device busy, the server refused).
+    CameraError(String),
+    /// New video frames are in `CallHandle::video`.
+    Frames,
+    /// Which receive line (mid) carries each subscribed video `sourceId`.
+    VideoLines(HashMap<u32, String>),
+    /// The roster audio `sourceId`s talking now.
+    Talking(Vec<u32>),
+    /// Raising or lowering our hand failed (the roster still has the server's state).
+    HandFailed,
+    /// Someone else's reaction (ours come back too and are left out: the screen shows them at once).
+    Reaction(calling::Reaction),
+    /// We wait in the meeting's lobby (`true`) or were let in (`false`).
+    Lobby(bool),
+    /// Admitting someone from the lobby failed.
+    AdmitError(String),
+    /// The call is over; `Some` = why, when it was not our own leave.
+    Ended(Option<String>),
+}
+
+enum CallCmd {
+    Mute(bool),
+    Processing(teams_media::audio::Processing),
+    #[cfg(target_os = "macos")]
+    Share(Option<teams_media::screen::Source>),
+    Camera(bool),
+    /// The cameras and the share the call screen shows.
+    Video(Vec<teams_core::video::Want>, Option<teams_core::video::Want>),
+    /// Raise (`true`) or lower our hand.
+    Hand(bool),
+    /// A meeting reaction, by wire name (`calling::REACTIONS`).
+    React(&'static str),
+    /// Let these lobby participants (`(mri, name)`) in; `None` = everyone.
+    Admit(Option<Vec<(String, String)>>),
+    Leave,
+}
+
+/// Our camera in a call: the saved device and the self-preview it fills.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct Webcam {
+    device: Option<String>,
+    preview: teams_media::camera::PreviewSlot,
+}
+
+/// Commands to a running call. Dropping it leaves the call too.
+pub struct CallHandle {
+    cmd: mpsc::UnboundedSender<CallCmd>,
+    /// Disconnects once the call task has left and cleaned up.
+    done: std::sync::mpsc::Receiver<()>,
+    /// Our camera's newest mirrored frame while it is on.
+    preview: teams_media::camera::PreviewSlot,
+    /// Received video frames, by receive line.
+    pub video: Arc<teams_media::video::VideoFrames>,
+    /// Ours in the roster (our other devices are other endpoints of the same MRI).
+    pub endpoint_id: String,
+}
+
+impl CallHandle {
+    pub fn set_muted(&self, muted: bool) {
+        let _ = self.cmd.send(CallCmd::Mute(muted));
+    }
+
+    pub fn leave(&self) {
+        let _ = self.cmd.send(CallCmd::Leave);
+    }
+
+    /// Echo cancellation and noise suppression, applied live.
+    pub fn set_processing(&self, p: teams_media::audio::Processing) {
+        let _ = self.cmd.send(CallCmd::Processing(p));
+    }
+
+    /// Share a display or window (`Some`), or stop sharing (`None`).
+    #[cfg(target_os = "macos")]
+    pub fn share(&self, source: Option<teams_media::screen::Source>) {
+        let _ = self.cmd.send(CallCmd::Share(source));
+    }
+
+    /// Camera on or off (`CallUpdate::Camera` confirms).
+    pub fn set_camera(&self, on: bool) {
+        let _ = self.cmd.send(CallCmd::Camera(on));
+    }
+
+    pub fn preview(&self) -> &teams_media::camera::PreviewSlot {
+        &self.preview
+    }
+
+    /// Shows these cameras and this share: the call subscribes, keeps and frees receive lines.
+    pub fn show_video(&self, cameras: Vec<teams_core::video::Want>, share: Option<teams_core::video::Want>) {
+        let _ = self.cmd.send(CallCmd::Video(cameras, share));
+    }
+
+    /// Raise or lower our hand (the roster confirms; `CallUpdate::HandFailed` if not).
+    pub fn set_hand(&self, raised: bool) {
+        let _ = self.cmd.send(CallCmd::Hand(raised));
+    }
+
+    pub fn react(&self, name: &'static str) {
+        let _ = self.cmd.send(CallCmd::React(name));
+    }
+
+    /// Organiser: let these lobby participants (`(mri, name)`) in, or everyone (`None`).
+    pub fn admit(&self, who: Option<Vec<(String, String)>>) {
+        let _ = self.cmd.send(CallCmd::Admit(who));
+    }
+
+    /// Leaves and waits, at most [`LEAVE_TIMEOUT`], until the server has our leave: for
+    /// window close and quit, where the process may end right after.
+    pub fn leave_blocking(&self) {
+        self.leave();
+        let _ = self.done.recv_timeout(LEAVE_TIMEOUT);
+    }
+}
+
+/// How long quit and window close wait for a call to be left (hangup sent, media stopped).
+const LEAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Sends source requests (§16): as MCP `sr` on the data channel (`media`, queued there until
+/// the MP's `ack`), or over HTTP when MCP is unavailable (`None`).
+async fn send_requests(
+    session: &Session,
+    c: &calling::Call,
+    media: Option<&teams_media::Running>,
+    stream_ids: &HashMap<String, u32>,
+    requests: Vec<teams_core::video::Request>,
+) {
+    for r in requests {
+        let Some(&msid) = stream_ids.get(&r.mid) else { continue };
+        match media {
+            Some(m) => m.send_mcp(teams_core::video::sr_message(&r, msid)),
+            None => {
+                if let Err(e) = teams_core::video::send_request(session, c, &r, msid).await {
+                    log::warn!("call: video request mid {}: {e}", r.mid);
+                }
+            }
+        }
+        log::info!("call: video mid {} <- source {:?} ({} MB/frame)", r.mid, r.source, r.max_fs);
+    }
+}
+
+/// One call, start to end. Whatever happens in [`call_loop`] (error, server end, leave
+/// command, handle dropped), we leave if we joined, stop media and unregister.
+#[allow(clippy::too_many_arguments)]
+async fn run_call(
+    session: Arc<Session>,
+    me: calling::Me,
+    target: CallTarget,
+    audio: AudioConfig,
+    muted: bool,
+    quality: Quality,
+    video: Arc<teams_media::video::VideoFrames>,
+    webcam: Webcam,
+    mut cmds: mpsc::UnboundedReceiver<CallCmd>,
+    updates: &mpsc::UnboundedSender<CallUpdate>,
+) -> Result<()> {
+    let (tr_tx, mut tr_rx) = mpsc::unbounded_channel();
+    let epid = trouter::uuid_v4();
+    let trouter_task = tokio::spawn(trouter::run_as(session.clone(), epid.clone(), &calling::TROUTER, tr_tx));
+    let mut call = None;
+    let mut running = None;
+    let r = call_loop(&session, me, target, audio, muted, quality, video, &webcam, &mut cmds, &mut tr_rx, &mut call, &mut running, updates).await;
+    if let Some(c) = call.as_ref().filter(|c: &&calling::Call| c.conversation.is_some()) {
+        match c.leave(&session).await {
+            Ok(()) => log::info!("call: left"),
+            Err(e) => log::warn!("call: leave failed: {e}"),
+        }
+    }
+    if let Some(m) = running.take() {
+        let _ = tokio::task::spawn_blocking(move || m.stop()).await;
+    }
+    trouter_task.abort();
+    if let Err(e) = trouter::unregister(&session, &epid).await {
+        log::debug!("call: registrar DELETE failed: {e}");
+    }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_loop(
+    session: &Arc<Session>,
+    me: calling::Me,
+    target: CallTarget,
+    audio: AudioConfig,
+    mut muted: bool,
+    #[allow(unused_variables)] quality: Quality,
+    video: Arc<teams_media::video::VideoFrames>,
+    webcam: &Webcam,
+    cmds: &mut mpsc::UnboundedReceiver<CallCmd>,
+    tr_rx: &mut mpsc::UnboundedReceiver<Event>,
+    call: &mut Option<calling::Call>,
+    running: &mut Option<teams_media::Running>,
+    updates: &mpsc::UnboundedSender<CallUpdate>,
+) -> Result<()> {
+    use std::time::Duration;
+    use teams_core::calling::CallEvent;
+    let err = |e: teams_core::Error| e.to_string();
+
+    let surl = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match tr_rx.recv().await {
+                Some(Event::Connected { surl }) => return Ok(surl),
+                Some(Event::SignedOut(e)) => return Err(e),
+                Some(_) => {}
+                None => return Err("calling Trouter stopped".to_string()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| "calling Trouter: no connection in 20 s".to_string())??;
+    // str0m owns the host candidate socket, the ICE credentials and the DTLS certificate.
+    let sock = calling::host_candidate_socket().map_err(|e| e.to_string())?;
+    let mut params = calling::OfferParams::new(sock.local_addr().map_err(|e| e.to_string())?.ip(), 0, String::new());
+    let mut media = teams_media::Media::new(sock, params.audio_ssrc, (params.share_ssrc, params.share_rtx_ssrc), (params.camera_ssrc, params.camera_rtx_ssrc()))?;
+    let local = media.local();
+    (params.port, params.ufrag, params.pwd, params.fingerprint) = (local.addr.port(), local.ufrag, local.pwd, local.fingerprint);
+    let offer = calling::offer_sdp(&params);
+    let c = call.insert(calling::Call::new(me, &surl));
+
+    let mut add = None;
+    let mut roster = Vec::new();
+    match &target {
+        CallTarget::Meeting(m) => {
+            c.open_meeting(session, m).await.map_err(err)?;
+            let joined = c.join_meeting(session, m, &offer).await.map_err(err)?;
+            if !joined.is_empty() {
+                let _ = updates.send(CallUpdate::Roster(joined.iter().filter(|p| p.present()).cloned().collect()));
+            }
+            roster = joined.into_iter().filter(|p| p.present()).collect();
+        }
+        CallTarget::EchoTest => {
+            c.start_test_call(session, &offer).await.map_err(err)?;
+            // In the background: it only returns once our media is up.
+            let url = c.conversation.as_ref().and_then(|c| c.link("addParticipantAndModality")).ok_or("no addParticipantAndModality link")?.to_string();
+            let body = calling::add_bot_body(&c.me, &c.cb, calling::ECHO_BOT);
+            let (session, chain) = (session.clone(), c.chain_id.clone());
+            add = Some(tokio::spawn(async move { calling::post(&session, &chain, &url, &body).await.map(drop) }));
+        }
+    }
+
+    let mut media = Some(media.with_video(video.clone()));
+    let mut audio = Some(audio);
+    // We wait in the lobby (§20): from `call/acceptance`, then our endpoint in the roster.
+    let mut in_lobby = false;
+    let mut subs = teams_core::video::Subscriptions::default();
+    // Each receive line's `x-source-streamid` (from the answer), and the screen's last wish.
+    let mut stream_ids: HashMap<String, u32> = HashMap::new();
+    let mut wanted = None;
+    // MCP failed: source requests go over HTTP (accepted, but the MP was not seen to act on it).
+    let mut http = false;
+    let (media_tx, mut media_rx) = mpsc::unbounded_channel();
+    let mut keepalive: Option<tokio::time::Interval> = None;
+    // Our raised hand's state id, for lowering it.
+    let mut hand: Option<String> = None;
+    loop {
+        tokio::select! {
+            cmd = cmds.recv() => match cmd {
+                Some(CallCmd::Mute(on)) => {
+                    muted = on;
+                    if let Some(m) = running.as_ref() {
+                        m.set_muted(muted);
+                    }
+                    match c.update_endpoint_state(session, Some(muted)).await {
+                        Ok(()) => log::info!("call: muted {muted}"),
+                        Err(e) => log::warn!("call: mute: {e}"),
+                    }
+                }
+                Some(CallCmd::Processing(p)) => {
+                    // Before media is up the config is not handed over yet.
+                    match (running.as_ref(), audio.as_mut()) {
+                        (Some(m), _) => m.set_processing(p),
+                        (None, Some(a)) => a.processing = p,
+                        (None, None) => {}
+                    }
+                    log::info!("call: audio processing {p:?}");
+                }
+                #[cfg(target_os = "macos")]
+                Some(CallCmd::Share(Some(source))) => {
+                    let started = match running.as_ref() {
+                        Some(m) => m.start_share(&source, quality),
+                        None => Err("not connected yet".into()),
+                    };
+                    match started {
+                        Ok(_) => match c.start_sharing(session).await {
+                            Ok(()) => {
+                                log::info!("call: sharing {:?} {}", source.kind, source.title);
+                                let _ = updates.send(CallUpdate::Sharing(Some(source)));
+                            }
+                            Err(e) => {
+                                running.as_ref().inspect(|m| m.stop_share());
+                                let _ = updates.send(CallUpdate::ShareError(e.to_string()));
+                            }
+                        },
+                        Err(e) => {
+                            let _ = updates.send(CallUpdate::ShareError(e));
+                        }
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                Some(CallCmd::Share(None)) => {
+                    running.as_ref().inspect(|m| m.stop_share());
+                    if let Err(e) = c.stop_sharing(session).await {
+                        log::warn!("call: stop sharing: {e}");
+                    }
+                    let _ = updates.send(CallUpdate::Sharing(None));
+                }
+                #[cfg(target_os = "macos")]
+                Some(CallCmd::Camera(true)) => {
+                    let source = teams_media::webcam::Source::pick(webcam.device.as_deref());
+                    let started = match running.as_ref() {
+                        Some(m) => m.start_camera(&source, webcam.preview.clone()),
+                        None => Err("not connected yet".into()),
+                    };
+                    match started {
+                        Ok(()) => match c.start_camera(session).await {
+                            Ok(()) => {
+                                log::info!("call: camera on ({source:?})");
+                                let _ = updates.send(CallUpdate::Camera(true));
+                            }
+                            Err(e) => {
+                                running.as_ref().inspect(|m| m.stop_camera());
+                                let _ = updates.send(CallUpdate::CameraError(e.to_string()));
+                            }
+                        },
+                        Err(e) => {
+                            let _ = updates.send(CallUpdate::CameraError(e));
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                Some(CallCmd::Camera(true)) => {
+                    let _ = updates.send(CallUpdate::CameraError("no camera support on this platform yet".into()));
+                }
+                Some(CallCmd::Camera(false)) => {
+                    // The device stops first: the light goes out even if the server is slow.
+                    running.as_ref().inspect(|m| m.stop_camera());
+                    if let Err(e) = c.stop_camera(session).await {
+                        log::warn!("call: camera off: {e}");
+                    }
+                    log::info!("call: camera off");
+                    let _ = updates.send(CallUpdate::Camera(false));
+                }
+                Some(CallCmd::Video(cameras, share)) => {
+                    wanted = Some((cameras, share));
+                    let requests = wanted.as_ref().filter(|_| !stream_ids.is_empty()).map(|(cams, share)| subs.update(cams, *share)).unwrap_or_default();
+                    send_requests(session, c, running.as_ref().filter(|_| !http), &stream_ids, requests).await;
+                    let _ = updates.send(CallUpdate::VideoLines(subs.lines().map(|(m, s)| (s, m.to_string())).collect()));
+                }
+                Some(CallCmd::Hand(true)) => match c.raise_hand(session).await {
+                    Ok(id) => hand = Some(id),
+                    Err(e) => {
+                        log::warn!("call: raise hand: {e}");
+                        let _ = updates.send(CallUpdate::HandFailed);
+                    }
+                },
+                Some(CallCmd::Hand(false)) => {
+                    // Raised here, or from another of our devices (the hand is per user).
+                    let id = hand.take().or_else(|| roster.iter().find(|p| p.mri == c.me.mri).and_then(|p| Some(p.hand.as_ref()?.state_id.clone())));
+                    let r = match id {
+                        Some(id) => c.lower_hand(session, &id).await,
+                        None => Ok(()),
+                    };
+                    if let Err(e) = r {
+                        log::warn!("call: lower hand: {e}");
+                        let _ = updates.send(CallUpdate::HandFailed);
+                    }
+                }
+                Some(CallCmd::React(name)) => {
+                    if let Err(e) = c.react(session, name).await {
+                        log::warn!("call: reaction {name}: {e}");
+                    }
+                }
+                Some(CallCmd::Admit(who)) => {
+                    let r = match &who {
+                        Some(who) => c.admit(session, who).await,
+                        None => c.admit_all(session).await,
+                    };
+                    if let Err(e) = r {
+                        log::warn!("call: admit: {e}");
+                        let _ = updates.send(CallUpdate::AdmitError(e.to_string()));
+                    }
+                }
+                Some(CallCmd::Leave) | None => return Ok(()),
+            },
+            r = async { add.as_mut().unwrap().await }, if add.is_some() => {
+                add = None;
+                r.map_err(|e| e.to_string())?.map_err(|e| format!("adding the echo bot: {e}"))?;
+            }
+            ev = tr_rx.recv() => match ev {
+                Some(Event::Push(push)) => match c.on_callback(&push.path, &push.body) {
+                    Some(CallEvent::Accepted(a)) => {
+                        if a.lobby && !in_lobby {
+                            in_lobby = true;
+                            let _ = updates.send(CallUpdate::Lobby(true));
+                        }
+                        if let Some(m) = media.take() {
+                            let answer = teams_media::msdp::parse_answer(&a.answer_sdp)?;
+                            let tx = media_tx.clone();
+                            let m = running.insert(m.start(&answer, audio.take().unwrap_or_default(), move |ev| {
+                                let _ = tx.send(ev);
+                            })?);
+                            // Joining muted: silence from the first frame.
+                            m.set_muted(muted);
+                            stream_ids = answer.media.iter().filter_map(|l| Some((l.mid.clone(), l.stream_id?))).collect();
+                            let requests = wanted.as_ref().map(|(cams, share)| subs.update(cams, *share)).unwrap_or_default();
+                            send_requests(session, c, running.as_ref(), &stream_ids, requests).await;
+                            let _ = updates.send(CallUpdate::VideoLines(subs.lines().map(|(m, s)| (s, m.to_string())).collect()));
+                        }
+                        if a.keepalive_secs > 0 {
+                            let every = Duration::from_secs(a.keepalive_secs);
+                            keepalive = Some(tokio::time::interval_at(tokio::time::Instant::now() + every, every));
+                        }
+                    }
+                    Some(CallEvent::Roster(delta)) => {
+                        calling::merge_roster(&mut roster, delta);
+                        // Someone else started presenting: the MP already stopped forwarding ours.
+                        if c.share_taken_over(&roster) {
+                            log::info!("call: sharing taken over by another presenter");
+                            #[cfg(target_os = "macos")]
+                            running.as_ref().inspect(|m| m.stop_share());
+                            if let Err(e) = c.stop_sharing(session).await {
+                                log::warn!("call: stop sharing: {e}");
+                            }
+                            #[cfg(target_os = "macos")]
+                            let _ = updates.send(CallUpdate::Sharing(None));
+                            let _ = updates.send(CallUpdate::ShareError("someone else started presenting".into()));
+                        }
+                        let _ = updates.send(CallUpdate::Roster(roster.clone()));
+                        if let Some(lobby) = calling::self_in_lobby(&roster, &c.me.mri, &c.me.endpoint_id).filter(|l| *l != in_lobby) {
+                            log::info!("call: {}", if lobby { "waiting in the lobby" } else { "admitted from the lobby" });
+                            in_lobby = lobby;
+                            let _ = updates.send(CallUpdate::Lobby(lobby));
+                        }
+                    }
+                    Some(CallEvent::Reactions(rs)) => {
+                        for r in rs.into_iter().filter(|r| r.endpoint_id != c.me.endpoint_id) {
+                            let _ = updates.send(CallUpdate::Reaction(r));
+                        }
+                    }
+                    Some(CallEvent::Admitted(Err(e))) => {
+                        log::warn!("call: admit failed: {e}");
+                        let _ = updates.send(CallUpdate::AdmitError(e));
+                    }
+                    Some(CallEvent::Ended { code, sub_code, phrase }) => return Err(calling::end_reason(code, sub_code, &phrase)),
+                    Some(CallEvent::Other(kind)) if kind == "call/controlVideoStreaming" => {
+                        // The MP asks our camera or share for layers (each sends one: its caps apply).
+                        for (source, params) in calling::control_video_streaming(&push.body) {
+                            log::info!("call: controlVideoStreaming for source {source}: {params:?}");
+                            if let Some(m) = running.as_ref() {
+                                m.video_request(source, params.iter().map(|p| teams_media::camera::Layer::parse(p)).collect());
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                Some(Event::SignedOut(e)) => return Err(e),
+                Some(_) => {}
+                None => return Err("calling Trouter stopped".into()),
+            },
+            Some(ev) = media_rx.recv() => match ev {
+                teams_media::MediaEvent::Connected { .. } => {
+                    let _ = updates.send(CallUpdate::Connected);
+                    // The post-join endpoint state, like the web client; muted if we joined muted.
+                    if let Err(e) = c.update_endpoint_state(session, muted.then_some(true)).await {
+                        log::warn!("call: endpoint state: {e}");
+                    }
+                }
+                teams_media::MediaEvent::Speaking(on) => {
+                    let _ = updates.send(CallUpdate::Speaking(on));
+                }
+                teams_media::MediaEvent::AudioError(e) => {
+                    let _ = updates.send(CallUpdate::AudioError(e));
+                }
+                teams_media::MediaEvent::ShareStopped(why) => {
+                    if let Err(e) = c.stop_sharing(session).await {
+                        log::warn!("call: stop sharing: {e}");
+                    }
+                    #[cfg(target_os = "macos")]
+                    let _ = updates.send(CallUpdate::Sharing(None));
+                    let _ = updates.send(CallUpdate::ShareError(format!("Sharing stopped: {why}")));
+                }
+                teams_media::MediaEvent::Closed(e) => return Err(format!("media: {e}")),
+                teams_media::MediaEvent::Stats(s) => log::debug!("call media: {s:?}"),
+                teams_media::MediaEvent::VideoStats(v) => log::info!("call video: {v:?}"),
+                teams_media::MediaEvent::Talking(t) => {
+                    let _ = updates.send(CallUpdate::Talking(t));
+                }
+                teams_media::MediaEvent::Mcp(teams_media::mcp::McpEvent::Ready(caps)) => log::info!("call: MCP ready, the MP receives {caps:?}"),
+                teams_media::MediaEvent::Mcp(teams_media::mcp::McpEvent::Unavailable(why)) => {
+                    if !http {
+                        log::warn!("call: MCP unavailable ({why}); video requests over HTTP");
+                        http = true;
+                        send_requests(session, c, None, &stream_ids, subs.all()).await;
+                    }
+                }
+                teams_media::MediaEvent::Ice(_) => {}
+            },
+            _ = async { keepalive.as_mut().unwrap().tick().await }, if keepalive.is_some() => {
+                if let Err(e) = c.keepalive(session).await {
+                    log::warn!("call: keepalive: {e}");
+                }
+            }
+        }
+    }
+}
+
 fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
@@ -659,7 +1372,7 @@ async fn handle_push(store: &Mutex<Store>, push: trouter::Push) -> Option<UiEven
             match message.message_type.as_str() {
                 "Control/Typing" => Some(UiEvent::Typing { conv, who: message.display_name.or(Some(String::new())) }),
                 "Control/ClearTyping" => Some(UiEvent::Typing { conv, who: None }),
-                t if t.starts_with("Control/") => None,
+                _ if message.is_control() => None,
                 _ => {
                     if let Err(e) = store.lock().unwrap().upsert_messages(&conv, std::slice::from_ref(&message)) {
                         log::warn!("store push: {e}");
@@ -685,6 +1398,19 @@ fn read_before(store: &Store) -> i64 {
 fn save_read_before(store: &Store, ms: i64) {
     if ms > read_before(store) {
         let _ = store.set_kv(READ_BEFORE_KEY, &ms.to_string());
+    }
+}
+
+const CALLS_SEEN_KEY: &str = "calls_seen";
+
+/// Newest call log id seen, here or in Teams (0 = none yet).
+fn calls_seen(store: &Store) -> i64 {
+    store.get_kv(CALLS_SEEN_KEY).ok().flatten().and_then(|j| j.parse().ok()).unwrap_or(0)
+}
+
+fn save_calls_seen(store: &Store, id: i64) {
+    if id > calls_seen(store) {
+        let _ = store.set_kv(CALLS_SEEN_KEY, &id.to_string());
     }
 }
 
@@ -834,10 +1560,25 @@ impl ImageCache {
     /// Image source for a URL in message HTML. Remote images download in the
     /// background; the view is re-rendered once they arrive.
     pub fn resolve(self: &Arc<Self>, url: &str) -> ImageSource {
+        self.load(url, None)
+    }
+
+    /// Like [`Self::resolve`] for images shown small (cards): one larger than `max_px` on a
+    /// side is downscaled after download. Card images can be huge: Opsgenie's 32 px alert
+    /// icon is 10000×10000, 400 MB once decoded.
+    pub fn resolve_max(self: &Arc<Self>, url: &str, max_px: u32) -> ImageSource {
+        self.load(url, Some(max_px))
+    }
+
+    fn load(self: &Arc<Self>, url: &str, max_px: Option<u32>) -> ImageSource {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return ImageSource::from(url.to_string());
         }
-        let (img, download) = self.images.lock().unwrap().get(url, std::time::Instant::now());
+        let key = match max_px {
+            Some(max) => format!("{url}#max{max}"),
+            None => url.to_string(),
+        };
+        let (img, download) = self.images.lock().unwrap().get(&key, std::time::Instant::now());
         if let Some(img) = img {
             return ImageSource::Image(img);
         }
@@ -847,25 +1588,150 @@ impl ImageCache {
                 let bytes = if ams::is_ams_url(&url) {
                     ams::fetch(&this.session, &url).await
                 } else {
-                    ams::fetch_public(this.session.http(), &url, MAX_IMAGE_BYTES).await
+                    ams::fetch_public(&url, MAX_IMAGE_BYTES).await
+                };
+                let bytes = match (bytes, max_px) {
+                    (Ok(b), Some(max)) => Ok(tokio::task::spawn_blocking(move || downscale(b, max)).await.unwrap_or_default()),
+                    (bytes, _) => bytes,
                 };
                 let mut images = this.images.lock().unwrap();
-                match bytes.map(|b| (sniff_format(&b), b)) {
+                match bytes.map(|b| (decodable(&b), b)) {
                     Ok((Some(format), bytes)) => {
                         let size = bytes.len();
-                        images.ready(&url, Arc::new(Image::from_bytes(format, bytes)), size);
+                        images.ready(&key, Arc::new(Image::from_bytes(format, bytes)), size);
                         let _ = this.ready.send(());
                     }
-                    // Not an image format we can show: don't download it again.
-                    Ok((None, _)) => images.missing(&url),
+                    // Not an image format we can show (or too big once decoded): don't download it again.
+                    Ok((None, _)) => images.missing(&key),
                     Err(e) => {
                         log::warn!("image download failed: {e}");
-                        images.failed(&url, std::time::Instant::now());
+                        images.failed(&key, std::time::Instant::now());
                     }
                 }
             });
         }
         ImageSource::Image(self.placeholder.clone())
+    }
+}
+
+/// An image larger than `max` px on a side, as a PNG that fits; others unchanged. One we
+/// can't decode becomes empty (not shown): passing it on would let gpui decode it unbounded.
+/// A downscaled GIF keeps only its first frame.
+fn downscale(bytes: Vec<u8>, max: u32) -> Vec<u8> {
+    let fits = imagesize::blob_size(&bytes).is_ok_and(|s| s.width <= max as usize && s.height <= max as usize);
+    if fits {
+        return bytes;
+    }
+    let Ok(img) = image::load_from_memory(&bytes) else { return Vec::new() };
+    let mut out = std::io::Cursor::new(Vec::new());
+    match img.thumbnail(max, max).write_to(&mut out, image::ImageFormat::Png) {
+        Ok(()) => out.into_inner(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Decoded pixels (all frames) we let gpui allocate for one image: ~200 MB of RGBA,
+/// room for a 48 MP photo. gpui decodes GIFs with no limits and keeps every frame
+/// at full canvas size, so a few hundred bytes could otherwise ask for gigabytes.
+const MAX_DECODED_PIXELS: u64 = 50_000_000;
+
+/// The format of `bytes` if it's an image we can show without blowing the decode budget.
+fn decodable(bytes: &[u8]) -> Option<ImageFormat> {
+    sniff_format(bytes).filter(|_| within_decode_budget(bytes))
+}
+
+fn within_decode_budget(bytes: &[u8]) -> bool {
+    let Ok(size) = imagesize::blob_size(bytes) else { return false };
+    let canvas = size.width as u64 * size.height as u64;
+    let pixels = if bytes.starts_with(b"GIF") { gif_frame_pixels(bytes, canvas) } else { canvas };
+    pixels <= MAX_DECODED_PIXELS
+}
+
+/// Sum over a GIF's frames of the pixels the decoder allocates for each (at least the
+/// canvas), by walking the block structure without decoding anything.
+fn gif_frame_pixels(b: &[u8], canvas: u64) -> u64 {
+    let table = |packed: u8| if packed & 0x80 != 0 { 3 << ((packed & 7) + 1) } else { 0 };
+    let skip_sub_blocks = |mut i: usize| {
+        while let Some(&len) = b.get(i) {
+            i += 1 + len as usize;
+            if len == 0 {
+                break;
+            }
+        }
+        i
+    };
+    let Some(&packed) = b.get(10) else { return u64::MAX };
+    let (mut i, mut total) = (13 + table(packed), 0u64);
+    while let Some(&block) = b.get(i) {
+        match block {
+            0x21 => i = skip_sub_blocks(i + 2),
+            0x2c => {
+                let Some(d) = b.get(i + 1..i + 10) else { break };
+                let frame = u16::from_le_bytes([d[4], d[5]]) as u64 * u16::from_le_bytes([d[6], d[7]]) as u64;
+                total = total.saturating_add(frame.max(canvas));
+                i = skip_sub_blocks(i + 11 + table(d[8]));
+            }
+            _ => break,
+        }
+    }
+    total
+}
+
+/// `name` with control and bidi-override characters removed (they can disguise the real
+/// extension) and an extension matching the image's actual `format`.
+fn image_file_name(name: &str, format: ImageFormat) -> String {
+    let exts: &[&str] = match format {
+        ImageFormat::Png => &["png"],
+        ImageFormat::Jpeg => &["jpg", "jpeg"],
+        ImageFormat::Gif => &["gif"],
+        ImageFormat::Webp => &["webp"],
+        ImageFormat::Bmp => &["bmp"],
+        _ => &["img"],
+    };
+    let name: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .collect();
+    match name.rsplit_once('.') {
+        Some((_, ext)) if exts.contains(&ext.to_ascii_lowercase().as_str()) => name,
+        Some((stem, _)) => format!("{stem}.{}", exts[0]),
+        None => format!("{name}.{}", exts[0]),
+    }
+}
+
+/// Writes a downloaded file with `com.apple.quarantine` set, as browsers do, so Gatekeeper
+/// still vets it when opened (we're not sandboxed, so macOS doesn't add it for us).
+fn write_quarantined(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, bytes)?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let value = format!("0081;{secs:08x};Parley;");
+        let set = unsafe {
+            libc::setxattr(c_path.as_ptr(), c"com.apple.quarantine".as_ptr(), value.as_ptr().cast(), value.len(), 0, 0)
+        };
+        if set != 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = std::fs::remove_file(path);
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// `name` for n = 0, then `stem (n).ext` like Finder and browsers. Path separators in a
+/// sender-chosen name are replaced so the file stays in the target folder.
+fn numbered_name(name: &str, n: u32) -> String {
+    let name = name.replace(['/', '\\'], "_");
+    let name = if name.is_empty() || name.starts_with('.') { format!("image{name}") } else { name };
+    if n == 0 {
+        return name;
+    }
+    match name.rsplit_once('.') {
+        Some((stem, ext)) => format!("{stem} ({n}).{ext}"),
+        None => format!("{name} ({n})"),
     }
 }
 
@@ -897,7 +1763,7 @@ const AVATAR_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 
 
 impl AvatarCache {
     fn new(session: Arc<Session>, rt: tokio::runtime::Handle, ready: mpsc::UnboundedSender<()>, me: String) -> Self {
-        let dir = dirs::cache_dir().map(|d| d.join("msteams-rework").join("avatars"));
+        let dir = dirs::cache_dir().map(|d| d.join(teams_core::APP_DIR).join("avatars"));
         if let Some(d) = &dir {
             let _ = std::fs::create_dir_all(d);
         }
@@ -923,7 +1789,7 @@ impl AvatarCache {
         match &cached {
             Some((_, bytes)) if bytes.is_empty() && fresh => images.missing(mri),
             Some((_, bytes)) => {
-                if let Some(format) = sniff_format(bytes) {
+                if let Some(format) = decodable(bytes) {
                     images.ready(mri, Arc::new(Image::from_bytes(format, bytes.clone())), bytes.len());
                 }
             }
@@ -941,7 +1807,7 @@ impl AvatarCache {
                         if let Some(p) = this.path(&mri) {
                             let _ = std::fs::write(p, &bytes);
                         }
-                        match sniff_format(&bytes) {
+                        match decodable(&bytes) {
                             Some(format) => {
                                 let size = bytes.len();
                                 images.ready(&mri, Arc::new(Image::from_bytes(format, bytes)), size);
@@ -965,6 +1831,111 @@ impl AvatarCache {
 mod tests {
     use super::*;
     use teams_core::csa::ConversationFolders;
+
+    #[test]
+    fn huge_card_images_are_downscaled() {
+        let png = |w, h| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(w, h).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let small = png(40, 30);
+        assert_eq!(downscale(small.clone(), 100), small);
+        let size = imagesize::blob_size(&downscale(png(1000, 250), 100)).unwrap();
+        assert_eq!((size.width, size.height), (100, 25));
+        assert!(downscale(b"not an image".to_vec(), 100).is_empty());
+    }
+
+    /// GIF89a with an 8000×8000 logical screen and `frames` 1×1 frames (see audit #2).
+    fn bomb_gif(frames: usize) -> Vec<u8> {
+        let mut g = b"GIF89a".to_vec();
+        g.extend([0x40, 0x1f, 0x40, 0x1f, 0x00, 0, 0]); // 8000×8000, no global table
+        for _ in 0..frames {
+            g.extend([0x21, 0xf9, 4, 0x04, 0, 0, 0, 0]); // GCE: disposal keep
+            g.extend([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0x80, 0, 0, 0, 0xff, 0xff, 0xff]); // 1×1 + 2-colour table
+            g.extend([2, 2, 0x44, 0x01, 0]); // LZW data
+        }
+        g.push(0x3b);
+        g
+    }
+
+    #[test]
+    fn gif_bombs_exceed_decode_budget() {
+        assert_eq!(gif_frame_pixels(&bomb_gif(8), 64_000_000), 8 * 64_000_000);
+        let size = imagesize::blob_size(&bomb_gif(1)).unwrap();
+        assert_eq!((size.width, size.height), (8000, 8000));
+        assert!(!within_decode_budget(&bomb_gif(1)));
+        assert!(!within_decode_budget(&bomb_gif(8)));
+        // A real animated GIF stays within budget.
+        let mut gif = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
+            let frame = || image::Frame::new(image::RgbaImage::new(480, 270));
+            enc.encode_frames([frame(), frame(), frame()]).unwrap();
+        }
+        assert_eq!(gif_frame_pixels(&gif, 480 * 270), 3 * 480 * 270);
+        assert!(within_decode_budget(&gif));
+        assert!(!within_decode_budget(b"not an image"));
+    }
+
+    #[test]
+    fn decodable_rejects_bombs_and_keeps_small_images() {
+        assert_eq!(decodable(&bomb_gif(1)), None);
+        assert_eq!(decodable(PLACEHOLDER_PNG), Some(ImageFormat::Png));
+    }
+
+    #[test]
+    fn saved_images_get_an_image_extension_and_no_bidi() {
+        assert_eq!(image_file_name("photo.png", ImageFormat::Png), "photo.png");
+        assert_eq!(image_file_name("photo.JPEG", ImageFormat::Jpeg), "photo.JPEG");
+        assert_eq!(image_file_name("photo.zip", ImageFormat::Png), "photo.png");
+        assert_eq!(image_file_name("run.terminal", ImageFormat::Gif), "run.gif");
+        assert_eq!(image_file_name("README", ImageFormat::Webp), "README.webp");
+        assert_eq!(image_file_name("evil\u{202e}gnp.zip", ImageFormat::Png), "evilgnp.png");
+        assert_eq!(image_file_name("a\nb.png", ImageFormat::Png), "ab.png");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn saved_images_are_quarantined() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::env::temp_dir().join(format!("parley-quarantine-{}.png", std::process::id()));
+        write_quarantined(&path, PLACEHOLDER_PNG).unwrap();
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut buf = [0u8; 128];
+        let n = unsafe {
+            libc::getxattr(c_path.as_ptr(), c"com.apple.quarantine".as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0)
+        };
+        let _ = std::fs::remove_file(&path);
+        assert!(n > 0, "no quarantine xattr");
+        assert!(std::str::from_utf8(&buf[..n as usize]).unwrap().ends_with(";Parley;"));
+    }
+
+    /// Quit with a call: Leave is sent, and we go on as soon as the call task is done.
+    #[test]
+    fn leave_blocking_returns_once_the_call_is_left() {
+        let (cmd, mut cmds) = mpsc::unbounded_channel();
+        let (done_tx, done) = std::sync::mpsc::channel::<()>();
+        let task = std::thread::spawn(move || {
+            assert!(matches!(cmds.blocking_recv(), Some(CallCmd::Leave)));
+            drop(done_tx);
+        });
+        let start = std::time::Instant::now();
+        CallHandle { cmd, done, video: teams_media::video::VideoFrames::new(|| {}), endpoint_id: String::new(), preview: Default::default() }.leave_blocking();
+        assert!(start.elapsed() < LEAVE_TIMEOUT);
+        task.join().unwrap();
+    }
+
+    /// A call task that never finishes (network down) doesn't hang quit past the bound.
+    #[test]
+    fn leave_blocking_gives_up_after_the_timeout() {
+        let (cmd, _cmds) = mpsc::unbounded_channel();
+        let (_done_tx, done) = std::sync::mpsc::channel::<()>();
+        let start = std::time::Instant::now();
+        CallHandle { cmd, done, video: teams_media::video::VideoFrames::new(|| {}), endpoint_id: String::new(), preview: Default::default() }.leave_blocking();
+        let waited = start.elapsed();
+        assert!(waited >= LEAVE_TIMEOUT && waited < LEAVE_TIMEOUT + std::time::Duration::from_secs(1));
+    }
 
     fn folders(json: &str) -> ConversationFolders {
         serde_json::from_str(json).unwrap()
@@ -1043,5 +2014,15 @@ mod tests {
         assert_eq!(FolderOp::Add("Ops".into()).rebase(&fresh), None);
         assert_eq!(FolderOp::Expand { folder: "fav".into(), expanded: true }.rebase(&fresh), None);
         assert_eq!(FolderOp::Delete("gone".into()).rebase(&fresh), None);
+    }
+
+    #[test]
+    fn downloads_never_overwrite() {
+        assert_eq!(numbered_name("Screenshot 1.png", 0), "Screenshot 1.png");
+        assert_eq!(numbered_name("Screenshot 1.png", 1), "Screenshot 1 (1).png");
+        assert_eq!(numbered_name("archive.tar.gz", 2), "archive.tar (2).gz");
+        assert_eq!(numbered_name("README", 3), "README (3)");
+        assert_eq!(numbered_name("../../etc/x.png", 0), "image.._.._etc_x.png");
+        assert_eq!(numbered_name("", 0), "image");
     }
 }

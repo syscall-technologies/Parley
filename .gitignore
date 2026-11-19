@@ -4,3 +4,6 @@
 *.pcap
 *.pcapng
 .DS_Store
+.claude/
+graphify-out/
+CLAUDE.md

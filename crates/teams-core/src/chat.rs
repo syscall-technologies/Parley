@@ -48,22 +48,60 @@ pub struct Reaction {
     pub mine: bool,
 }
 
-/// Reaction keys offered in the quick bar, in Teams' order.
-pub const QUICK_REACTIONS: [(&str, &str); 6] =
-    [("like", "👍"), ("heart", "❤️"), ("laugh", "😆"), ("surprised", "😮"), ("sad", "😢"), ("angry", "😡")];
+/// Reaction keys offered in the message hover bar, in Teams' order.
+pub const QUICK_REACTIONS: [(&str, &str); 5] =
+    [("like", "👍"), ("heart", "❤️"), ("laugh", "😆"), ("think", "🤔"), ("1f440_eyes", "👀")];
 
-/// Emoji for a reaction key. Besides the classic names (`like`, `heart`…), Teams
-/// encodes any emoji as its code points in hex followed by a name, e.g.
-/// `2795_heavyplussign` or `1f469_200d_1f4bb_womantechnologist`.
+/// Teams' named emoji keys (reactions and inline `itemid`s) without a code-point prefix.
+/// Taken from inline emoji `alt` texts and reaction keys seen in captures and live chats;
+/// Teams' picker catalog (`emoji::by_key`) is checked first.
+const NAMED_EMOJI: &[(&str, &str)] = &[
+    ("bee", "🐝"), ("beer", "🍺"), ("blankface", "😶"), ("bomb", "💣"),
+    ("cake", "🎂"), ("chai", "🍵"), ("cheers", "🥂"), ("cheese", "🧀"),
+    ("clappinghands", "👏"), ("confused", "😕"), ("cool", "😎"), ("crossedfingers", "🤞"), ("cry", "😢"),
+    ("cwl", "😂"), ("doh", "😫"), ("dropthemic", "🎤"), ("dull", "🙄"), ("emo", "😑"), ("expressionless", "😑"),
+    ("facepalm", "🤦"), ("faceholdingbacktears", "🥹"), ("facewithspiraleyes", "😵‍💫"), ("fearful", "😨"),
+    ("fire", "🔥"), ("fistbump", "👊"), ("follow", "👉"), ("games", "🎮"), ("gift", "🎁"), ("giggle", "🤭"),
+    ("grinningfacewithsmilingeyes", "😄"), ("handsinair", "🙌"), ("heart", "❤️"), ("hi", "👋"), ("highfive", "✋"),
+    ("holdon", "⌛"), ("hut", "🛖"), ("idea", "💡"), ("inlove", "🥰"), ("laugh", "😆"),
+    ("launch", "🚀"), ("lemon", "🍋"), ("like", "👍"), ("loudlycrying", "😭"),
+    ("magicwand", "🪄"), ("manshrug", "🤷‍♂️"), ("meltingface", "🫠"), ("mmm", "☺️"), ("muscle", "💪"),
+    ("nerdy", "🤓"), ("ok", "👌"), ("party", "🥳"), ("peekingeye", "🫣"), ("penguin", "🐧"), ("pensive", "😔"),
+    ("person_in_bed", "🛌"), ("pointupindex", "☝️"), ("praying", "🙏"), ("puke", "🤮"),
+    ("relieved", "😌"), ("rock", "🤘"), ("rofl", "🤣"), ("sad", "🙁"), ("screamingfear", "😱"),
+    ("seenoevil", "🙈"), ("shrug", "🤷"), ("smile", "🙂"), ("smilebaby", "👶"), ("smileeyes", "😊"),
+    ("smilerobot", "🤖"), ("smilingfacewithtear", "🥲"), ("smirk", "😏"), ("soccerball", "⚽"), ("stareyes", "🤩"),
+    ("sun", "🌞"), ("surprised", "😮"), ("swear", "🤬"), ("sweatgrinning", "😅"), ("teapot", "🫖"),
+    ("think", "🤔"), ("tmi", "🤫"), ("tongueout", "😋"), ("upsidedownface", "🙃"), ("wink", "😉"),
+    ("woman_climbing", "🧗‍♀️"), ("yes", "👍"),
+];
+
+/// Emoji for a reaction key (also an inline emoji's `itemid`). Teams uses classic names
+/// (`like`, `launch`…), code points in hex followed by a name (`2795_heavyplussign`,
+/// `1f469_200d_1f4bb_womantechnologist`), a `-toneN` skin-tone suffix on either, and
+/// `name;{ams id}` for the organisation's custom emoji. Unknown keys become `:name:`.
 pub fn reaction_emoji(key: &str) -> String {
-    if let Some((_, e)) = QUICK_REACTIONS.iter().find(|(k, _)| *k == key) {
-        return (*e).to_string();
+    // Custom emoji are images on AMS; their name is the best text we have.
+    if let Some((name, _)) = key.split_once(';') {
+        return format!(":{name}:");
     }
-    let emoji: String = key
+    let name = key;
+    let (base, tone) = match name.rsplit_once("-tone") {
+        Some((base, n)) => (base, n.parse::<u32>().ok().filter(|n| (1..=5).contains(n))),
+        None => (name, None),
+    };
+    let tone = tone.and_then(|n| char::from_u32(0x1f3fa + n)).map(String::from).unwrap_or_default();
+    if let Some(e) = crate::emoji::by_key(base) {
+        return format!("{}{tone}", e.emoji);
+    }
+    if let Some((_, e)) = NAMED_EMOJI.iter().find(|(k, _)| *k == base) {
+        return format!("{e}{tone}");
+    }
+    let emoji: String = base
         .split('_')
         .map_while(|part| u32::from_str_radix(part, 16).ok().filter(|_| part.len() >= 2).and_then(char::from_u32))
         .collect();
-    if emoji.is_empty() { key.to_string() } else { emoji }
+    if emoji.is_empty() { format!(":{name}:") } else { format!("{emoji}{tone}") }
 }
 
 impl Message {
@@ -75,12 +113,26 @@ impl Message {
         self.id.parse().unwrap_or(0)
     }
 
+    /// Channel threads: the post this message belongs to. Trouter pushes have no
+    /// `rootMessageId`, only `conversationLink` ending in `;messageid={root}`.
+    pub fn thread_root(&self) -> Option<&str> {
+        self.root_message_id.as_deref().or_else(|| {
+            let link = self.extra.get("conversationLink")?.as_str()?;
+            link.rsplit_once(";messageid=").map(|(_, root)| root)
+        })
+    }
+
     pub fn is_deleted(&self) -> bool {
         self.properties.get("deletetime").is_some()
     }
 
     pub fn is_edited(&self) -> bool {
         self.properties.get("edittime").is_some()
+    }
+
+    /// Signals that aren't chat history: typing, and read-horizon pushes (no id, so no time).
+    pub fn is_control(&self) -> bool {
+        self.message_type.starts_with("Control/") || self.message_type == "ThreadActivity/MemberConsumptionHorizonUpdate"
     }
 
     /// Reactions grouped by key. `properties.emotions` is an array, or a JSON string of one.
@@ -512,6 +564,38 @@ pub async fn conversation_properties(session: &Session, conversation_id: &str) -
     Ok(conv["properties"].take())
 }
 
+/// The most recent conversations (`{"conversations":[{id, threadProperties{topic, threadType, …}}]}`), newest first.
+pub async fn recent_conversations(session: &Session, page_size: u32) -> Result<serde_json::Value> {
+    let (base, token) = chat_base(session).await?;
+    let resp = session
+        .http()
+        .get(format!("{base}/v1/users/ME/conversations?view=msnp24Equivalent&pageSize={page_size}"))
+        .header("Authentication", format!("skypetoken={token}"))
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(Error::Status("chatsvc conversations", status.as_u16(), resp.text().await?));
+    }
+    Ok(resp.json().await?)
+}
+
+/// A thread with its members and properties (`properties.meeting` for a meeting chat).
+pub async fn thread(session: &Session, thread_id: &str) -> Result<serde_json::Value> {
+    let (base, token) = chat_base(session).await?;
+    let resp = session
+        .http()
+        .get(format!("{base}/v1/threads/{}", encode(thread_id)))
+        .header("Authentication", format!("skypetoken={token}"))
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(Error::Status("chatsvc thread", status.as_u16(), resp.text().await?));
+    }
+    Ok(resp.json().await?)
+}
+
 /// A member's read position in a chat: they have read up to message `read_up_to`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Horizon {
@@ -628,7 +712,25 @@ mod tests {
         assert_eq!(reaction_emoji("like"), "👍");
         assert_eq!(reaction_emoji("2795_heavyplussign"), "➕");
         assert_eq!(reaction_emoji("1f469_200d_1f4bb_womantechnologist"), "👩‍💻");
-        assert_eq!(reaction_emoji("smilebaby"), "smilebaby");
+        assert_eq!(reaction_emoji("smilebaby"), "👶");
+        assert_eq!(reaction_emoji("launch"), "🚀");
+        assert_eq!(reaction_emoji("cwl"), "😂");
+        assert_eq!(reaction_emoji("yes-tone2"), "👍🏼");
+        assert_eq!(reaction_emoji("1f932_palmsuptogether-tone2"), "🤲🏼");
+        assert_eq!(reaction_emoji("korial;0-nde-d4-1914b1a854236026812bf529b27fcc62"), ":korial:");
+        assert_eq!(reaction_emoji("yes;0-nde-d1-d4fc5c794857f2db91c25ef1a2f9bb15"), ":yes:");
+        assert_eq!(reaction_emoji("brandnewkey"), ":brandnewkey:");
+        // Every named key maps to an emoji, never back to text.
+        assert!(NAMED_EMOJI.iter().all(|(k, e)| !e.is_empty() && !e.is_ascii() && reaction_emoji(k) == *e));
+    }
+
+    #[test]
+    fn control_messages() {
+        let m = |t: &str| Message { message_type: t.into(), ..Default::default() };
+        assert!(m("Control/Typing").is_control());
+        assert!(m("ThreadActivity/MemberConsumptionHorizonUpdate").is_control());
+        assert!(!m("ThreadActivity/AddMember").is_control());
+        assert!(!m("RichText/Html").is_control());
     }
 
     #[test]
@@ -638,6 +740,19 @@ mod tests {
         assert_eq!(m.root_message_id.as_deref(), Some("1"));
         let back = serde_json::to_value(&m).unwrap();
         assert_eq!(back["annotationsSummary"]["a"], 1);
+    }
+
+    /// Live shapes (2026-11-19, a channel reply from GET vs the same reply as cached from a Trouter push), anonymised.
+    #[test]
+    fn thread_root_falls_back_to_the_conversation_link() {
+        let link = "https://notifications.skype.net/v1/users/ME/conversations/19:abc@thread.tacv2;messageid=100";
+        let get = format!(r#"{{"id":"200","from":"x","rootMessageId":"100","conversationLink":"{link}"}}"#);
+        let push = format!(r#"{{"id":"200","from":"x","rootMessageId":null,"conversationLink":"{link}"}}"#);
+        let chat = r#"{"id":"300","from":"x","conversationLink":"https://notifications.skype.net/v1/users/ME/conversations/19:abc@thread.v2"}"#;
+        for json in [get.as_str(), push.as_str()] {
+            assert_eq!(serde_json::from_str::<Message>(json).unwrap().thread_root(), Some("100"));
+        }
+        assert_eq!(serde_json::from_str::<Message>(chat).unwrap().thread_root(), None);
     }
 
     #[test]

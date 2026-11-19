@@ -2,6 +2,7 @@
 //! access tokens cached in memory.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -37,7 +38,7 @@ pub const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .user_agent(concat!("msteams-rework/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("parley/", env!("CARGO_PKG_VERSION")))
         .timeout(HTTP_TIMEOUT)
         .connect_timeout(Duration::from_secs(10))
         .build()
@@ -122,6 +123,56 @@ impl Session {
     }
 }
 
+/// Kept in the data folder across a sign-out: not account data.
+const KEEP_ON_SIGN_OUT: &[&str] = &["dev-meeting.json"];
+
+/// Signing out: the stored session, then the local data that came with it. `real()` for the
+/// app; the tests use a throwaway service and folders.
+pub struct SignOut {
+    pub service: String,
+    /// ~/Library/Application Support/Parley: the cache; only `KEEP_ON_SIGN_OUT` stays.
+    pub data_dir: PathBuf,
+    /// ~/Library/Caches/Parley (avatars): deleted.
+    pub cache_dir: PathBuf,
+}
+
+impl SignOut {
+    pub fn real() -> Self {
+        Self {
+            service: secret::SERVICE.into(),
+            data_dir: crate::data_dir(),
+            cache_dir: dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join(crate::APP_DIR),
+        }
+    }
+
+    /// The Keychain item first (what signs us out), then the files; a missing one is fine.
+    /// Whoever has the cache open must have closed it.
+    pub fn run(&self) -> Result<()> {
+        secret::delete_in(&self.service)?;
+        self.wipe().map_err(|e| Error::Other(format!("could not delete the local data: {e}")))
+    }
+
+    fn wipe(&self) -> std::io::Result<()> {
+        match std::fs::read_dir(&self.data_dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    if KEEP_ON_SIGN_OUT.iter().any(|k| entry.file_name() == *k) {
+                        continue;
+                    }
+                    if entry.file_type()?.is_dir() { std::fs::remove_dir_all(entry.path())? } else { std::fs::remove_file(entry.path())? }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        match std::fs::remove_dir_all(&self.cache_dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +186,53 @@ mod tests {
         let result = tokio::time::timeout(HTTP_TIMEOUT * 4, http_client().get(url).send()).await;
         assert!(result.expect("request hung past the client timeout").unwrap_err().is_timeout());
         drop(listener);
+    }
+
+    fn temp_sign_out(tag: &str) -> SignOut {
+        let root = std::env::temp_dir().join(format!("parley-signout-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        SignOut {
+            service: format!("parley-signouttest-{tag}-{}", std::process::id()),
+            data_dir: root.join("Application Support/Parley"),
+            cache_dir: root.join("Caches/Parley"),
+        }
+    }
+
+    #[test]
+    fn wipe_keeps_only_the_dev_meeting() {
+        let out = temp_sign_out("wipe");
+        std::fs::create_dir_all(out.cache_dir.join("avatars")).unwrap();
+        std::fs::write(out.cache_dir.join("avatars/abc.png"), "png").unwrap();
+        std::fs::create_dir_all(out.data_dir.join("sub")).unwrap();
+        for f in ["cache.sqlite", "cache.sqlite-wal", "cache.sqlite-shm", "sub/x", "dev-meeting.json"] {
+            std::fs::write(out.data_dir.join(f), "x").unwrap();
+        }
+        out.wipe().unwrap();
+        let left: Vec<_> = std::fs::read_dir(&out.data_dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["dev-meeting.json"]);
+        assert!(!out.cache_dir.exists());
+        // Again, with nothing left to delete (or never created).
+        out.wipe().unwrap();
+        temp_sign_out("never").wipe().unwrap();
+        let _ = std::fs::remove_dir_all(out.data_dir.parent().unwrap().parent().unwrap());
+    }
+
+    /// A fake session in a throwaway Keychain item, signed out, then gone (writes to the login
+    /// Keychain, so not by default): `cargo test -p teams-core sign_out -- --ignored`.
+    #[test]
+    #[ignore]
+    fn sign_out_end_to_end() {
+        let out = temp_sign_out("e2e");
+        let account = Account { tenant: "t".into(), oid: "o".into(), name: "Fake".into(), upn: "fake@example.com".into(), refresh_token: "not-a-token".into() };
+        secret::save_to(&out.service, &serde_json::to_string(&account).unwrap()).unwrap();
+        std::fs::create_dir_all(&out.data_dir).unwrap();
+        std::fs::write(out.data_dir.join("cache.sqlite"), "db").unwrap();
+        assert!(secret::load_from(&out.service).unwrap().is_some());
+
+        out.run().unwrap();
+        assert_eq!(secret::load_from(&out.service).unwrap(), None);
+        assert!(!out.data_dir.join("cache.sqlite").exists());
+        out.run().unwrap(); // signed out already: nothing to do, no error
+        let _ = std::fs::remove_dir_all(out.data_dir.parent().unwrap().parent().unwrap());
     }
 }

@@ -1,12 +1,13 @@
 //! Main window: sign-in gate, left rail, list pane and conversation pane.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Context, Div, Entity, FontWeight, Hsla, ListAlignment, ListState,
-    SharedString, SystemNotification, Window, deferred, div, list, prelude::*, pulsating_between, px, rgb,
+    PromptLevel, SharedString, SystemNotification, Window, deferred, div, list, prelude::*, pulsating_between, px, rems, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::menu::DropdownMenu;
@@ -17,7 +18,10 @@ use gpui_component::{ActiveTheme, Disableable, Icon, Sizable, avatar::Avatar};
 use gpui_kit_assets::IconName;
 use teams_core::Session;
 use teams_core::activity::{self, Activity, Kind};
+use teams_core::chat::Message;
 use teams_core::csa::Chat;
+use teams_core::richtext::{self, Display};
+use teams_core::cards;
 use teams_core::presence::{self, Availability};
 use teams_core::search::{MessageHit, PersonHit};
 
@@ -25,16 +29,21 @@ use crate::search::{Results, SearchTab};
 use teams_core::session::http_client;
 use tokio::sync::mpsc;
 
-use crate::backend::{Backend, FolderOp, SidebarData, UiEvent};
-use crate::calendar::{CalendarView, OpenConversation};
+use crate::backend::{Backend, CallTarget, FolderOp, SidebarData, UiEvent};
+use crate::calendar::{CalendarView, JoinMeeting, OpenConversation};
+use crate::call::{CallClosed, CallMinimized, CallView};
+use crate::calls::CallsView;
 use crate::chat_list::{self, Filter, Item, RowKind, Section};
-use crate::conversation::{ConversationView, JumpMissed, OpenChatWith, format_time};
+use crate::conversation::{ConversationView, JumpMissed, OpenChatWith, OpenLink, format_time};
 use crate::platform;
-use crate::settings::{Settings, ThemePref};
-use crate::theme;
+use crate::prejoin::{JoinNow, JoinOptions, PreJoinCancelled, PreJoinSettings, PreJoinView};
+use crate::settings::{MessageLayout, Settings, ShareFrameRate, ShareResolution, ThemePref};
+use crate::theme::{self, Zoom};
 use crate::stats::StatsView;
+use teams_media::audio::{AudioConfig, DeviceInfo, Sink, Source};
 
-const CHAT_ROW_HEIGHT: f32 = 64.;
+/// In rems, so rows grow with the zoom (64 px at 100 %).
+const CHAT_ROW_HEIGHT: f32 = 4.;
 /// Like Teams: no input for this long reports you as Away.
 const IDLE_AFTER_SECS: f64 = 5. * 60.;
 const IDLE_CHECK_EVERY: Duration = Duration::from_secs(30);
@@ -46,6 +55,7 @@ enum Tab {
     Activity,
     Chat,
     Calendar,
+    Calls,
 }
 
 /// Startup splash until the first chat list (cached or synced) is ready.
@@ -83,10 +93,11 @@ fn render_splash(cx: &App) -> AnyElement {
                 .text_3xl()
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(0xFFFFFF))
-                .child("T")
+                .child("P")
                 .with_animation("splash-mark", Animation::new(std::time::Duration::from_millis(1600)).repeat().with_max_fps(30.).with_easing(pulsating_between(0.7, 1.)), |d, o| d.opacity(o)),
         )
-        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child("msteams"))
+        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child(crate::APP_NAME))
+        .child(div().text_sm().text_color(theme.muted_foreground).child("Invoke the right of parley."))
         .child(div().flex().gap_2().children((0..3).map(dot)))
         .into_any_element()
 }
@@ -165,6 +176,9 @@ enum RowPicture {
     Team(String),
 }
 
+/// Shown under the Screen sharing settings when they go past what Teams sends (docs/calling.md §15).
+const SHARE_BEYOND_TEAMS_HINT: &str = "More than Teams itself sends (1080p, 30 fps). The meeting server accepts it, but viewers on slow connections or older devices may get a choppier picture, or none.";
+
 pub struct Shell {
     state: State,
     tab: Tab,
@@ -219,6 +233,17 @@ pub struct Shell {
     /// Indices into `activities` currently shown.
     activity_items: Vec<usize>,
     calendar: Option<Entity<CalendarView>>,
+    /// Call history; made at sign-in for the missed-calls badge.
+    calls: Option<Entity<CallsView>>,
+    /// The call in progress (M11) and whether its screen is up (else a bar to return).
+    call: Option<Entity<CallView>>,
+    call_visible: bool,
+    /// The pre-join screen and the meeting it joins; it covers the window like the call screen.
+    prejoin: Option<(Entity<PreJoinView>, teams_core::calling::MeetingRef)>,
+    /// Settings → Devices: (inputs, outputs), listed when the page is first shown.
+    audio_devices: Option<(Vec<DeviceInfo>, Vec<DeviceInfo>)>,
+    /// Cameras for Settings → Devices, listed with the audio devices.
+    cameras: Vec<DeviceInfo>,
     search_input: Option<Entity<InputState>>,
     /// Top search bar and its suggestions dropdown.
     top_search: Option<Entity<InputState>>,
@@ -226,7 +251,7 @@ pub struct Shell {
     suggestions_open: bool,
     /// Results page in the main area (`None` = normal view).
     search: Option<SearchResults>,
-    /// Dev aid (`MSTEAMS_DEBUG_OPEN=jump:<q>`): open the first message hit once results arrive.
+    /// Dev aid (`PARLEY_DEBUG_OPEN=jump:<q>`): open the first message hit once results arrive.
     debug_jump: bool,
 }
 
@@ -288,6 +313,12 @@ impl Shell {
             activity_list: ListState::new(0, ListAlignment::Top, px(600.)),
             activity_items: Vec::new(),
             calendar: None,
+            calls: None,
+            call: None,
+            call_visible: false,
+            prejoin: None,
+            audio_devices: None,
+            cameras: Vec::new(),
             search_input: None,
             top_search: None,
             suggestions: Vec::new(),
@@ -307,6 +338,28 @@ impl Shell {
                 });
             }
         });
+        // ⌘= / ⌘- / ⌘0 (main.rs) set the global zoom; keep it in the settings. A `PARLEY_DEBUG_ZOOM` run never saves it.
+        cx.observe_global::<Zoom>(|shell, cx| {
+            // Row heights were measured at the old size.
+            shell.chat_list.remeasure();
+            shell.activity_list.remeasure();
+            if let Some(c) = &shell.conversation {
+                c.read(cx).remeasure();
+            }
+            let zoom = Zoom::current(cx).0;
+            if zoom == shell.settings.zoom || std::env::var_os("PARLEY_DEBUG_ZOOM").is_some() {
+                return;
+            }
+            shell.settings.zoom = zoom;
+            if let Some(backend) = shell.backend() {
+                backend.save_settings(&shell.settings);
+            }
+        })
+        .detach();
+        // Dev aid for screenshots: the welcome screen, without reading or touching the session.
+        if std::env::var_os("PARLEY_DEBUG_SIGNED_OUT").is_some() {
+            return shell;
+        }
         match Session::restore(http_client()) {
             Ok(session) => shell.start(session, cx),
             Err(teams_core::Error::NotLoggedIn) => {}
@@ -319,10 +372,145 @@ impl Shell {
     pub fn watch_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window_active = window.is_window_active();
         cx.observe_window_activation(window, |shell, window, cx| shell.set_window_active(window.is_window_active(), cx)).detach();
+        // A call is always left, whatever ends the app: closing the window or quitting.
+        let shell = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            if let Some(shell) = shell.upgrade() {
+                shell.read(cx).leave_call_blocking(cx);
+            }
+            true
+        });
+        cx.on_app_quit(|shell, cx| {
+            shell.leave_call_blocking(cx);
+            async {}
+        })
+        .detach();
+    }
+
+    /// Leaves the running call, if any (menu bar icon).
+    pub fn leave_call(&mut self, cx: &mut Context<Self>) {
+        if let Some(call) = &self.call {
+            call.update(cx, |call, cx| call.leave(cx));
+        }
+    }
+
+    /// What the menu bar icon shows.
+    pub fn tray_state(&self, cx: &App) -> crate::tray::State {
+        crate::tray::State {
+            status: matches!(self.state, State::Ready(_)).then(|| self.my_presence.as_ref().map(|(a, _)| *a)).flatten(),
+            unread: self.unread_count(),
+            in_call: self.call.as_ref().is_some_and(|call| !call.read(cx).ended()),
+            signed_in: matches!(self.state, State::Ready(_)),
+        }
+    }
+
+    fn leave_call_blocking(&self, cx: &App) {
+        if let Some(call) = &self.call {
+            call.read(cx).leave_blocking();
+        }
+    }
+
+    /// Starts a call with the saved devices and shows its screen. One call at a time.
+    fn start_call(&mut self, target: CallTarget, title: SharedString, join: JoinOptions, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        if self.call.is_some() {
+            self.call_visible = true;
+            cx.notify();
+            return;
+        }
+        let processing = self.settings.audio_processing();
+        let mut audio = AudioConfig { source: Source::Mic(self.settings.mic_device.clone()), sink: Sink::Speaker(self.settings.speaker_device.clone()), processing };
+        // Dev aid for automated runs: a test tone or silence out, nothing played, never the mic.
+        match std::env::var("PARLEY_DEBUG_CALL_AUDIO").as_deref() {
+            Ok("tone") => audio = AudioConfig { source: Source::Tone, sink: Sink::Discard, processing },
+            Ok("silence") => audio = AudioConfig { source: Source::Silence, sink: Sink::Discard, processing },
+            _ => {}
+        }
+        // A meeting's chat, for the in-call Chat panel.
+        let chat = match &target {
+            CallTarget::Meeting(m) => Some((m.thread_id.clone(), self.members(&m.thread_id))),
+            _ => None,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let handle = backend.start_call(target, audio, join.muted, self.settings.share_quality(), self.settings.camera_device.clone(), tx);
+        let view = cx.new(|cx| CallView::new(backend, handle, rx, title, join, cx));
+        if let Some((thread, members)) = chat {
+            view.update(cx, |call, _| call.set_chat(thread, members));
+        }
+        cx.subscribe(&view, |shell, _, _: &CallClosed, cx| {
+            shell.call = None;
+            shell.call_visible = false;
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&view, |shell, _, _: &CallMinimized, cx| {
+            shell.call_visible = false;
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        self.call = Some(view);
+        self.call_visible = true;
+        cx.notify();
+    }
+
+    /// The dev meeting (`PARLEY_DEBUG_OPEN=call:dev` / `prejoin:dev`) through [`Self::join_meeting`].
+    fn join_dev_meeting(&mut self, title: SharedString, source: &str, prejoin: bool, cx: &mut Context<Self>) {
+        match self.backend().and_then(|b| crate::call::dev_meeting(&b)) {
+            Some(m) => self.join_meeting(m, title, source, prejoin, cx),
+            None => self.notify_error("No dev test meeting (run probe call dev-meeting-restore)", cx),
+        }
+    }
+
+    /// Every in-app join goes through here and logs what asked for it (`source`), with our own
+    /// frames of the call stack in debug builds. `prejoin`: the pre-join screen first (Join
+    /// buttons, meeting links); without it the call starts at once, unmuted with the camera off (`call:dev`).
+    fn join_meeting(&mut self, m: teams_core::calling::MeetingRef, title: SharedString, source: &str, prejoin: bool, cx: &mut Context<Self>) {
+        log::info!("call: join requested by {source}");
+        #[cfg(debug_assertions)]
+        {
+            let trace = std::backtrace::Backtrace::force_capture().to_string();
+            let frames: Vec<&str> = trace.lines().map(str::trim).filter(|l| l.contains("parley::")).take(8).collect();
+            log::info!("call: join stack: {}", frames.join(" < "));
+        }
+        if prejoin && self.call.is_none() {
+            self.open_prejoin(m, title, cx);
+        } else {
+            self.start_call(CallTarget::Meeting(m), title, JoinOptions::default(), cx);
+        }
+    }
+
+    fn open_prejoin(&mut self, meeting: teams_core::calling::MeetingRef, title: SharedString, cx: &mut Context<Self>) {
+        if self.prejoin.is_some() {
+            return;
+        }
+        let settings = self.settings.clone();
+        let view = cx.new(|cx| PreJoinView::new(title.clone(), settings, cx));
+        cx.subscribe(&view, |shell, _, e: &PreJoinSettings, cx| {
+            let new = e.0.clone();
+            shell.update_settings(cx, |s| *s = new);
+        })
+        .detach();
+        cx.subscribe(&view, move |shell, _, e: &JoinNow, cx| {
+            if let Some((_, m)) = shell.prejoin.take() {
+                shell.start_call(CallTarget::Meeting(m), title.clone(), e.0, cx);
+            }
+        })
+        .detach();
+        cx.subscribe(&view, |shell, _, _: &PreJoinCancelled, cx| {
+            shell.prejoin = None;
+            cx.notify();
+        })
+        .detach();
+        self.prejoin = Some((view, meeting));
+        cx.notify();
     }
 
     fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
         self.window_active = active;
+        if let Some(call) = self.call.clone() {
+            call.update(cx, |call, cx| call.set_window_active(active, cx));
+        }
         let Some(view) = self.conversation.clone() else { return };
         view.update(cx, |view, _| view.set_window_active(active));
         // Back in front: the open chat is being read again.
@@ -344,6 +532,7 @@ impl Shell {
                 return;
             }
         };
+        backend.exit_on_signal();
         // Re-render the open conversation whenever a downloaded image arrives.
         cx.spawn(async move |this, cx| {
             while image_rx.recv().await.is_some() {
@@ -361,7 +550,11 @@ impl Shell {
         })
         .detach();
         self.settings = backend.settings();
+        // `PARLEY_DEBUG_ZOOM=<percent>` overrides the saved zoom (screenshots).
+        let zoom = std::env::var("PARLEY_DEBUG_ZOOM").ok().and_then(|z| z.parse().ok()).unwrap_or(self.settings.zoom);
+        Zoom(zoom).apply(cx);
         theme::apply(self.settings.theme, None, cx);
+        self.settings.message_layout.apply(cx);
         if !self.settings.show_resource_bar {
             self.stats = None;
         }
@@ -388,41 +581,91 @@ impl Shell {
             }
         })
         .detach();
-        // Auto-away: report idle/active to the presence service when it changes.
+        // Auto-away: report idle/active to the presence service when it changes, until signed out.
         let idle_backend = backend.clone();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(IDLE_CHECK_EVERY).await;
                 let idle = platform::idle_seconds() >= IDLE_AFTER_SECS;
                 let alive = this.update(cx, |shell, _| {
+                    if !shell.backend().is_some_and(|b| Arc::ptr_eq(&b, &idle_backend)) {
+                        return false;
+                    }
                     if shell.idle != idle {
                         shell.idle = idle;
                         idle_backend.report_idle(idle);
                     }
+                    true
                 });
-                if alive.is_err() {
+                if !alive.unwrap_or(false) {
                     break;
                 }
             }
         })
         .detach();
         // Dev aid: post one notification at startup to check bundle/permission plumbing.
-        if std::env::var_os("MSTEAMS_DEBUG_NOTIFY").is_some() {
+        if std::env::var_os("PARLEY_DEBUG_NOTIFY").is_some() {
             cx.show_system_notification(SystemNotification {
                 tag: "48:notes".into(),
-                title: "msteams".into(),
+                title: crate::APP_NAME.into(),
                 body: "Notifications are working.".into(),
                 actions: Vec::new(),
             });
         }
         self.state = State::Ready(backend);
+        // Dev aid for screenshots without Accessibility access: real input events through gpui,
+        // e.g. `PARLEY_DEBUG_CLICKS="wait:12;move:400,300;right:400,300;key:escape"` (points from the
+        // top-left of the content, under the 28 pt title bar; steps are 1.5 s apart after sign-in;
+        // `press:x,y` clicks without moving the pointer there first).
+        if let Ok(spec) = std::env::var("PARLEY_DEBUG_CLICKS") {
+            let spec: &'static str = spec.leak(); // `Keystroke::parse` wants 'static; read once
+            cx.spawn(async move |_, cx| {
+                for step in spec.split(';').map(str::trim) {
+                    let (kind, arg) = step.split_once(':').unwrap_or((step, ""));
+                    let point = arg.split_once(',').and_then(|(x, y)| Some(gpui::point(px(x.parse().ok()?), px(y.parse().ok()?))));
+                    let wait = if kind == "wait" { arg.parse().unwrap_or(1.) } else { 1.5 };
+                    cx.background_executor().timer(Duration::from_secs_f32(wait)).await;
+                    let inputs: Vec<gpui::PlatformInput> = match (kind, point) {
+                        ("move", Some(position)) => vec![gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position, ..Default::default() })],
+                        ("left" | "right", Some(position)) => {
+                            let button = if kind == "left" { gpui::MouseButton::Left } else { gpui::MouseButton::Right };
+                            vec![
+                                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position, ..Default::default() }),
+                                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button, position, click_count: 1, ..Default::default() }),
+                                gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button, position, click_count: 1, ..Default::default() }),
+                            ]
+                        }
+                        // Down and up with no pointer move, like gpui's accessibility press.
+                        ("press", Some(position)) => vec![
+                            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button: gpui::MouseButton::Left, position, click_count: 1, ..Default::default() }),
+                            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button: gpui::MouseButton::Left, position, click_count: 1, ..Default::default() }),
+                        ],
+                        ("key", _) => gpui::Keystroke::parse(arg)
+                            .map(|keystroke| vec![gpui::PlatformInput::KeyDown(gpui::KeyDownEvent { keystroke, is_held: false, prefer_character_input: false })])
+                            .unwrap_or_default(),
+                        _ => Vec::new(),
+                    };
+                    let _ = cx.update(|cx| {
+                        let Some(window) = cx.windows().first().cloned() else { return };
+                        let _ = window.update(cx, |_, window, cx| {
+                            for input in inputs {
+                                window.dispatch_event(input, cx);
+                            }
+                        });
+                    });
+                }
+            })
+            .detach();
+        }
         // Dev aid for screenshots/tests: open the n-th chat, a conversation id, `tab:<name>`,
-        // `jump:<query>` (first message hit), `suggest:<query>` (results + dropdown) or `activity:<n>`.
-        if let Ok(target) = std::env::var("MSTEAMS_DEBUG_OPEN") {
+        // `jump:<query>` (first message hit), `suggest:<query>` (results + dropdown), `activity:<n>`
+        // or `link:<Teams deep link>` (as if clicked in a message).
+        if let Ok(target) = std::env::var("PARLEY_DEBUG_OPEN") {
             let tab = match target.as_str() {
                 "tab:activity" => Some(Tab::Activity),
                 "tab:teams" => Some(Tab::Chat),
                 "tab:calendar" => Some(Tab::Calendar),
+                "tab:calls" => Some(Tab::Calls),
                 "tab:settings" => {
                     self.show_settings = true;
                     None
@@ -458,9 +701,68 @@ impl Shell {
                     })
                     .detach();
                 }
+            } else if let Some(what) = target.strip_prefix("call:") {
+                // `call:echo` (test call) or `call:dev` (the dev meeting); left after 60 s,
+                // so a killed screenshot instance never leaves a call behind. `call:dev:<n>`:
+                // n calls in a row, each after 90 s idle (memory checks across calls in one process).
+                let (what, cycles) = what.split_once(':').map_or((what, 1), |(w, n)| (w, n.parse().unwrap_or(1).clamp(1, 5)));
+                let what = what.to_string();
+                cx.spawn(async move |this, cx| {
+                    for _ in 0..cycles {
+                        if cycles > 1 {
+                            cx.background_executor().timer(Duration::from_secs(90)).await;
+                        }
+                        let joined = this.update(cx, |shell, cx| {
+                            if what == "dev" {
+                                shell.join_dev_meeting(crate::call::DEV_MEETING_TITLE.into(), "PARLEY_DEBUG_OPEN=call:dev", false, cx);
+                            } else {
+                                shell.start_call(CallTarget::EchoTest, "Test call".into(), JoinOptions::default(), cx);
+                            }
+                        });
+                        if joined.is_err() {
+                            break;
+                        }
+                        cx.background_executor().timer(Duration::from_secs(60)).await;
+                        let _ = this.update(cx, |shell, cx| {
+                            if let Some(c) = &shell.call {
+                                c.update(cx, |c, _| c.leave_blocking());
+                            }
+                        });
+                    }
+                })
+                .detach();
+            } else if let Some(what) = target.strip_prefix("prejoin:dev") {
+                // The dev meeting's pre-join screen. `prejoin:dev:join`: camera on and mic off
+                // there, Join now after 8 s, left after 60 s (the choices carried into the call).
+                self.join_dev_meeting(crate::call::DEV_MEETING_TITLE.into(), "PARLEY_DEBUG_OPEN=prejoin:dev", true, cx);
+                if what == ":join" {
+                    if let Some((p, _)) = &self.prejoin {
+                        p.update(cx, |p, cx| {
+                            p.toggle_camera(cx);
+                            p.toggle_mic(cx);
+                        });
+                    }
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(8)).await;
+                        let _ = this.update(cx, |shell, cx| {
+                            if let Some((p, _)) = shell.prejoin.clone() {
+                                p.update(cx, |p, cx| p.join_now(cx));
+                            }
+                        });
+                        cx.background_executor().timer(Duration::from_secs(60)).await;
+                        let _ = this.update(cx, |shell, cx| {
+                            if let Some(c) = &shell.call {
+                                c.update(cx, |c, _| c.leave_blocking());
+                            }
+                        });
+                    })
+                    .detach();
+                }
             } else if let Some(q) = target.strip_prefix("jump:") {
                 self.debug_jump = true;
                 self.run_search(q.to_string(), cx);
+            } else if let Some(url) = target.strip_prefix("link:") {
+                self.open_link(url, cx);
             } else if let Some(n) = target.strip_prefix("activity:") {
                 // Opens the n-th cached Activity item's source without marking it read.
                 self.tab = Tab::Activity;
@@ -486,6 +788,23 @@ impl Shell {
         }
         self.sync(cx);
         self.load_activity(cx);
+        self.load_calls(cx);
+    }
+
+    fn load_calls(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        let view = cx.new(|cx| CallsView::new(backend, cx));
+        cx.subscribe(&view, |shell, _, e: &OpenConversation, cx| {
+            shell.tab = Tab::Chat;
+            shell.open(e.id.clone(), e.title.clone(), cx);
+        })
+        .detach();
+        cx.subscribe(&view, |shell, _, e: &OpenChatWith, cx| shell.open_chat_with(&e.0, cx)).detach();
+        cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        if self.tab == Tab::Calls {
+            view.update(cx, |v, cx| v.mark_seen(cx));
+        }
+        self.calls = Some(view);
     }
 
     /// Activity feed: cache first, then the server.
@@ -606,19 +925,43 @@ impl Shell {
     /// Opens an Activity item's chat or channel at its message.
     fn open_activity_source(&mut self, a: &Activity, cx: &mut Context<Self>) {
         let Some(thread) = a.thread_id.clone() else { return };
-        let title = self
+        let fallback = a.location.clone().unwrap_or_else(|| a.actor.clone());
+        let title = self.thread_title(&thread).unwrap_or_else(|| fallback.into());
+        self.open(thread.clone(), title, cx);
+        if let Some(id) = a.message_id.clone() {
+            self.jump_to(&thread, id, None, cx);
+        }
+    }
+
+    /// A chat's title or "Team › Channel"; `None` for a conversation we don't have.
+    fn thread_title(&self, thread: &str) -> Option<SharedString> {
+        self
             .chats
             .iter()
             .find(|r| r.id == thread)
             .map(|r| r.title.clone())
             .or_else(|| {
                 let data = self.data.as_ref()?;
-                data.sidebar.channel(&thread).map(|(t, c)| SharedString::from(format!("{} › {}", t.display_name, c.display_name)))
+                data.sidebar.channel(thread).map(|(t, c)| SharedString::from(format!("{} › {}", t.display_name, c.display_name)))
             })
-            .unwrap_or_else(|| a.location.clone().unwrap_or_else(|| a.actor.clone()).into());
-        self.open(thread.clone(), title, cx);
-        if let Some(id) = a.message_id.clone() {
-            self.jump_to(&thread, id, None, cx);
+    }
+
+    /// A Teams deep link from a message: its chat or channel (at the message) in-app; the browser
+    /// for one we don't have.
+    fn open_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        let target = crate::links::target(url);
+        let title = target.as_ref().and_then(|t| self.thread_title(&t.conv));
+        let (Some(target), Some(title)) = (target, title) else {
+            if teams_core::richtext::is_safe_link(url) {
+                cx.open_url(url);
+            }
+            return;
+        };
+        self.search = None;
+        self.tab = Tab::Chat;
+        self.open(target.conv.clone(), title, cx);
+        if let Some(id) = target.message {
+            self.jump_to(&target.conv, id, None, cx);
         }
     }
 
@@ -1009,7 +1352,11 @@ impl Shell {
                         .child(div().w_full().text_xs().text_color(theme.muted_foreground).truncate().child(crate::search::file_location(&f.url, &f.location)))
                         .child(div().text_xs().text_color(theme.muted_foreground).child(format!("Modified by {} · {when}", f.modified_by)))
                         .children((!f.summary.is_empty()).then(|| div().w_full().text_sm().line_clamp(2).child(f.summary.clone())))
-                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                        .on_click(move |_, _, cx| {
+                            if teams_core::richtext::is_safe_link(&url) {
+                                cx.open_url(&url);
+                            }
+                        }),
                 );
             }
         }
@@ -1095,7 +1442,7 @@ impl Shell {
             .with_priority(1)
         });
         div()
-            .h(px(48.))
+            .h(rems(3.))
             .flex_none()
             .flex()
             .items_center()
@@ -1106,7 +1453,7 @@ impl Shell {
             .child(
                 div()
                     .relative()
-                    .w(px(560.))
+                    .w(rems(35.))
                     .on_key_down(cx.listener(|shell, ev: &gpui::KeyDownEvent, window, cx| {
                         if ev.keystroke.key == "escape" {
                             shell.suggestions_open = false;
@@ -1194,24 +1541,14 @@ impl Shell {
                 shell.open(e.id.clone(), e.title.clone(), cx);
             })
             .detach();
+            cx.subscribe(&view, |shell, _, e: &JoinMeeting, cx| shell.join_meeting(e.meeting.clone(), e.title.clone(), &e.source, true, cx)).detach();
             self.calendar = Some(view);
         }
         self.calendar.clone()
     }
 
     fn row_avatar(&self, row: &ChatRow) -> Avatar {
-        let Some(backend) = self.backend() else { return Avatar::new().name(avatar_name(&row.name)) };
-        let image = match &row.picture {
-            _ if row.partner.is_some() => return self.avatar_for(row.partner.as_deref(), &row.name),
-            RowPicture::Group(members) => backend.group_avatar(&row.id, members.clone()),
-            RowPicture::Team(group) => backend.team_avatar(group, &row.name),
-            RowPicture::Initials => None,
-        };
-        let avatar = Avatar::new().name(avatar_name(&row.name));
-        match image {
-            Some(img) => avatar.src(gpui::ImageSource::Image(img)),
-            None => avatar,
-        }
+        picture_avatar(self.backend().as_deref(), &row.id, &row.name, row.partner.as_deref(), &row.picture)
     }
 
     fn avatar_for(&self, mri: Option<&str>, name: &str) -> Avatar {
@@ -1234,7 +1571,15 @@ impl Shell {
             UiEvent::Message { conv, .. } if conv == activity::FEED => {
                 self.set_activities(&backend.cached_window(activity::FEED, 100));
             }
+            UiEvent::Message { conv, .. } if conv == teams_core::calls::CALL_LOGS => {
+                if let Some(calls) = &self.calls {
+                    calls.update(cx, |v, cx| v.reload(cx));
+                }
+            }
             UiEvent::Message { conv, message, new } => {
+                if let Some(call) = self.call.clone() {
+                    call.update(cx, |call, cx| call.chat_message(&conv, &message, new, cx));
+                }
                 let open = self.conversation.as_ref().filter(|c| c.read(cx).conv() == conv).cloned();
                 if let Some(view) = &open {
                     view.update(cx, |view, cx| view.reload(cx));
@@ -1246,8 +1591,9 @@ impl Shell {
                     Some(ix) => {
                         let mut row = self.chats.remove(ix);
                         let real = !message.is_deleted() && !message.message_type.starts_with("ThreadActivity");
-                        if real {
-                            row.preview = preview(&message.content).into();
+                        if !message.is_deleted() {
+                            let names = self.data.as_ref().map(|d| &d.names);
+                            row.preview = message_preview(&message, &|mri| names.and_then(|n| n.get(mri).cloned())).into();
                             row.time = format_time(message.arrival_ms()).into();
                         }
                         let looking = open.is_some() && self.window_active;
@@ -1332,6 +1678,14 @@ impl Shell {
         cx.notify();
     }
 
+    /// Saves the change and applies it to the running call, if any.
+    fn set_audio_processing(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
+        self.update_settings(cx, f);
+        if let Some(call) = &self.call {
+            call.read(cx).handle.set_processing(self.settings.audio_processing());
+        }
+    }
+
     fn set_show_resource_bar(&mut self, show: bool, cx: &mut Context<Self>) {
         self.settings.show_resource_bar = show;
         if let Some(backend) = self.backend() {
@@ -1368,7 +1722,9 @@ impl Shell {
                 .child(control)
         };
         div()
+            .id("settings")
             .size_full()
+            .overflow_y_scroll()
             .p_8()
             .flex()
             .flex_col()
@@ -1403,6 +1759,114 @@ impl Shell {
                     .into_any_element(),
                 theme,
             ))
+            .child(section("Devices"))
+            .children(self.audio_devices.as_ref().map(|(inputs, outputs)| {
+                let shell = cx.entity().downgrade();
+                // A Teams-style dropdown: the current device, the list on click.
+                let picker = |kind: &'static str, list: &[DeviceInfo], current: Option<&String>| {
+                    let mut choices = vec![(None, "System default".to_string())];
+                    choices.extend(list.iter().map(|d| (Some(d.id.clone()), d.name.clone())));
+                    let label = choices.iter().find(|(id, _)| id.as_ref() == current).map_or("System default".to_string(), |(_, n)| n.clone());
+                    let (shell, current) = (shell.clone(), current.cloned());
+                    Button::new(kind).outline().small().label(label).dropdown_caret(true).dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |mut menu, _, _| {
+                        for (id, name) in choices.clone() {
+                            let (shell, checked) = (shell.clone(), id == current);
+                            menu = menu.item(PopupMenuItem::new(name).checked(checked).on_click(move |_, _, cx| {
+                                let id = id.clone();
+                                if let Some(s) = shell.upgrade() {
+                                    s.update(cx, |s, cx| {
+                                        s.update_settings(cx, |st| match kind {
+                                            "mic" => st.mic_device = id,
+                                            "speaker" => st.speaker_device = id,
+                                            _ => st.camera_device = id,
+                                        })
+                                    });
+                                }
+                            }));
+                        }
+                        menu
+                    })
+                    .into_any_element()
+                };
+                div()
+                    .child(setting("Microphone", "Used from the next call on.", picker("mic", inputs, self.settings.mic_device.as_ref()), theme))
+                    .child(setting("Speaker", "Used from the next call on.", picker("speaker", outputs, self.settings.speaker_device.as_ref()), theme))
+                    .child(setting("Camera", "Used from the next call on.", picker("camera", &self.cameras, self.settings.camera_device.as_ref()), theme))
+            }))
+            .child(setting(
+                "Echo cancellation",
+                "Lets you use speakers without the others hearing an echo.",
+                Switch::new("echo-cancellation")
+                    .checked(self.settings.echo_cancellation)
+                    .on_change(cx.listener(|shell, v: &bool, _, cx| shell.set_audio_processing(cx, |s| s.echo_cancellation = *v)))
+                    .into_any_element(),
+                theme,
+            ))
+            .child(setting(
+                "Noise suppression",
+                "Reduces background noise from your microphone.",
+                Switch::new("noise-suppression")
+                    .checked(self.settings.noise_suppression)
+                    .on_change(cx.listener(|shell, v: &bool, _, cx| shell.set_audio_processing(cx, |s| s.noise_suppression = *v)))
+                    .into_any_element(),
+                theme,
+            ))
+            .child(setting(
+                "Test call",
+                "Call the Teams echo bot: record a short message and hear it played back.",
+                Button::new("test-call")
+                    .label("Make a test call")
+                    .small()
+                    .disabled(self.call.is_some())
+                    .on_click(cx.listener(|shell, _, _, cx| shell.start_call(CallTarget::EchoTest, "Test call".into(), JoinOptions::default(), cx)))
+                    .into_any_element(),
+                theme,
+            ))
+            .child(section("Screen sharing"))
+            .child({
+                let shell = cx.entity().downgrade();
+                // A dropdown of fixed choices; `set` stores the picked index.
+                let choice = |id: &'static str, labels: Vec<&'static str>, current: usize, set: fn(&mut Settings, usize)| {
+                    let shell = shell.clone();
+                    Button::new(id).outline().small().label(labels[current]).dropdown_caret(true).dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |mut menu, _, _| {
+                        for (i, label) in labels.iter().enumerate() {
+                            let shell = shell.clone();
+                            menu = menu.item(PopupMenuItem::new(*label).checked(i == current).on_click(move |_, _, cx| {
+                                if let Some(s) = shell.upgrade() {
+                                    s.update(cx, |s, cx| s.update_settings(cx, |st| set(st, i)));
+                                }
+                            }));
+                        }
+                        menu
+                    })
+                    .into_any_element()
+                };
+                let (res, fps) = (self.settings.share_resolution, self.settings.share_frame_rate);
+                div()
+                    .child(setting(
+                        "Resolution",
+                        "Auto shares like Teams, at most 1080p. Used from the next call on.",
+                        choice(
+                            "share-res",
+                            ShareResolution::ALL.map(ShareResolution::label).to_vec(),
+                            ShareResolution::ALL.iter().position(|r| *r == res).unwrap_or(0),
+                            |st, i| st.share_resolution = ShareResolution::ALL[i],
+                        ),
+                        theme,
+                    ))
+                    .child(setting(
+                        "Frame rate",
+                        "The most per second; still pages and documents go at 15 or less. Used from the next call on.",
+                        choice(
+                            "share-fps",
+                            ShareFrameRate::ALL.map(ShareFrameRate::label).to_vec(),
+                            ShareFrameRate::ALL.iter().position(|f| *f == fps).unwrap_or(0),
+                            |st, i| st.share_frame_rate = ShareFrameRate::ALL[i],
+                        ),
+                        theme,
+                    ))
+                    .children(self.settings.share_beyond_teams().then(|| div().py_2().text_xs().text_color(theme.danger).child(SHARE_BEYOND_TEAMS_HINT)))
+            })
             .child(section("Appearance"))
             .child(setting(
                 "Show resource usage bar",
@@ -1433,6 +1897,33 @@ impl Shell {
                             .when(active, |d| d.text_color(theme.primary))
                             .child(format!("{pref:?}"))
                             .on_click(cx.listener(move |shell, _, window, cx| shell.set_theme(pref, window, cx)))
+                    }))
+                    .into_any_element(),
+                theme,
+            ))
+            .child(setting(
+                "Message layout",
+                "Teams lines up every message on the left; Bubbles puts yours on the right.",
+                div()
+                    .flex()
+                    .gap_1()
+                    .children([(MessageLayout::Teams, "Teams"), (MessageLayout::Bubbles, "Bubbles")].into_iter().map(|(layout, label)| {
+                        let active = self.settings.message_layout == layout;
+                        div()
+                            .id(SharedString::from(format!("layout-{label}")))
+                            .px_3()
+                            .py_1()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(if active { theme.primary } else { theme.border })
+                            .text_sm()
+                            .cursor_pointer()
+                            .when(active, |d| d.text_color(theme.primary))
+                            .child(label)
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                shell.update_settings(cx, |s| s.message_layout = layout);
+                                layout.apply(cx);
+                            }))
                     }))
                     .into_any_element(),
                 theme,
@@ -1489,24 +1980,41 @@ impl Shell {
     }
 
     fn update_badge(&self) {
-        platform::set_badge(self.chats.iter().filter(|r| r.unread && !r.muted).count());
+        platform::set_badge(self.unread_count());
     }
 
-    /// 1:1 chats show the other person's status under the title.
+    /// Unread chats that aren't muted (dock badge, menu bar icon).
+    fn unread_count(&self) -> usize {
+        self.chats.iter().filter(|r| r.unread && !r.muted).count()
+    }
+
+    /// The header's avatar (with the presence dot in 1:1 chats, like Teams) and the other person's status after the title.
     fn update_conversation_subtitle(&self, cx: &mut Context<Self>) {
         let Some(view) = &self.conversation else { return };
         let conv = view.read(cx).conv().to_string();
-        let subtitle = self
-            .chats
-            .iter()
-            .find(|r| r.id == conv)
-            .and_then(|r| r.partner.as_ref())
-            .and_then(|p| self.presence.get(p))
-            .map(|(a, activity)| status_text(*a, activity));
-        view.update(cx, |view, cx| view.set_subtitle(subtitle.map(Into::into), cx));
+        let row = self.chats.iter().find(|r| r.id == conv);
+        let presence = row.and_then(|r| r.partner.as_ref()).and_then(|p| self.presence.get(p)).cloned();
+        let subtitle = presence.as_ref().map(|(a, activity)| status_text(*a, activity));
+        // Channels outside the chat list sections have no row: their team's picture.
+        let source = row.map(|r| (r.name.clone(), r.partner.clone(), r.picture.clone())).or_else(|| {
+            let (team, _) = self.data.as_ref()?.sidebar.channel(&conv)?;
+            Some((team.display_name.clone().into(), None, RowPicture::Team(team.group_id()?.to_string())))
+        });
+        let avatar = source.map(|(name, partner, picture)| {
+            let backend = self.backend();
+            Rc::new(move |window: &Window| {
+                let avatar = picture_avatar(backend.as_deref(), &conv, &name, partner.as_deref(), &picture).with_size(window.rem_size() * 2.);
+                let dot = presence.as_ref().map(|(a, activity)| presence_dot(*a, activity).absolute().bottom_0().right_0());
+                div().relative().flex_none().child(avatar).children(dot).into_any_element()
+            }) as Rc<dyn Fn(&Window) -> AnyElement>
+        });
+        view.update(cx, |view, cx| {
+            view.set_avatar(avatar);
+            view.set_subtitle(subtitle.map(Into::into), cx)
+        });
     }
 
-    fn set_status(&mut self, status: Option<Availability>, cx: &mut Context<Self>) {
+    pub fn set_status(&mut self, status: Option<Availability>, cx: &mut Context<Self>) {
         self.status_menu_open = false;
         let Some(backend) = self.backend() else { return };
         let task = backend.set_status(status);
@@ -1638,6 +2146,26 @@ impl Shell {
             .filter(|c| show_hidden || !c.hidden || c.is_one_on_one)
             .collect();
         recent.sort_by(|a, b| last_activity(b).cmp(last_activity(a)));
+        // The dev meeting (a Meet now without messages) is not in the CSA sidebar, so it is
+        // added on top of the recent chats while its file exists, to be joined from its chat.
+        let dev = self.backend().and_then(|b| crate::call::dev_meeting(&b)).map(|m| m.thread_id);
+        if let Some(id) = dev.filter(|id| !pinned.contains(id) && !recent.iter().any(|c| &c.id == id)) {
+            let name: SharedString = crate::call::DEV_MEETING_TITLE.into();
+            rows.push(ChatRow {
+                id,
+                title: name.clone(),
+                name,
+                preview: "Dev meeting".into(),
+                time: SharedString::default(),
+                unread: false,
+                muted: false,
+                partner: None,
+                favorite: false,
+                section: None,
+                kind: RowKind::Meeting,
+                picture: RowPicture::Initials,
+            });
+        }
         rows.extend(recent.into_iter().map(|c| chat_row(c, &data, me, false)));
         self.chats = rows;
         self.sections = sections;
@@ -1854,7 +2382,7 @@ impl Shell {
 
     fn sign_in(&mut self, cx: &mut Context<Self>) {
         self.state = State::SignedOut { busy: true, error: None };
-        // The webview needs its own main thread/event loop, so sign-in runs as `msteams --login`.
+        // The webview needs its own main thread/event loop, so sign-in runs as `parley --login`.
         let login = cx.background_executor().spawn(async {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let status = std::process::Command::new(exe).arg("--login").status().map_err(|e| e.to_string())?;
@@ -1874,6 +2402,41 @@ impl Shell {
         cx.notify();
     }
 
+    /// Asks first: signing in again means the whole sign-in, MFA included.
+    pub fn confirm_sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.state, State::Ready(_)) {
+            return;
+        }
+        let detail = "You'll need to sign in again, MFA included.";
+        let answer = window.prompt(PromptLevel::Warning, &format!("Sign out of {}?", crate::APP_NAME), Some(detail), &["Sign out", "Cancel"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |shell, cx| shell.sign_out(cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Leaves the call, stops the backend, deletes the session and the local data, and starts
+    /// over on the welcome screen (same process; the settings are kept).
+    fn sign_out(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        self.leave_call_blocking(cx);
+        let result = backend.sign_out(&self.settings);
+        let window_active = self.window_active;
+        *self = Self::new(cx);
+        self.window_active = window_active;
+        if let Err(e) = result {
+            let text: SharedString = format!("Sign out failed: {e}").into();
+            match &mut self.state {
+                // The Keychain item went, the files didn't: still signed out.
+                State::SignedOut { error, .. } => *error = Some(text),
+                State::Ready(_) => self.notify_error(text, cx),
+            }
+        }
+        cx.notify();
+    }
+
     fn open(&mut self, conv: String, title: SharedString, cx: &mut Context<Self>) {
         let Some(backend) = self.backend() else { return };
         if self.conversation.as_ref().is_some_and(|c| c.read(cx).conv() == conv) {
@@ -1886,8 +2449,18 @@ impl Shell {
         self.show_settings = false;
         let members = self.members(&conv);
         let (active, is_channel) = (self.window_active, self.is_channel(&conv));
-        let view = cx.new(|cx| ConversationView::new(backend, conv, title, members, is_channel, active, cx));
+        let join_url = self.data.as_ref().and_then(|d| d.sidebar.chats.iter().find(|c| c.id == conv)).and_then(|c| {
+            c.meeting_information.as_ref().and_then(|m| m.meeting_join_url.clone())
+        });
+        let join = crate::call::meeting_join(&conv, join_url.as_deref(), crate::call::dev_meeting(&backend), &backend.tenant);
+        let view = cx.new(|cx| {
+            let mut view = ConversationView::new(backend, conv, title, members, is_channel, active, cx);
+            view.set_join(join);
+            view
+        });
         cx.subscribe(&view, |shell, _, event: &OpenChatWith, cx| shell.open_chat_with(&event.0, cx)).detach();
+        cx.subscribe(&view, |shell, _, e: &JoinMeeting, cx| shell.join_meeting(e.meeting.clone(), e.title.clone(), &e.source, true, cx)).detach();
+        cx.subscribe(&view, |shell, _, e: &OpenLink, cx| shell.open_link(&e.0, cx)).detach();
         cx.subscribe(&view, |shell, _, _: &JumpMissed, cx| {
             shell.notify_info("Couldn't find that message in the history; showing the latest messages.", cx)
         })
@@ -1936,7 +2509,11 @@ impl Shell {
             .items_center()
             .justify_center()
             .gap_4()
-            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child("Welcome to msteams"))
+            .child(
+                gpui::img(Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, include_bytes!("../assets/parley-logo.svg").to_vec())))
+                    .size(px(120.)),
+            )
+            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child(format!("Welcome to {}", crate::APP_NAME)))
             .child(div().text_color(theme.muted_foreground).child("Sign in with your work account."))
             .child(
                 Button::new("sign-in")
@@ -1954,10 +2531,15 @@ impl Shell {
         let gear_color = if self.show_settings { primary } else { muted };
         let theme = cx.theme();
         let activity_unread = self.activities.iter().filter(|a| !a.is_read).count();
-        let item = |tab: Tab, icon: IconName, label: &'static str, cx: &mut Context<Self>| {
+        let missed_calls = self.calls.as_ref().map_or(0, |c| c.read(cx).unseen_missed());
+        let item = |tab: Tab, icon: Icon, label: &'static str, cx: &mut Context<Self>| {
             let active = self.tab == tab;
             let theme = cx.theme();
-            let count = if tab == Tab::Activity { activity_unread } else { 0 };
+            let count = match tab {
+                Tab::Activity => activity_unread,
+                Tab::Calls => missed_calls,
+                _ => 0,
+            };
             div()
                 .id(label)
                 .relative()
@@ -1972,7 +2554,7 @@ impl Shell {
                 .text_color(if active { theme.primary } else { theme.muted_foreground })
                 .when(active, |d| d.border_l_2().border_color(theme.primary))
                 .hover(|d| d.text_color(theme.primary))
-                .child(Icon::new(icon).size_5())
+                .child(icon.size_5())
                 .child(label)
                 .when(count > 0, |d| {
                     d.child(
@@ -1990,6 +2572,11 @@ impl Shell {
                 })
                 .on_click(cx.listener(move |shell, _, _, cx| {
                     shell.tab = tab;
+                    if tab == Tab::Calls
+                        && let Some(calls) = &shell.calls
+                    {
+                        calls.update(cx, |v, cx| v.mark_seen(cx));
+                    }
                     cx.notify();
                 }))
         };
@@ -2007,7 +2594,7 @@ impl Shell {
                 cx.notify();
             }));
         div()
-            .w(px(68.))
+            .w(rems(4.25))
             .flex_none()
             .h_full()
             .pt_3()
@@ -2019,9 +2606,10 @@ impl Shell {
             .border_r_1()
             .border_color(theme.border)
             .child(me_button)
-            .child(item(Tab::Activity, IconName::Bell, "Activity", cx))
-            .child(item(Tab::Chat, IconName::MessagesSquare, "Chat", cx))
-            .child(item(Tab::Calendar, IconName::Calendar, "Calendar", cx))
+            .child(item(Tab::Activity, Icon::new(IconName::Bell), "Activity", cx))
+            .child(item(Tab::Chat, Icon::new(IconName::MessagesSquare), "Chat", cx))
+            .child(item(Tab::Calendar, Icon::new(IconName::Calendar), "Calendar", cx))
+            .child(item(Tab::Calls, Icon::empty().path("icons/phone.svg"), "Calls", cx))
             .child(div().flex_1())
             .child(
                 div()
@@ -2044,7 +2632,7 @@ impl Shell {
         let body = match self.tab {
             Tab::Chat => self.render_chats(cx).into_any_element(),
             Tab::Activity => self.render_activity(cx).into_any_element(),
-            Tab::Calendar => div()
+            Tab::Calendar | Tab::Calls => div()
                 .p_4()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
@@ -2056,9 +2644,10 @@ impl Shell {
             Tab::Activity => "Activity",
             Tab::Chat => "Chat",
             Tab::Calendar => "Calendar",
+            Tab::Calls => "Calls",
         };
         let header = div()
-            .h(px(56.))
+            .h(rems(3.5))
             .flex_none()
             .px_4()
             .flex()
@@ -2119,12 +2708,12 @@ impl Shell {
                     }),
             );
         div()
-            .w(px(320.))
+            .w(rems(20.))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
-            .bg(theme.sidebar)
+            .bg(theme::palette(cx).list_pane)
             .border_r_1()
             .border_color(theme.border)
             .child(header)
@@ -2360,7 +2949,7 @@ impl Shell {
             .child(
                 div()
                     .id(("team", t))
-                    .h(px(36.))
+                    .h(rems(2.25))
                     .px_2()
                     .rounded(px(6.))
                     .flex()
@@ -2386,9 +2975,10 @@ impl Shell {
         let Some((team, channel)) = found else { return div().into_any_element() };
         let (id, title) = (channel.id.clone(), SharedString::from(format!("{} › {}", team.display_name, channel.display_name)));
         let is_selected = selected == Some(channel.id.as_str());
+        let unread = self.chats.iter().any(|r| r.id == channel.id && r.unread);
         let row = div()
             .id(SharedString::from(format!("channel-{}", channel.id)))
-            .h(px(32.))
+            .h(rems(2.))
             .pl(px(44.))
             .pr_2()
             .rounded(px(6.))
@@ -2396,9 +2986,11 @@ impl Shell {
             .items_center()
             .text_sm()
             .cursor_pointer()
+            .when(unread && !is_selected, |d| d.bg(unread_tint(theme)))
             .when(is_selected, |d| d.bg(theme.list_active))
             .hover(|d| d.bg(theme.list_hover))
-            .child(div().truncate().child(channel.display_name.clone()))
+            .child(div().flex_1().min_w_0().truncate().when(unread, |d| d.font_weight(FontWeight::BOLD)).child(channel.display_name.clone()))
+            .when(unread, |d| d.child(unread_dot(theme)))
             .on_click(cx.listener({
                 let (id, title) = (id.clone(), title.clone());
                 move |shell, _, _, cx| shell.open(id.clone(), title.clone(), cx)
@@ -2425,6 +3017,7 @@ impl Shell {
             .items_center()
             .gap_3()
             .cursor_pointer()
+            .when(row.unread && !is_selected, |d| d.bg(unread_tint(theme)))
             .when(is_selected, |d| d.bg(theme.list_active))
             .hover(|d| d.bg(theme.list_hover))
             .child(
@@ -2453,7 +3046,8 @@ impl Shell {
                                     .when(row.unread, |d| d.font_weight(FontWeight::BOLD))
                                     .child(row.name.clone()),
                             )
-                            .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(row.time.clone())),
+                            .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(row.time.clone()))
+                            .when(row.unread, |d| d.items_center().child(unread_dot(theme))),
                     )
                     .child(
                         div()
@@ -2483,7 +3077,7 @@ impl Shell {
                 shell.drop_row(dragged, target_section.clone(), Some(target.clone()), cx)
             }))
             .context_menu(menu);
-        div().w_full().h(px(CHAT_ROW_HEIGHT)).px_2().child(item).into_any_element()
+        div().w_full().h(rems(CHAT_ROW_HEIGHT)).px_2().child(item).into_any_element()
     }
 
     fn render_status_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2540,6 +3134,21 @@ impl Shell {
                 .child("Reset status")
                 .on_click(cx.listener(|shell, _, _, cx| shell.set_status(None, cx))),
         )
+        .child(div().h(px(1.)).my_1().bg(theme.border))
+        .child(
+            div()
+                .id("sign-out")
+                .px_3()
+                .py_1()
+                .text_sm()
+                .cursor_pointer()
+                .hover(|d| d.bg(theme.list_hover))
+                .child("Sign out")
+                .on_click(cx.listener(|shell, _, window, cx| {
+                    shell.status_menu_open = false;
+                    shell.confirm_sign_out(window, cx);
+                })),
+        )
     }
 
 }
@@ -2550,18 +3159,26 @@ fn chat_row(c: &Chat, data: &SidebarData, me: &str, favorite: bool) -> ChatRow {
         id: c.id.clone(),
         title: name.clone(),
         name,
-        preview: c.last_message.as_ref().map(|m| preview(&m.content)).unwrap_or_default().into(),
+        preview: c
+            .last_message
+            .as_ref()
+            .map(|m| {
+                let m = Message { message_type: m.message_type.clone(), content: m.content.clone(), ..Default::default() };
+                message_preview(&m, &|mri| data.names.get(mri).cloned())
+            })
+            .unwrap_or_default()
+            .into(),
         time: chrono::DateTime::parse_from_rfc3339(last_activity(c))
             .map(|t| format_time(t.timestamp_millis()))
             .unwrap_or_default()
             .into(),
         unread: !c.is_read,
         muted: c.is_muted,
-        partner: c.is_one_on_one.then(|| c.members.iter().find(|m| !m.mri.ends_with(me)).map(|m| m.mri.clone())).flatten(),
+        partner: one_on_one_partner(c, me).map(str::to_string),
         favorite,
         section: None,
         kind: if c.chat_type == "meeting" { RowKind::Meeting } else { RowKind::Chat },
-        picture: if c.chat_type == "chat" && !c.is_one_on_one {
+        picture: if c.chat_type == "chat" && one_on_one_partner(c, me).is_none() {
             RowPicture::Group(
                 c.members
                     .iter()
@@ -2598,6 +3215,32 @@ fn presence_color(a: Availability, activity: &str) -> Hsla {
     rgb(hex).into()
 }
 
+/// The avatar a chat list row (and the conversation header) shows.
+fn picture_avatar(backend: Option<&Backend>, conv: &str, name: &str, partner: Option<&str>, picture: &RowPicture) -> Avatar {
+    let Some(backend) = backend else { return Avatar::new().name(avatar_name(name)) };
+    let image = match picture {
+        _ if partner.is_some() => return crate::avatar::person(backend, partner, name),
+        RowPicture::Group(members) => backend.group_avatar(conv, members.clone()),
+        RowPicture::Team(group) => backend.team_avatar(group, name),
+        RowPicture::Initials => None,
+    };
+    let avatar = Avatar::new().name(avatar_name(name));
+    match image {
+        Some(img) => avatar.src(gpui::ImageSource::Image(img)),
+        None => avatar,
+    }
+}
+
+/// Unread rows: a faint accent wash, under the hover and selected colours.
+fn unread_tint(theme: &gpui_component::Theme) -> Hsla {
+    theme.primary.opacity(0.08)
+}
+
+/// Unread rows: an accent dot at the right edge, beside the time.
+fn unread_dot(theme: &gpui_component::Theme) -> Div {
+    div().flex_none().size(px(8.)).rounded_full().bg(theme.primary)
+}
+
 fn presence_dot(a: Availability, activity: &str) -> Div {
     div().size(px(10.)).rounded_full().border_1().border_color(gpui::white()).bg(presence_color(a, activity))
 }
@@ -2625,18 +3268,38 @@ fn last_activity(c: &Chat) -> &str {
     c.last_message.as_ref().and_then(|m| m.original_arrival_time.as_deref()).unwrap_or("")
 }
 
+/// Members other than me, leaving out apps and bots (`28:`, e.g. Jira) unless only bots are left.
+fn others<'a>(c: &'a Chat, me: &str) -> Vec<&'a str> {
+    let others: Vec<&str> = c.members.iter().map(|m| m.mri.as_str()).filter(|m| !m.ends_with(me)).collect();
+    let people: Vec<&str> = others.iter().copied().filter(|m| !m.starts_with("28:")).collect();
+    if people.is_empty() { others } else { people }
+}
+
+/// The other person of a 1:1 chat; a chat with one other person plus apps counts as 1:1.
+fn one_on_one_partner<'a>(c: &'a Chat, me: &str) -> Option<&'a str> {
+    let others = others(c, me);
+    let one_person = c.chat_type == "chat" && others.len() == 1 && c.members.iter().filter(|m| !m.mri.ends_with(me)).count() > 1;
+    (c.is_one_on_one || one_person).then(|| others.first().copied()).flatten()
+}
+
 /// Title, or the other members' names for untitled chats (like Teams does).
 fn chat_name(c: &Chat, data: &SidebarData, me: &str) -> String {
     if let Some(t) = c.title.as_deref().filter(|t| !t.is_empty()) {
         return t.to_string();
     }
-    let names: Vec<&str> = c
-        .members
-        .iter()
-        .filter(|m| !m.mri.ends_with(me))
-        .filter_map(|m| data.names.get(&m.mri).map(String::as_str))
-        .collect();
+    let names: Vec<&str> = others(c, me).into_iter().filter_map(|m| data.names.get(m).map(String::as_str)).collect();
     if names.is_empty() { "Unnamed chat".into() } else { names.join(", ") }
+}
+
+/// The chat list's one line for a message, as the conversation shows it: system events
+/// and recordings as their notice text, cards as their text.
+fn message_preview(m: &Message, name: &dyn Fn(&str) -> Option<String>) -> String {
+    match richtext::display(m, name) {
+        Display::Html(html) if html.is_empty() => cards::cards(m).first().map(cards::plain_text).map(|t| preview(&t)).unwrap_or_default(),
+        Display::Html(html) => preview(&html),
+        Display::Notice(text) => text,
+        Display::Deleted => "This message has been deleted.".into(),
+    }
 }
 
 /// One-line plain-text preview of a message's HTML.
@@ -2672,18 +3335,53 @@ impl Render for Shell {
         let calendar = (self.tab == Tab::Calendar && !self.show_settings && matches!(self.state, State::Ready(_)))
             .then(|| self.calendar_view(cx))
             .flatten();
+        let calls = self.calls.clone().filter(|_| self.tab == Tab::Calls && !self.show_settings);
+        if self.show_settings && self.audio_devices.is_none() {
+            self.audio_devices = Some((teams_media::audio::input_devices(), teams_media::audio::output_devices()));
+            #[cfg(target_os = "macos")]
+            {
+                self.cameras = teams_media::webcam::devices().into_iter().map(|d| DeviceInfo { id: d.id, name: d.name, is_default: false }).collect();
+            }
+        }
+        let call_screen = self.call.clone().filter(|_| self.call_visible);
+        let prejoin = self.prejoin.as_ref().map(|(p, _)| p.clone());
+        let call_bar = self.call.clone().filter(|_| !self.call_visible).map(|call| {
+            let c = call.read(cx);
+            div()
+                .id("call-return")
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_4()
+                .py_1()
+                .bg(rgb(0x5B5FC7))
+                .text_color(rgb(0xFFFFFF))
+                .text_sm()
+                .cursor_pointer()
+                .child(format!("{} · {}", c.title(), c.timer()))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("Return to call"))
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.call_visible = true;
+                    cx.notify();
+                }))
+        });
         let main = match &self.state {
             State::SignedOut { busy, error } => self.render_signed_out(*busy, error.clone(), cx),
+            // The call screen covers it all: drawing only it keeps video frames (up to 30 a
+            // second per tile) from re-rendering the chat list and conversation under it.
+            State::Ready(_) if call_screen.is_some() => div().size_full().children(call_screen.clone()).into_any_element(),
+            State::Ready(_) if prejoin.is_some() => div().size_full().children(prejoin).into_any_element(),
             State::Ready(_) => div()
                 .relative()
                 .flex()
                 .size_full()
                 .child(self.render_rail(cx))
-                .when(calendar.is_none(), |d| d.child(self.render_list_pane(search.clone(), cx)))
+                .when(calendar.is_none() && calls.is_none(), |d| d.child(self.render_list_pane(search.clone(), cx)))
                 .when(self.show_settings, |d| d.child(div().flex_1().min_w_0().h_full().child(self.render_settings(cx))))
                 .when(search_page, |d| d.child(div().flex_1().min_w_0().h_full().child(self.render_search_page(cx))))
                 .when_some(calendar.clone().filter(|_| !search_page), |d, c| d.child(div().flex_1().min_w_0().h_full().child(c)))
-                .when(!self.show_settings && calendar.is_none() && !search_page, |d| d.child(div().flex_1().min_w_0().h_full().children(self.conversation.clone()).when(
+                .when_some(calls.clone().filter(|_| !search_page), |d, c| d.child(div().flex_1().min_w_0().h_full().child(c)))
+                .when(!self.show_settings && calendar.is_none() && calls.is_none() && !search_page, |d| d.child(div().flex_1().min_w_0().h_full().children(self.conversation.clone()).when(
                     self.conversation.is_none(),
                     |d| {
                         d.flex()
@@ -2694,6 +3392,9 @@ impl Render for Shell {
                     },
                 )))
                 .when(self.status_menu_open, |d| d.child(self.render_status_menu(cx)))
+                // Occluded: clicks on the call screen must not reach the chat under it (Leave sits
+                // over a meeting chat's Join).
+                .when_some(call_screen, |d, call| d.child(div().absolute().top_0().left_0().size_full().occlude().child(call)))
                 .into_any_element(),
         };
         let status_el = self.render_status(cx);
@@ -2713,6 +3414,7 @@ impl Render for Shell {
                     i.update(cx, |i, cx| i.focus(window, cx));
                 }
             }))
+            .children(call_bar)
             .children(top_bar)
             .child(div().flex_1().min_h_0().child(main))
             // Status bar: shown for the resource monitor, or while there's a status message.
@@ -2753,6 +3455,17 @@ fn reorder(order: &mut Vec<String>, dragged: &str, target: Option<&str>) {
 mod tests {
     use super::*;
 
+    /// A chat's last message can be a system event (seen live as raw "<eventtime> <mri>…").
+    #[test]
+    fn previews_match_the_conversation() {
+        let m = |t: &str, content: &str| Message { message_type: t.into(), content: content.into(), ..Default::default() };
+        let names = |mri: &str| (mri == "8:orgid:aaaa").then(|| "Ann Lee".to_string());
+        let added = "<addmember><eventtime>1</eventtime><initiator>8:orgid:aaaa</initiator><target>8:orgid:bbbb</target></addmember>";
+        assert_eq!(message_preview(&m("ThreadActivity/AddMember", added), &names), "Ann Lee added Someone to the chat.");
+        assert_eq!(message_preview(&m("RichText/Media_CallRecording", "<URIObject>x</URIObject>"), &names), "Meeting recording available");
+        assert_eq!(message_preview(&m("RichText/Html", "<p>hi&nbsp;<b>there</b></p>"), &names), "hi there");
+    }
+
     #[test]
     fn drag_can_move_down_one_and_to_the_end() {
         let run = |dragged: &str, target: Option<&str>| {
@@ -2765,6 +3478,33 @@ mod tests {
         assert_eq!(run("C", Some("A")), "CAB", "up");
         assert_eq!(run("B", Some("A")), "BAC", "up one");
         assert_eq!(run("A", None), "BCA", "dropped on the section header");
+    }
+
+    fn chat(one_on_one: bool, members: &[&str]) -> Chat {
+        let members = members.iter().map(|m| teams_core::csa::Member { mri: m.to_string(), role: None }).collect();
+        Chat { chat_type: "chat".into(), is_one_on_one: one_on_one, members, ..Default::default() }
+    }
+
+    /// An app installed into a chat (Jira) stays out of its name and doesn't make it a group.
+    #[test]
+    fn bots_stay_out_of_chat_names_and_one_on_one() {
+        let names = [("8:orgid:me", "Me"), ("8:orgid:jan", "Jan Winter"), ("8:orgid:karim", "Karim Barth"), ("28:jira", "Jira")];
+        let data = SidebarData { sidebar: Default::default(), names: names.map(|(m, n)| (m.to_string(), n.to_string())).into() };
+        let me = "orgid:me";
+        let with_jira = chat(true, &["28:jira", "8:orgid:jan", "8:orgid:me"]);
+        assert_eq!(chat_name(&with_jira, &data, me), "Jan Winter");
+        assert_eq!(one_on_one_partner(&with_jira, me), Some("8:orgid:jan"));
+        let thread = chat(false, &["28:jira", "8:orgid:me", "8:orgid:karim"]);
+        assert_eq!(chat_name(&thread, &data, me), "Karim Barth");
+        assert_eq!(one_on_one_partner(&thread, me), Some("8:orgid:karim"), "one person plus an app is a 1:1");
+        let group = chat(false, &["8:orgid:me", "8:orgid:jan", "8:orgid:karim", "28:jira"]);
+        assert_eq!(chat_name(&group, &data, me), "Jan Winter, Karim Barth");
+        assert_eq!(one_on_one_partner(&group, me), None);
+        let bot_only = chat(true, &["8:orgid:me", "28:jira"]);
+        assert_eq!(chat_name(&bot_only, &data, me), "Jira");
+        assert_eq!(one_on_one_partner(&bot_only, me), Some("28:jira"));
+        let alone = chat(false, &["8:orgid:me", "8:orgid:jan"]);
+        assert_eq!(one_on_one_partner(&alone, me), None, "a group everyone else left stays a group");
     }
 
     /// A push-triggered resync started before a drag lands after it: its result is dropped.

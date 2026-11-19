@@ -1,4 +1,4 @@
-# Plan: native Rust Microsoft Teams client ("msteams-rework")
+# Plan: Parley, a native Rust Microsoft Teams client (repo folder still `msteams-rework`)
 
 ## Context
 The official Teams desktop app is heavy, sends a lot of telemetry, and uses huge amounts of CPU during screenshare.
@@ -176,23 +176,53 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
 - Capture a meeting join and a screenshare from the web client: HAR, Trouter frames, and a `chrome://webrtc-internals` dump.
 - Then capture the same with mitmproxy against the desktop app.
 - Document the signaling sequence in `docs/calling.md`.
+- **Static recon done (2026-11-03), captures pending.** `docs/calling.md` covers the following, all from the web calling stack (`calling-pluginless` chunk) and none seen on the wire yet:
+  - Signaling: NGC over flightproxy `epconv`, with Trouter `callAgent/…` callbacks; join/create bodies; in-call links (leave, mute, admit, hold, raise hand); incoming eventId 107.
+  - Media: MS-SDP dialect, standard TURN via TRAP, DTLS-SRTP, H.264 + Opus, screenshare as an extra `m=video`.
+  - The `48:calllogs` format (verified live).
+  - A Rust stack recommendation: str0m plus a TURN client crate.
+- **Captures analysed (2026-11-04):** Boss's Meet now, test call and screenshare HARs confirm the HTTP side.
+  - Skypetoken is accepted; the exact client header and capability values are known.
+  - Meet now = MT `schedulingService/create`, then epconv (no SDP), then a join POST with the SDP to `conversationController`.
+  - Test call = epconv with SDP, then `/add` the echo bot.
+  - Camera and screenshare are reinviteless `updateMediaDescriptions` on fixed mids (1 and 11).
+  - Our 13-m-line multi-stream offer is documented.
+- **Capture d (netlog + rtcstats):**
+  - The Trouter callbacks were decoded. Calling has its own Trouter socket; the SDP answer and the cc links come in `call/acceptance`, and the ack is the Trouter reply body.
+  - The MP answer: no ICE-lite, relay candidates on UDP 3480 / tcp-pass 3478, `setup:passive`, its own PT numbers.
+  - Still missing: the calling registrar values and the TRAP URL (one startup netlog, `docs/calling.md` §10), and the MCP data-channel schemas (needs our own media, M10).
+- M8 is complete enough for M9; only the startup netlog is optional.
 
-- [ ] **M9 Signaling**
+- [x] **M9 Signaling** (2026-11-04; the roster check moved to M10)
 - Conversation and call-controller messages: join, roster, admit, mute and hang-up.
 - Verify: our client shows up in a meeting's roster, with no media yet.
+- Done: `teams-core::calling` + `probe call meetnow|echo`, on a separate calling Trouter socket registered as `SkypeSpacesWeb` (values from the startup netlog). Verified live, alone: Meet now create, epconv, join with our MS-SDP offer, `call/acceptance` (MP answer, acked in the Trouter reply), mute/unmute, keepalive, leave; the echo test call. The MP keeps a media-less call for at least 120 s.
+- **Not met: the roster.** Without media the server never lists us (`getAllParticipants` empty, no `rosterUpdate`, no evt 115); in the web capture the roster arrives once ICE+DTLS connect. Coordinator decision: verify it in M10. Admit and hand/reactions are not wired yet (bodies known, `docs/calling.md` §5f/§6e). See `docs/calling.md` §12.
 
-- [ ] **M10 Media transport**
+- [ ] **M10 Media transport** (step 1 done 2026-11-04: media up, in the roster)
 - ICE, SDES and DTLS SRTP, RTP and RTCP, including Microsoft's extensions.
 - Evaluate `str0m` (sans-IO WebRTC in Rust) and extend it, or build on the `webrtc-rs` components.
+- Verify (carried over from M9): after ICE+DTLS connect, our endpoint appears in the Meet now roster (`rosterUpdate`, evt 115, `getAllParticipants`). TURN credentials come from `GET /trap/tokens` (`docs/calling.md` §7).
+- **Step 1 done:** new crate `teams-media` (str0m 0.25, `aws-lc-rs`, Direct API, own thread). The M9 MS-SDP offer carries str0m's ICE credentials and DTLS fingerprint; the MP's answer is parsed by `msdp` and applied directly. Verified live (4 runs, alone): ICE in 40–70 ms from our LAN host candidate, DTLS 1.2 (the MP's certificate is ECDSA, so no `openssl`), our endpoint `in call` in `rosterUpdate`, evt 115, Opus silence out, and the echo bot's audio in (about 1.1–1.4 k RTP packets per 30–40 s). About 1.9 % of a core for the whole probe in release. `getAllParticipants` stays empty, so the roster comes from `rosterUpdate`. See `docs/calling.md` §13.
+- **Left for M10:** TURN fallback (TRAP + UDP 3478 / TCP and TLS 443) and ICE-TCP for UDP-blocked networks; the data channel and MCP `syn` (not needed for the roster); declaring the video receive streams.
 
-- [ ] **M11 Audio and video in**
+- [ ] **M11 Audio and video in** (step 1 done 2026-11-04: audio both ways, call screen)
 - Audio: Opus through `cpal`, with echo cancellation.
 - Video in: H.264 decoded with VideoToolbox and rendered as gpui video tiles.
+- **Step 1 done:** `teams-media` audio pipeline (libopus static from Homebrew, jitter buffer with FEC/PLC, cpal devices at their own rate with a linear resampler). Verified live: our test tone goes through the echo bot and comes back at the level we sent; the echo call creates no chat; 6.4 % of a core for the whole probe. App: call screen (dark stage, timer, roster, Mute, Leave, talking ring), Settings → Devices (mic/speaker dropdowns, saved; Make a test call), Calendar Join in the app only for the dev meeting (`PARLEY_DEV_MEETING`); leave on Leave, window close, quit and SIGTERM/SIGINT. See `docs/calling.md` §14.
+- **Left for M11:** echo cancellation (macOS Voice Processing IO, not done: use headphones), Boss's by-ear test (`progress.md`), video in.
+- **Boss by-ear test passed (2026-11-04):** the features work, and sound quality is OK.
+- **Later (Boss, 2026-11-04):**
+  - background noise suppression;
+  - switching devices during a call;
+  - better audio quality;
+  - echo cancellation.
 
 - [ ] **M12 Screenshare out (the main goal)**
 - Capture with ScreenCaptureKit: one window or display, downscaled on the GPU, at an adaptive 5–30 fps.
 - Encode with VideoToolbox hardware H.264, only sending frames that changed.
 - Verify: share a 4K or Retina screen for 60 s, measuring CPU, energy impact and RAM against official Teams sharing the same content. The numbers go in `progress.md`.
+- **Status (2026-11-04):** pipeline, signaling, probe and UI done (docs/calling.md §15). **Verified live:** the MP receives our stream (RTCP RR, TWCC up to 4 Mbit/s, 5 PLIs per share, 0 loss) and the roster shows us sharing. Measured live on the 5K display: 8.6–9.3 % CPU, 23 MB (whole probe). Pending (Boss): seeing the picture from another client, the app's Share round trip by click, and the official-Teams numbers for the comparison (`progress.md` deferred checks). Known gap: str0m padding after a share.
 
 - [ ] **M13 Full meeting and calling parity**
 - Meeting features:
@@ -241,7 +271,7 @@ For each platform, the verify step is the full parity checklist passing on that 
 ## Deferred checks (Boss to run when convenient)
 - [ ] **M4 resilience**: sleep the Mac for ~1 min then wake, and switch Wi-Fi networks. Expect "Offline, reconnecting…" briefly, then recovery, with messages sent in the meantime appearing.
 - [ ] **M3 sign-in button**: `probe logout`, then the in-app "Sign in" flow (requires MFA).
-- [ ] **M5 compose UI**: about 2 minutes in your notes-to-self chat. Launch with `MSTEAMS_DEBUG_OPEN=48:notes ./target/release/msteams`, then:
+- [ ] **M5 compose UI**: about 2 minutes in your notes-to-self chat. Launch with `PARLEY_DEBUG_OPEN=48:notes ./target/release/parley`, then:
   1. Type `hello **bold** _it_ \`code\``, then Enter: it is sent, formatted.
   2. Shift+Enter inserts a line break instead of sending.
   3. Hover a message, click 👍: a pill shows `👍 1`. Click the pill: the reaction is removed.
@@ -251,8 +281,8 @@ For each platform, the verify step is the full parity checklist passing on that 
   7. In a group chat, typing `@` and a few letters suggests names. Pick one but **don't send** unless you want to notify that person.
   8. In a channel, posts show replies indented with "↩ Reply". Replying would post publicly, so only check that the "Replying to …" banner appears, then press Esc.
 
-- [x] **M6 notifications and badge** (Boss, 2026-10-30): run `scripts/bundle-macos.sh release && open target/release/msteams.app`.
-  1. Allow notifications when macOS asks. (Launching with `MSTEAMS_DEBUG_NOTIFY=1` posts a test notification.)
+- [x] **M6 notifications and badge** (Boss, 2026-10-30): run `scripts/bundle-macos.sh release && open target/release/Parley.app`.
+  1. Allow notifications when macOS asks. (Launching with `PARLEY_DEBUG_NOTIFY=1` posts a test notification.)
   2. With the app in the background, a message from someone else raises a banner. Clicking it opens that chat.
   3. No banner appears for muted chats, while you're on Do not disturb, or for the chat you're currently looking at.
   4. The dock badge shows the number of unread, non-muted chats (8 at the time of writing) and drops as you read them.
