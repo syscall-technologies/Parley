@@ -5,20 +5,25 @@
 //! Raise hand and reactions (`hands`), the meeting chat in the side panel (`chat`).
 //! The call itself runs in `Backend::start_call`; this view only shows its updates.
 
+mod bar;
 mod chat;
 mod hands;
+
+pub use bar::CallSettings;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{AnyElement, Context, Entity, EventEmitter, FontWeight, Hsla, SharedString, StyleRefinement, WeakEntity, Window, div, prelude::*, px, rgb};
-use gpui_component::{Icon, Sizable as _};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::{ActiveTheme as _, Icon, Sizable as _};
 use teams_core::calling::Participant;
 use tokio::sync::mpsc;
 
 use crate::backend::{Backend, CallHandle, CallUpdate};
 use crate::prejoin::JoinOptions;
+use crate::settings::Settings;
 use crate::self_view::CameraState;
 use crate::video_stage::VideoStage;
 use crate::video_tile::Person;
@@ -95,6 +100,8 @@ const MUTED_TEXT: u32 = 0xadadad;
 const TALKING: u32 = 0x7f85f5;
 const LEAVE: u32 = 0xc4314b;
 const ERROR_STRIP: u32 = 0x3d1f24;
+/// The Chat and People panels' width.
+const PANEL_W: f32 = 380.;
 #[cfg(target_os = "macos")]
 const SCREEN_RECORDING_SETTINGS: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
 
@@ -158,6 +165,15 @@ pub struct CallView {
     side: Side,
     hands: hands::State,
     chat: chat::MeetingChat,
+    /// The saved devices and audio processing, for the Mic and Camera menus (the shell keeps
+    /// them in step: `CallSettings` both ways).
+    pub settings: Settings,
+    menus: bar::Menus,
+    /// The meeting organiser's MRI ("Organizer" in People).
+    pub organizer: Option<String>,
+    /// People's "Type a name" filter, and "In this meeting" folded.
+    people_filter: Option<Entity<InputState>>,
+    in_meeting_folded: bool,
 }
 
 /// A piece of the call screen that `CallView` draws, as a view of its own so it can be cached:
@@ -185,9 +201,10 @@ impl Render for Part {
 
 impl EventEmitter<CallClosed> for CallView {}
 impl EventEmitter<CallMinimized> for CallView {}
+impl EventEmitter<CallSettings> for CallView {}
 
 impl CallView {
-    pub fn new(backend: Arc<Backend>, handle: CallHandle, mut updates: mpsc::UnboundedReceiver<CallUpdate>, title: SharedString, join: JoinOptions, cx: &mut Context<Self>) -> Self {
+    pub fn new(backend: Arc<Backend>, handle: CallHandle, mut updates: mpsc::UnboundedReceiver<CallUpdate>, title: SharedString, join: JoinOptions, settings: Settings, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
             while let Some(u) = updates.recv().await {
                 if this.update(cx, |view, cx| view.apply(u, cx)).is_err() {
@@ -257,6 +274,11 @@ impl CallView {
             side: Side::People,
             hands: Default::default(),
             chat: Default::default(),
+            settings,
+            menus: Default::default(),
+            organizer: None,
+            people_filter: None,
+            in_meeting_folded: false,
         }
     }
 
@@ -675,7 +697,7 @@ impl CallView {
     /// Everyone in the call; ourselves first (we are listed before the roster has us). Our
     /// other devices in the call (other endpoints of our MRI) get their own tile.
     pub fn people(&self) -> Vec<Person> {
-        let mut people = vec![Person { mri: self.me.clone(), name: format!("{} (You)", self.backend.my_name), muted: self.muted, talking: self.speaking && !self.muted, camera: None, me: true }];
+        let mut people = vec![Person { mri: self.me.clone(), name: self.backend.my_name.clone(), muted: self.muted, talking: self.speaking && !self.muted, camera: None, me: true }];
         let talking = |e: &teams_core::calling::Endpoint| e.audio.is_some_and(|a| self.talking.contains(&a));
         for p in self.roster.iter().filter(|p| p.endpoints.iter().any(|e| e.in_call)) {
             let name = if p.name.is_empty() && p.mri.starts_with("28:") { "Test call bot".to_string() } else { p.name.clone() };
@@ -704,136 +726,108 @@ impl CallView {
         let name = if p.mri == self.me { people.iter().find(|q| q.mri == p.mri && !q.me).map_or(p.name.clone(), |q| q.name.clone()) } else { p.name.clone() };
         Some((name, share))
     }
-
-    fn bar_button(id: &'static str, icon: &'static str, label: &'static str, active: bool) -> gpui::Stateful<gpui::Div> {
-        Self::bar_button_unhovered(id, icon, label, active).hover(|d| d.bg(rgb(TILE)))
-    }
-
-    /// Without the hover style, for a button with its own (gpui allows one: a second one
-    /// panics in debug builds).
-    fn bar_button_unhovered(id: &'static str, icon: &'static str, label: &'static str, active: bool) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(id)
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_0p5()
-            .px_3()
-            .py_1()
-            .rounded(px(4.))
-            .cursor_pointer()
-            .text_xs()
-            .text_color(rgb(if active { TEXT } else { MUTED_TEXT }))
-            .child(Icon::empty().path(icon))
-            .child(label)
-    }
 }
 
 impl CallView {
-    /// The top bar: title, timer and the call buttons (a cached `Part`).
-    fn render_top(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The participants list (a cached `Part`): "Type a name", raised hands, the lobby and
+    /// "In this meeting (N)", folding.
+    fn render_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let filter = match &self.people_filter {
+            Some(f) => f.clone(),
+            None => {
+                let f = cx.new(|cx| InputState::new(window, cx).placeholder("Type a name"));
+                cx.subscribe(&f, |_, _, e: &InputEvent, cx| {
+                    if let InputEvent::Change = e {
+                        cx.notify();
+                    }
+                })
+                .detach();
+                self.people_filter = Some(f.clone());
+                f
+            }
+        };
+        let query = filter.read(cx).value().trim().to_lowercase();
+        let people = self.people();
+        let shown: Vec<&Person> = people.iter().filter(|p| query.is_empty() || p.name.to_lowercase().contains(&query)).collect();
+        let raised = self.raised_names();
+        let lobby = self.lobby_section(cx);
+        let folded = self.in_meeting_folded;
+        let theme = cx.theme();
+        let (muted_fg, hover) = (theme.muted_foreground, theme.list_hover);
+        let rows = shown.into_iter().map(|person| {
+            let Person { mri, name, muted, talking, .. } = person;
+            let organizer = self.organizer.as_deref() == Some(mri.as_str()) && !name.ends_with("(other device)");
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .h(px(48.))
+                .child(
+                    div()
+                        .flex_none()
+                        .rounded_full()
+                        .border_2()
+                        .border_color(if *talking { Hsla::from(rgb(TALKING)) } else { gpui::transparent_black() })
+                        .child(crate::avatar::person(&self.backend, Some(mri), name).with_size(gpui_component::Size::Size(px(32.)))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().text_size(px(14.)).truncate().child(name.clone()))
+                        .when(organizer, |d| d.child(div().text_size(px(12.)).text_color(muted_fg).child("Organizer"))),
+                )
+                .when(self.person_hand(person), |d| d.child("✋"))
+                .child(Icon::empty().path(if *muted { "icons/mic-off.svg" } else { "icons/mic.svg" }).size(px(18.)).text_color(muted_fg))
+        });
         div()
-            .flex()
-            .items_center()
-            .justify_between()
             .size_full()
-            .px_4()
-            .bg(rgb(BAR))
+            .flex()
+            .flex_col()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .border_l_1()
+            .border_color(theme.border)
+            .child(self.panel_header("Participants", Side::People, cx))
             .child(
                 div()
+                    .id("call-people-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_4()
+                    .pb_4()
                     .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .id("call-back")
-                            .cursor_pointer()
-                            .child(Icon::empty().path("icons/chevron-left.svg"))
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.stage.update(cx, |stage, _| stage.hide());
-                                cx.emit(CallMinimized)
-                            })),
-                    )
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
-                    .child(div().text_sm().text_color(rgb(MUTED_TEXT)).child(self.timer())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
+                    .flex_col()
                     .gap_2()
-                    .children(self.chat_button(cx))
-                    .child(Self::bar_button("call-people", "icons/users.svg", "People", true).on_click(cx.listener(|view, _, _, cx| view.show_side(Side::People, cx))))
-                    .child(self.hand_button(cx))
-                    .child(self.react_button(cx))
-                    .child(
-                        Self::bar_button("call-mic", if self.muted { "icons/mic-off.svg" } else { "icons/mic.svg" }, if self.muted { "Unmute" } else { "Mute" }, true)
-                            .on_click(cx.listener(|view, _, _, cx| view.toggle_mute(cx))),
-                    )
-                    .child(self.camera_button(cx))
-                    .child(self.share_button(cx))
+                    .child(Input::new(&filter).suffix(Icon::empty().path("icons/search.svg").size(px(16.)).text_color(muted_fg)))
+                    .when(!raised.is_empty(), |d| {
+                        d.child(div().pt_2().text_size(px(13.)).text_color(muted_fg).child(format!("Raised hands ({})", raised.len())))
+                            .children(raised.iter().enumerate().map(|(i, name)| div().text_size(px(14.)).truncate().child(format!("{}. ✋ {name}", i + 1))))
+                    })
+                    .children(lobby)
                     .child(
                         div()
-                            .id("call-leave")
+                            .id("call-in-meeting")
                             .flex()
                             .items_center()
                             .gap_1()
-                            .ml_2()
-                            .px_4()
-                            .py_1p5()
+                            .py_1()
                             .rounded(px(4.))
-                            .bg(rgb(LEAVE))
-                            .hover(|d| d.opacity(0.9))
                             .cursor_pointer()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(Icon::empty().path("icons/phone-off.svg"))
-                            .child("Leave")
-                            .on_click(cx.listener(|view, _, _, cx| view.leave(cx))),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    /// The participants list (a cached `Part`).
-    fn render_panel(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let people = self.people();
-        let raised = self.raised_names();
-        let lobby = self.lobby_section(cx);
-        div()
-            .w(px(280.))
-            .h_full()
-            .flex_none()
-            .bg(rgb(BAR))
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Participants"))
-            .when(!raised.is_empty(), |d| {
-                d.child(div().text_xs().text_color(rgb(MUTED_TEXT)).child(format!("Raised hands ({})", raised.len())))
-                    .children(raised.iter().enumerate().map(|(i, name)| div().text_sm().truncate().child(format!("{}. ✋ {name}", i + 1))))
-            })
-            .children(lobby)
-            .child(div().text_xs().text_color(rgb(MUTED_TEXT)).child(format!("In this meeting ({})", people.len())))
-            .children(people.iter().map(|person| {
-                let Person { mri, name, muted, talking, .. } = person;
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .py_1()
-                    .child(
-                        div()
-                            .rounded_full()
-                            .border_2()
-                            .border_color(if *talking { Hsla::from(rgb(TALKING)) } else { Hsla::from(rgb(BAR)) })
-                            .child(crate::avatar::person(&self.backend, Some(mri), name).small()),
+                            .hover(move |d| d.bg(hover))
+                            .text_size(px(14.))
+                            .child(Icon::empty().path(if folded { "icons/chevron-right.svg" } else { "icons/chevron-down.svg" }).size(px(16.)))
+                            .child(format!("In this meeting ({})", people.len()))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.in_meeting_folded = !view.in_meeting_folded;
+                                cx.notify();
+                            })),
                     )
-                    .child(div().flex_1().min_w_0().text_sm().truncate().child(name.clone()))
-                    .when(self.person_hand(person), |d| d.child("✋"))
-                    .child(Icon::empty().path(if *muted { "icons/mic-off.svg" } else { "icons/mic.svg" }).small().text_color(rgb(MUTED_TEXT)))
-            }))
+                    .when(!folded, |d| d.children(rows)),
+            )
             .into_any_element()
     }
 }
@@ -851,7 +845,7 @@ impl Render for CallView {
             .flex_col()
             .bg(rgb(STAGE))
             .text_color(rgb(TEXT))
-            .child(self.top.clone().cached(StyleRefinement::default().w_full().h(px(56.)).flex_none()))
+            .child(self.top.clone().cached(StyleRefinement::default().w_full().h(px(bar::BAR_H)).flex_none()))
             .children(status.map(|s| div().px_4().py_1().bg(rgb(ERROR_STRIP)).text_sm().child(s)))
             .children(self.share_status())
             .children(self.sharing_banner(cx))
@@ -865,7 +859,7 @@ impl Render for CallView {
                     .min_h_0()
                     .flex()
                     .child(self.stage.clone())
-                    .when(self.side == Side::People, |d| d.child(self.panel.clone().cached(StyleRefinement::default().w(px(280.)).h_full().flex_none())))
+                    .when(self.side == Side::People, |d| d.child(self.panel.clone().cached(StyleRefinement::default().w(px(PANEL_W)).h_full().flex_none())))
                     .children(self.chat_panel(cx)),
             )
         };

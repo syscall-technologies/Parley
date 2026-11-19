@@ -497,11 +497,12 @@ impl Render for Composer {
                     .justify_between()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(div().flex().items_center().gap_1().child(emoji).children(gifs).child(if self.sending {
+                    // Cut, not run off the edge, in a narrow pane (the meeting chat next to a call).
+                    .child(div().min_w_0().flex().items_center().gap_1().child(emoji).children(gifs).child(div().min_w_0().truncate().child(if self.sending {
                         "Sending…"
                     } else {
                         "Enter to send · Shift+Enter for a new line · **bold** _italic_ `code`"
-                    }))
+                    })))
                     .children(self.error.clone().map(|e| div().text_color(theme.danger).font_weight(FontWeight::MEDIUM).child(e))),
             )
             .on_mouse_down(gpui::MouseButton::Left, {

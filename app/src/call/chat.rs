@@ -64,7 +64,11 @@ impl CallView {
             && let Some(thread) = self.chat.thread.clone()
         {
             let (backend, title, members) = (self.backend.clone(), self.title.clone(), self.chat.members.clone());
-            let view = cx.new(|cx| ConversationView::new(backend, thread, title, members, false, true, cx));
+            let view = cx.new(|cx| {
+                let mut view = ConversationView::new(backend, thread, title, members, false, true, cx);
+                view.headerless = true;
+                view
+            });
             // Teams deep links go to the browser here: opening a chat in-app would hide the call.
             cx.subscribe(&view, |_, _, e: &OpenLink, cx| cx.open_url(&e.0)).detach();
             self.chat.view = Some(view);
@@ -76,7 +80,23 @@ impl CallView {
     /// The open chat in the side panel, in the app's theme (the stage's white text stays out).
     pub(super) fn chat_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let view = self.chat.view.clone().filter(|_| self.side == Side::Chat)?;
-        Some(div().w(px(360.)).h_full().flex_none().text_color(cx.theme().foreground).child(view).into_any_element())
+        let header = self.panel_header("Meeting chat", Side::Chat, cx);
+        let theme = cx.theme();
+        Some(
+            div()
+                .w(px(super::PANEL_W))
+                .h_full()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .bg(crate::theme::palette(cx).chat_bg)
+                .text_color(theme.foreground)
+                .border_l_1()
+                .border_color(theme.border)
+                .child(header)
+                .child(div().flex_1().min_h_0().child(view))
+                .into_any_element(),
+        )
     }
 
     /// Chat in the call bar with the unread count; only for meetings (a test call has no chat).
@@ -86,13 +106,13 @@ impl CallView {
         Some(
             div()
                 .relative()
-                .child(Self::bar_button("call-chat", "icons/message-square.svg", "Chat", true).on_click(cx.listener(|view, _, _, cx| view.show_side(Side::Chat, cx))))
+                .child(Self::selected(Self::bar_button("call-chat", "icons/message-square.svg", "Chat", true), self.side == Side::Chat).on_click(cx.listener(|view, _, _, cx| view.show_side(Side::Chat, cx))))
                 .when(unread > 0, |d| {
                     d.child(
                         div()
                             .absolute()
-                            .top_0()
-                            .right(px(4.))
+                            .top(px(2.))
+                            .right(px(12.))
                             .min_w(px(16.))
                             .h(px(16.))
                             .px_1()

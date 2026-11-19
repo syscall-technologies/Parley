@@ -145,6 +145,9 @@ pub struct Controls {
     /// Reopens the devices (Voice Processing IO or plain) on the next frame.
     pub echo_cancellation: AtomicBool,
     pub noise_suppression: AtomicBool,
+    /// Another mic and speaker (cpal ids, `None` = the system default): the devices reopen on
+    /// the next frame.
+    pub devices: Mutex<Option<(Option<String>, Option<String>)>>,
 }
 
 impl Controls {
@@ -412,6 +415,26 @@ impl Pipeline {
         log::info!("audio: echo cancellation {wanted}, voice processing {}", self.devices.vpio);
     }
 
+    /// Reopens the devices for a mic or speaker picked during the call. A test tone or a
+    /// discarding sink (automated runs) stays as it is.
+    fn apply_devices(&mut self) {
+        let Some((mic, speaker)) = self.controls.devices.lock().unwrap().take() else { return };
+        if let Source::Mic(_) = self.config.source {
+            self.config.source = Source::Mic(mic);
+        }
+        if let Sink::Speaker(_) = self.config.sink {
+            self.config.sink = Sink::Speaker(speaker);
+        }
+        let echo_cancellation = self.devices.echo_cancellation;
+        self.devices = Devices::closed();
+        let mut errors = Vec::new();
+        self.devices = Devices::open(&self.config, echo_cancellation, &mut errors);
+        errors.iter().for_each(|e| log::warn!("audio: {e}"));
+        self.stats.echo_cancelling = self.devices.vpio;
+        self.mic.clear();
+        log::info!("audio: devices {:?} → {:?}", self.config.source, self.config.sink);
+    }
+
     /// A received Opus packet (extended sequence number).
     pub fn receive(&mut self, seq: u64, payload: &[u8]) {
         self.jitter.push(seq, payload.to_vec());
@@ -424,6 +447,7 @@ impl Pipeline {
         let mut frame = vec![0.0f32; FRAME_SAMPLES];
         match &self.source {
             Source::Mic(_) => {
+                self.apply_devices();
                 self.apply_echo_cancellation();
                 if let Some((queue, rs)) = &mut self.devices.capture {
                     let raw: Vec<f32> = queue.lock().unwrap().drain(..).collect();
