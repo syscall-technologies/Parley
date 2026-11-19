@@ -7,6 +7,7 @@ mod cards;
 mod chat_list;
 mod composer;
 mod emoji_picker;
+mod gif_picker;
 mod platform;
 mod prejoin;
 mod search;

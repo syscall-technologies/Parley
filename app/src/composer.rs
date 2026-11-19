@@ -1,5 +1,6 @@
 //! Message composer: Enter sends, Shift+Enter breaks the line, markdown subset,
-//! `@` mentions, pasted images, emoji picker, edit mode, typing notifications.
+//! `@` mentions (people, and the team, channels, tags or Everyone), pasted images, emoji,
+//! GIF and sticker pickers, edit mode, typing notifications.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,11 +13,13 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::popover::Popover;
 use gpui_component::{ActiveTheme, Icon, Sizable};
-use teams_core::chat::{Message, Quote};
+use teams_core::chat::{Mention, Message, Quote};
+use teams_core::csa::Sidebar;
 use teams_core::richtext;
 
 use crate::backend::{Action, Backend, Draft, PastedImage};
 use crate::emoji_picker::{EmojiPicker, Picked};
+use crate::gif_picker::{self, GifPicker};
 
 /// Teams sends "is typing" at most this often while you type.
 const TYPING_EVERY: Duration = Duration::from_secs(4);
@@ -30,8 +33,10 @@ pub struct Composer {
     conv: String,
     /// People that can be @mentioned: (mri, display name).
     members: Vec<(String, String)>,
+    /// The team, its channels and tags (channels), or Everyone (group chats): offered first.
+    groups: Vec<Mention>,
     input: Entity<TextareaState>,
-    mentions: Vec<(String, String)>,
+    mentions: Vec<Mention>,
     /// Current `@query` being typed, if any.
     mention_query: Option<String>,
     images: Vec<(PastedImage, Arc<Image>)>,
@@ -43,6 +48,7 @@ pub struct Composer {
     error: Option<SharedString>,
     /// Open emoji picker; a pick goes in at the cursor.
     emoji_picker: Option<Entity<EmojiPicker>>,
+    gif_picker: Option<Entity<GifPicker>>,
     _subscription: Subscription,
 }
 
@@ -51,7 +57,7 @@ impl EventEmitter<Sent> for Composer {}
 /// What was in the composer when Send was pressed.
 struct Kept {
     text: String,
-    mentions: Vec<(String, String)>,
+    mentions: Vec<Mention>,
     images: Vec<(PastedImage, Arc<Image>)>,
     editing: Option<Message>,
     reply_to: Option<(String, SharedString)>,
@@ -75,10 +81,11 @@ impl Composer {
             InputEvent::Change => this.on_change(cx),
             _ => {}
         });
-        Self {
+        let mut this = Self {
             backend,
             conv,
             members,
+            groups: Vec::new(),
             input,
             mentions: Vec::new(),
             mention_query: None,
@@ -90,8 +97,31 @@ impl Composer {
             sending: false,
             error: None,
             emoji_picker: None,
+            gif_picker: None,
             _subscription: subscription,
+        };
+        // Dev aid for screenshots: start with this text (e.g. `@` for the mention list).
+        if let Ok(text) = std::env::var("PARLEY_DEBUG_COMPOSE") {
+            this.input.update(cx, |input, cx| input.set_value(text, window, cx));
+            this.on_change(cx);
         }
+        this
+    }
+
+    /// Group mentions; for a channel (`team`: its team id) the team's tags are fetched and added.
+    pub fn set_groups(&mut self, groups: Vec<Mention>, team: Option<String>, cx: &mut Context<Self>) {
+        self.groups = groups;
+        let Some(team) = team else { return };
+        let task = self.backend.tags(team);
+        cx.spawn(async move |this, cx| {
+            match task.await.map_err(|e| e.to_string()).and_then(|r| r) {
+                Ok(tags) => _ = this.update(cx, |this, _| {
+                    this.groups.extend(tags.into_iter().map(|(mri, display_name)| Mention { mri, display_name, mention_type: "tag".into() }))
+                }),
+                Err(e) => log::warn!("tags: {e}"),
+            }
+        })
+        .detach();
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -155,17 +185,17 @@ impl Composer {
         cx.notify();
     }
 
-    fn pick_mention(&mut self, mri: String, name: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn pick_mention(&mut self, mention: Mention, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
         if let Some((before, _)) = text.rsplit_once('@') {
-            let new = format!("{before}@{name} ");
+            let new = format!("{before}@{} ", mention.display_name);
             self.input.update(cx, |input, cx| {
                 input.set_value(new, window, cx);
                 input.focus(window, cx);
             });
         }
-        if !self.mentions.iter().any(|(m, _)| *m == mri) {
-            self.mentions.push((mri, name));
+        if !self.mentions.iter().any(|m| m.mri == mention.mri && m.mention_type == mention.mention_type) {
+            self.mentions.push(mention);
         }
         self.mention_query = None;
         cx.notify();
@@ -215,6 +245,7 @@ impl Composer {
                     images: self.images.drain(..).map(|(p, _)| p).collect(),
                     reply_to: self.reply_to.take().map(|(root, _)| root),
                     quote: self.quote.take(),
+                    html: String::new(),
                 },
             ),
         };
@@ -268,13 +299,46 @@ impl Composer {
         picker
     }
 
-    fn suggestions(&self) -> Vec<(String, String)> {
+    /// Sends a GIF or sticker on its own, like Teams (into the thread being replied to, if any).
+    fn send_html(&mut self, html: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.gif_picker = None;
+        let reply_to = self.reply_to.take().map(|(root, _)| root);
+        let task = self.backend.send(self.conv.clone(), Draft { html, reply_to, ..Default::default() });
+        self.sending = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |this, cx| {
+                this.sending = false;
+                match result {
+                    Ok(()) => cx.emit(Sent),
+                    Err(e) => this.error = Some(format!("Not sent: {e}").into()),
+                }
+                cx.notify();
+            })
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn open_gif_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<GifPicker> {
+        let picker = cx.new(|cx| GifPicker::new(self.backend.clone(), window, cx));
+        cx.subscribe_in(&picker, window, |this, _, gif_picker::Picked(html), window, cx| this.send_html(html.clone(), window, cx))
+            .detach();
+        picker.read(cx).focus_handle(cx).focus(window, cx);
+        self.gif_picker = Some(picker.clone());
+        cx.notify();
+        picker
+    }
+
+    fn suggestions(&self) -> Vec<Mention> {
         let Some(q) = &self.mention_query else { return Vec::new() };
-        self.members
+        let people = self.members.iter().map(|(mri, name)| Mention { mri: mri.clone(), display_name: name.clone(), mention_type: "person".into() });
+        self.groups
             .iter()
-            .filter(|(_, name)| name.to_lowercase().split_whitespace().any(|w| w.starts_with(q.as_str())) || q.is_empty())
-            .take(MAX_MENTION_SUGGESTIONS)
             .cloned()
+            .chain(people)
+            .filter(|m| q.is_empty() || m.display_name.to_lowercase().split_whitespace().any(|w| w.starts_with(q.as_str())))
+            .take(MAX_MENTION_SUGGESTIONS)
             .collect()
     }
 }
@@ -319,6 +383,33 @@ impl Render for Composer {
                 }
             })
             .when_some(picker, |p, picker| p.content(move |_, _, _| picker.clone()));
+        let policy = self.backend.policy();
+        let gif_picker = self.gif_picker.clone();
+        let gifs = (policy.gifs || policy.stickers).then(|| {
+            let tip = match (policy.gifs, policy.stickers) {
+                (true, true) => "GIFs and stickers",
+                (true, false) => "GIFs",
+                _ => "Stickers",
+            };
+            Popover::new("compose-gif")
+                .anchor(Anchor::BottomLeft)
+                .open(gif_picker.is_some())
+                .trigger(Button::new("compose-gif-btn").ghost().xsmall().icon(Icon::empty().path("icons/sticker.svg")).tooltip(tip))
+                .on_open_change({
+                    let weak = weak.clone();
+                    move |open, window, cx| {
+                        _ = weak.update(cx, |this, cx| {
+                            if *open {
+                                this.open_gif_picker(window, cx);
+                            } else {
+                                this.gif_picker = None;
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .when_some(gif_picker, |p, picker| p.content(move |_, _, _| picker.clone()))
+        });
 
         div()
             .flex_none()
@@ -343,19 +434,20 @@ impl Render for Composer {
                         .border_color(theme.border)
                         .bg(theme.background)
                         .py_1()
-                        .children(suggestions.into_iter().enumerate().map(|(i, (mri, name))| {
-                            let label = name.clone();
+                        .children(suggestions.into_iter().enumerate().map(|(i, mention)| {
+                            let kind = group_label(&mention.mention_type);
                             div()
                                 .id(("mention", i))
                                 .px_3()
                                 .py_1()
+                                .flex()
+                                .gap_2()
                                 .text_sm()
                                 .cursor_pointer()
                                 .hover(|d| d.bg(theme.list_hover))
-                                .child(label)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.pick_mention(mri.clone(), name.clone(), window, cx)
-                                }))
+                                .child(mention.display_name.clone())
+                                .children(kind.map(|k| div().text_color(theme.muted_foreground).child(k)))
+                                .on_click(cx.listener(move |this, _, window, cx| this.pick_mention(mention.clone(), window, cx)))
                         })),
                 )
             })
@@ -405,7 +497,7 @@ impl Render for Composer {
                     .justify_between()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(div().flex().items_center().gap_1().child(emoji).child(if self.sending {
+                    .child(div().flex().items_center().gap_1().child(emoji).children(gifs).child(if self.sending {
                         "Sending…"
                     } else {
                         "Enter to send · Shift+Enter for a new line · **bold** _italic_ `code`"
@@ -420,5 +512,60 @@ impl Render for Composer {
                     }
                 }
             })
+    }
+}
+
+/// What a group mention is, next to its name in the suggestions.
+fn group_label(mention_type: &str) -> Option<&'static str> {
+    match mention_type {
+        "team" => Some("Team"),
+        "channel" => Some("Channel"),
+        "tag" => Some("Tag"),
+        "everyone" => Some("Everyone in this chat"),
+        _ => None,
+    }
+}
+
+/// The group mentions Teams offers in `conv`, and a channel's team id: in a channel the team
+/// and its channels (this one first), in a group chat Everyone.
+pub fn group_mentions(sidebar: &Sidebar, conv: &str) -> (Vec<Mention>, Option<String>) {
+    let mention = |mri: &str, name: &str, kind: &str| Mention { mri: mri.into(), display_name: name.into(), mention_type: kind.into() };
+    if let Some((team, channel)) = sidebar.channel(conv) {
+        let others = team.channels.iter().filter(|c| c.id != channel.id && !c.is_archived);
+        let channels = std::iter::once(channel).chain(others).map(|c| mention(&c.id, &c.display_name, "channel"));
+        let groups = std::iter::once(mention(&team.id, &team.display_name, "team")).chain(channels).collect();
+        return (groups, Some(team.id.clone()));
+    }
+    let group_chat = sidebar.chats.iter().any(|c| c.id == conv && !c.is_one_on_one && c.members.len() > 2);
+    (if group_chat { vec![mention(conv, "Everyone", "everyone")] } else { Vec::new() }, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use teams_core::csa::{Channel, Chat, Member, Team};
+
+    #[test]
+    fn groups_for_channels_and_group_chats() {
+        let channel = |id: &str, name: &str, general: bool| Channel { id: id.into(), display_name: name.into(), is_general: general, ..Default::default() };
+        let team = Team {
+            id: "19:t@thread.tacv2".into(),
+            display_name: "Go-to-Market".into(),
+            channels: vec![channel("19:t@thread.tacv2", "General", true), channel("19:c@thread.tacv2", "Chat", false)],
+            ..Default::default()
+        };
+        let members = (0..3).map(|i| Member { mri: format!("8:orgid:{i}"), ..Default::default() }).collect();
+        let chats = vec![Chat { id: "19:g@thread.v2".into(), members, ..Default::default() }];
+        let sidebar = Sidebar { teams: vec![team], chats, ..Default::default() };
+        let (groups, team) = group_mentions(&sidebar, "19:c@thread.tacv2");
+        let shown: Vec<_> = groups.iter().map(|m| (m.display_name.as_str(), m.mention_type.as_str(), m.mri.as_str())).collect();
+        assert_eq!(
+            shown,
+            [("Go-to-Market", "team", "19:t@thread.tacv2"), ("Chat", "channel", "19:c@thread.tacv2"), ("General", "channel", "19:t@thread.tacv2")]
+        );
+        assert_eq!(team.as_deref(), Some("19:t@thread.tacv2"));
+        let (groups, team) = group_mentions(&sidebar, "19:g@thread.v2");
+        assert_eq!((groups[0].mention_type.as_str(), groups[0].mri.as_str(), team), ("everyone", "19:g@thread.v2", None));
+        assert!(group_mentions(&sidebar, "19:x@unq.gbl.spaces").0.is_empty());
     }
 }

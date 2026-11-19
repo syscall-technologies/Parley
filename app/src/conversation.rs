@@ -19,6 +19,7 @@ use gpui_component::{ActiveTheme, Icon, IconName, Sizable};
 use gpui_kit_assets::IconName as Lucide;
 use teams_core::cards::{self, Card};
 use teams_core::chat::{self, Horizon, Message, QUICK_REACTIONS, Reaction, reaction_emoji};
+use teams_core::funstuff;
 use teams_core::mt::Profile;
 use teams_core::richtext::{self, Block, Display, ImagePreview};
 
@@ -131,11 +132,24 @@ struct CardPart {
 /// Parsed message bodies by message id, so rebuilding rows after a push doesn't
 /// re-parse the whole window: (version, content, display, image attachments, cards).
 #[derive(Default)]
-/// Also holds the chat members' names (MRI, name) for system events.
-struct Displays(HashMap<String, (Option<String>, String, Display, Vec<ImagePreview>, Arc<[Card]>)>, Vec<(String, String)>);
+/// Also holds the chat members' names (MRI, name) for system events, and the translations
+/// being shown (message id → translated HTML).
+struct Displays(
+    HashMap<String, (Option<String>, String, Display, Vec<ImagePreview>, Arc<[Card]>)>,
+    Vec<(String, String)>,
+    HashMap<String, String>,
+);
 
 impl Displays {
     fn get(&mut self, m: &Message) -> (Display, Vec<ImagePreview>, Arc<[Card]>) {
+        let translated;
+        let m = match self.2.get(&m.id) {
+            Some(html) => {
+                translated = Message { content: html.clone(), ..m.clone() };
+                &translated
+            }
+            None => m,
+        };
         if let Some((version, content, display, images, cards)) = self.0.get(&m.id)
             && *version == m.version
             && *content == m.content
@@ -178,6 +192,9 @@ pub struct ConversationView {
     avatar: Option<Rc<dyn Fn(&Window) -> AnyElement>>,
     /// Meeting chats: the header's Join.
     join: Option<MeetingJoin>,
+    /// The channel's team id (tags and translation), and the group mentions offered.
+    team: Option<String>,
+    groups: Vec<chat::Mention>,
     /// The pointer is over that Join (gpui's hover state, for `call::join_activation`). Kept here
     /// because gpui only reports hover changes: state made in `render` would reset on every frame.
     join_hovered: bool,
@@ -254,7 +271,7 @@ impl ConversationView {
             members: members.clone(),
             messages: Vec::new(),
             rows: Vec::new(),
-            displays: Displays(HashMap::new(), members),
+            displays: Displays(HashMap::new(), members, HashMap::new()),
             list,
             limit: VISIBLE_MESSAGES,
             loading_older: false,
@@ -265,6 +282,8 @@ impl ConversationView {
             subtitle: None,
             avatar: None,
             join: None,
+            team: None,
+            groups: Vec::new(),
             join_hovered: false,
             last_read: None,
             window_active,
@@ -411,6 +430,35 @@ impl ConversationView {
 
     pub fn set_join(&mut self, join: Option<MeetingJoin>) {
         self.join = join;
+    }
+
+    pub fn set_groups(&mut self, groups: Vec<chat::Mention>, team: Option<String>) {
+        (self.groups, self.team) = (groups, team);
+    }
+
+    /// Shows a message translated (Teams' Translate), or its original again.
+    fn toggle_translation(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.displays.2.remove(id).is_some() {
+            self.set_messages(self.messages.clone());
+            cx.notify();
+            return;
+        }
+        let Some(m) = self.message(id) else { return };
+        let root = m.thread_root().unwrap_or(&m.id).to_string();
+        let task = self.backend.translate(self.conv.clone(), m.id.clone(), root, self.team.clone());
+        let id = id.to_string();
+        cx.spawn(async move |view, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            _ = view.update(cx, |view, cx| match result {
+                Ok(html) => {
+                    view.displays.2.insert(id, html);
+                    view.set_messages(view.messages.clone());
+                    cx.notify();
+                }
+                Err(e) => log::warn!("translate {id}: {e}"),
+            });
+        })
+        .detach();
     }
 
     pub fn set_avatar(&mut self, avatar: Option<Rc<dyn Fn(&Window) -> AnyElement>>) {
@@ -756,7 +804,12 @@ impl ConversationView {
         let members = self.mention_candidates();
         let placeholder = if self.is_channel { "Start a post" } else { "Type a message" };
         let (backend, conv) = (self.backend.clone(), self.conv.clone());
-        let composer = cx.new(|cx| Composer::new(backend, conv, members, placeholder, window, cx));
+        let (groups, team) = (self.groups.clone(), self.team.clone());
+        let composer = cx.new(|cx| {
+            let mut c = Composer::new(backend, conv, members, placeholder, window, cx);
+            c.set_groups(groups, team, cx);
+            c
+        });
         cx.subscribe(&composer, |view, _, _: &Sent, cx| view.reload(cx)).detach();
         self.composer = Some(composer.clone());
         composer
@@ -856,8 +909,16 @@ impl ConversationView {
         };
         // The hover bar stays up while its picker or menu is open (the pointer is over those).
         let bar_open = self.emoji_picker.as_ref().is_some_and(|(m, _)| *m == message.id) || self.bar_menu.as_ref() == Some(&message.id);
+        let translated = self.displays.2.contains_key(&message.id);
+        let translate = if translated {
+            Some("See original")
+        } else if !mine && self.backend.policy().translation && funstuff::foreign_language(&message.properties, "en").is_some() {
+            Some("Translate")
+        } else {
+            None
+        };
         let toolbar = (can_act && (self.hovered == Some(ix) || bar_open))
-            .then(|| self.render_toolbar(id.clone(), message_menu(view.clone(), id.clone(), plain.clone(), mine), cx).into_any_element());
+            .then(|| self.render_toolbar(id.clone(), message_menu(view.clone(), id.clone(), plain.clone(), mine, translate), cx).into_any_element());
         let palette = theme::palette(cx);
         let theme = cx.theme();
         let card = row.card;
@@ -990,13 +1051,32 @@ impl ConversationView {
             .when(teams, |d| d.w_full().py(px(1.)))
             .children(edited)
             .child(body)
+            .when(translated, |d| {
+                let id = message.id.clone();
+                d.child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Translated ·")
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("original-{id}")))
+                                .text_color(theme.primary)
+                                .cursor_pointer()
+                                .child("See original")
+                                .on_click(cx.listener(move |v, _, _, cx| v.toggle_translation(&id, cx))),
+                        ),
+                )
+            })
             .children(thumbnails)
             .children(crate::cards::render(&message.id, &row.app_cards, &self.backend.images(), cx))
             .children(toolbar);
         let bubble = if !can_act {
             bubble.into_any_element()
         } else {
-            bubble.context_menu(message_menu(view.clone(), id.clone(), plain, mine)).into_any_element()
+            bubble.context_menu(message_menu(view.clone(), id.clone(), plain, mine, translate)).into_any_element()
         };
 
         let reactions = (!row.reactions.is_empty()).then(|| {
@@ -1714,6 +1794,7 @@ fn message_menu(
     id: SharedString,
     plain: String,
     mine: bool,
+    translate: Option<&'static str>,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _window, _cx| {
         let item = |label: &'static str, f: fn(&mut ConversationView, &str, &mut Window, &mut Context<ConversationView>)| {
@@ -1730,6 +1811,9 @@ fn message_menu(
             .item(PopupMenuItem::new("Copy text").on_click(move |_, _, cx| {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()))
             }));
+        if let Some(label) = translate {
+            menu = menu.item(item(label, |v, m, _, cx| v.toggle_translation(m, cx)));
+        }
         if mine {
             menu = menu
                 .separator()

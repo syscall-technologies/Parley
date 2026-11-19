@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{Image, ImageFormat, ImageSource};
 use teams_core::chat::{self, Message};
@@ -13,7 +13,7 @@ use teams_core::csa::Sidebar;
 use teams_core::presence::{self, Availability, PresenceBatch};
 use teams_core::trouter::{self, Event};
 use teams_core::session::SignOut;
-use teams_core::{Session, ams, calling};
+use teams_core::{Session, ams, calling, funstuff};
 use teams_media::audio::AudioConfig;
 use teams_media::share::Quality;
 use teams_store::{Store, sync};
@@ -44,6 +44,8 @@ pub struct Backend {
     avatars: Arc<AvatarCache>,
     /// The running call's commands, for leaving on SIGTERM/SIGINT.
     active_call: Arc<Mutex<Option<mpsc::UnboundedSender<CallCmd>>>>,
+    /// The tenant's messaging policy (GIFs, stickers, translation), once fetched.
+    policy: Arc<OnceLock<funstuff::Policy>>,
 }
 
 /// A change to the chat list sections (CSA conversation folders).
@@ -94,8 +96,10 @@ impl FolderOp {
 #[derive(Default)]
 pub struct Draft {
     pub text: String,
-    /// People picked with `@`: (mri, display name). Their `@Name` in `text` becomes a mention.
-    pub mentions: Vec<(String, String)>,
+    /// People, tags, the team or a channel picked with `@`: their `@Name` in `text` becomes a mention.
+    pub mentions: Vec<chat::Mention>,
+    /// Raw HTML appended after the text (a GIF or a sticker).
+    pub html: String,
     pub images: Vec<PastedImage>,
     /// Channel post to reply to.
     pub reply_to: Option<String>,
@@ -152,6 +156,14 @@ impl Backend {
         let session = Arc::new(session);
         let avatars = Arc::new(AvatarCache::new(session.clone(), rt.handle().clone(), image_ready.clone(), me.clone()));
         let images = Arc::new(ImageCache::new(session.clone(), rt.handle().clone(), image_ready));
+        let policy: Arc<OnceLock<funstuff::Policy>> = Arc::default();
+        let (s, p) = (session.clone(), policy.clone());
+        rt.spawn(async move {
+            match funstuff::policy(&s).await {
+                Ok(v) => _ = p.set(v),
+                Err(e) => log::warn!("messaging policy: {e}"),
+            }
+        });
         Ok(Arc::new(Self {
             handle: rt.handle().clone(),
             rt: Mutex::new(Some(rt)),
@@ -165,6 +177,7 @@ impl Backend {
             images,
             avatars,
             active_call: Arc::default(),
+            policy,
         }))
     }
 
@@ -185,13 +198,14 @@ impl Backend {
             let mut html = teams_core::richtext::compose_html(&draft.text);
             // Picked people whose `@Name` is still in the text become mentions; item ids
             // are numbered by what's actually present so they stay contiguous.
-            for (mri, name) in &draft.mentions {
-                let needle = format!("@{}", escape_html(name));
+            for m in draft.mentions {
+                let needle = format!("@{}", escape_html(&m.display_name));
                 if html.contains(&needle) {
-                    html = html.replacen(&needle, &chat::mention_html(out.mentions.len(), name), 1);
-                    out.mentions.push(chat::Mention { mri: mri.clone(), display_name: name.clone(), mention_type: "person".into() });
+                    html = html.replacen(&needle, &chat::mention_html(out.mentions.len(), &m.display_name), 1);
+                    out.mentions.push(m);
                 }
             }
+            html.push_str(&draft.html);
             // Dev aid for private instances: log what would be posted, post (and upload) nothing.
             if std::env::var_os("PARLEY_DEBUG_SEND_DRY").is_some() {
                 log::info!("send (dry run) to {conv}: {html} ({} images)", draft.images.len());
@@ -214,6 +228,36 @@ impl Backend {
     }
 
     /// Edits, deletes or reacts to a message, then re-fetches it into the cache.
+    /// What the messaging policy allows; everything off until it's known.
+    pub fn policy(&self) -> funstuff::Policy {
+        self.policy.get().copied().unwrap_or_default()
+    }
+
+    pub fn search_gifs(&self, query: String) -> JoinHandle<Result<Vec<funstuff::Gif>>> {
+        let (session, rating) = (self.session.clone(), self.policy().gif_rating);
+        self.spawn(async move { funstuff::search_gifs(&session, &query, rating).await.map_err(|e| e.to_string()) })
+    }
+
+    /// A team's tags, for `@tag` mentions.
+    pub fn tags(&self, team_id: String) -> JoinHandle<Result<Vec<(String, String)>>> {
+        let session = self.session.clone();
+        self.spawn(async move { funstuff::tags(&session, &team_id).await.map_err(|e| e.to_string()) })
+    }
+
+    /// Translates a message into English (`team`: the channel's team id, for channel messages).
+    /// `root`: the channel post the message belongs to (itself for a post).
+    pub fn translate(&self, conv: String, id: String, root: String, team: Option<String>) -> JoinHandle<Result<String>> {
+        let session = self.session.clone();
+        self.spawn(async move {
+            let place = match &team {
+                Some(team_id) => funstuff::Place::Channel { team_id, channel_id: &conv, root: &root },
+                None => funstuff::Place::Chat { conversation_id: &conv },
+            };
+            // shortcut: always into English (the UI's language); use the user's locale once there are others.
+            funstuff::translate(&session, place, &id, "en").await.map(|t| t.content).map_err(|e| e.to_string())
+        })
+    }
+
     pub fn act(&self, message: Message, action: Action) -> JoinHandle<Result<()>> {
         let (session, store) = (self.session.clone(), self.store.clone());
         self.spawn(async move {
@@ -231,6 +275,10 @@ impl Backend {
 
     /// Fire-and-forget "is typing" notification.
     pub fn typing(&self, conv: String) {
+        // The dry run (screenshots in real chats) must not show us typing either.
+        if std::env::var_os("PARLEY_DEBUG_SEND_DRY").is_some() {
+            return;
+        }
         let session = self.session.clone();
         self.spawn(async move {
             if let Err(e) = chat::send_typing(&session, &conv).await {
