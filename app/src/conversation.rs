@@ -548,7 +548,7 @@ impl ConversationView {
     /// Scrolls so message `id` is at the top (expanding its collapsed thread); false if it isn't loaded.
     fn reveal(&mut self, id: &str) -> bool {
         let Some(m) = self.messages.iter().find(|m| m.id == id) else { return false };
-        if let Some(root) = m.root_message_id.clone().filter(|r| r != id)
+        if let Some(root) = m.thread_root().filter(|r| *r != id).map(str::to_string)
             && self.is_channel
             && self.expanded.insert(root)
         {
@@ -739,7 +739,7 @@ impl ConversationView {
 
     fn reply(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(message), Some(composer)) = (self.message(id), self.composer.clone()) else { return };
-        let root = message.root_message_id.clone().unwrap_or_else(|| message.id.clone());
+        let root = message.thread_root().unwrap_or(&message.id).to_string();
         let author: SharedString = message.display_name.clone().unwrap_or_default().into();
         composer.update(cx, |c, cx| c.start_reply(root, author, window, cx));
     }
@@ -910,15 +910,18 @@ impl ConversationView {
                     _ => (message.id.clone(), html.clone()),
                 };
                 let text_view = |key: String, html: String| {
-                    let (images, view, tenant) = (images.clone(), view.clone(), tenant.clone());
+                    let (images, view, tenant, msg) = (images.clone(), view.clone(), tenant.clone(), message.id.clone());
                     TextView::html(ElementId::Name(key.into()), html)
                         .when(teams, |t| t.text_size(rems(TEAMS_TEXT_SIZE)))
                         .style(TextViewStyle { paragraph_gap: gpui::rems(0.25), ..Default::default() })
                         .selectable(true)
                         .image_source(move |uri| images.resolve(uri))
-                        .on_link_click(move |url, _, _, cx| {
-                            // A Teams meeting link opens the pre-join screen, anything else the browser.
-                            if let Some(meeting) = teams_core::calling::meeting_from_join_url(url, &tenant) {
+                        .on_link_click(move |url, _, window, cx| {
+                            // An inline image opens the viewer, a Teams meeting link the pre-join screen, anything else the browser.
+                            if let Some(src) = url.strip_prefix("image:") {
+                                let full = src.strip_suffix("/views/imgo").map_or(src.to_string(), |o| format!("{o}/views/imgpsh_fullsize"));
+                                view.update(cx, |v, cx| v.open_image(msg.clone(), full, window, cx)).ok();
+                            } else if let Some(meeting) = teams_core::calling::meeting_from_join_url(url, &tenant) {
                                 let source = "meeting link in a message".to_string();
                                 view.update(cx, |_, cx| cx.emit(JoinMeeting { meeting, title: "Teams meeting".into(), source })).ok();
                             } else if richtext::is_safe_link(url) {
@@ -1714,13 +1717,13 @@ fn message_menu(
     }
 }
 
-/// Thumbnail size for an image of `w`×`h`: scaled to fit 360×240 (never up), like Teams.
+/// Thumbnail size for an image of `w`×`h`: scaled to fit [`richtext::IMAGE_BOX`] (never up), like Teams.
 fn thumbnail_size(w: u32, h: u32) -> (f32, f32) {
     if w == 0 || h == 0 {
         return (240., 160.);
     }
-    let scale = (360. / w as f32).min(240. / h as f32).min(1.);
-    ((w as f32 * scale).round(), (h as f32 * scale).round())
+    let (w, h) = richtext::fit_image(w, h);
+    (w as f32, h as f32)
 }
 
 /// "Seen" is shown in 1:1 and group chats up to [`READ_RECEIPT_MAX_MEMBERS`], not channels.
@@ -1829,7 +1832,7 @@ fn thread_rows(messages: &[Message], me: &str, expanded: &std::collections::Hash
     let mut threads: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut order: Vec<&str> = Vec::new();
     for (i, m) in messages.iter().enumerate() {
-        let root = m.root_message_id.as_deref().unwrap_or(&m.id);
+        let root = m.thread_root().unwrap_or(&m.id);
         threads.entry(root).or_insert_with(|| {
             order.push(root);
             Vec::new()
@@ -2224,6 +2227,32 @@ mod tests {
         assert_eq!(rows[7].expand, Some(("400".into(), 1)));
     }
 
+    /// Infra Alarms (2026-11-19), anonymised: a bot alert post, a later alert, then replies to the
+    /// first that came by Trouter push (no `rootMessageId`, only `conversationLink`).
+    #[test]
+    fn pushed_replies_join_their_post() {
+        let link = |root: &str| serde_json::json!(format!("https://x/v1/users/ME/conversations/19:c@thread.tacv2;messageid={root}"));
+        let m = |id: &str, root: Option<&str>, link_root: &str| {
+            let mut msg = Message { id: id.into(), root_message_id: root.map(Into::into), message_type: "Text".into(), from: "https://x/contacts/8:orgid:jane".into(), ..Default::default() };
+            msg.extra.insert("conversationLink".into(), link(link_root));
+            msg
+        };
+        let messages = [m("100", None, "100"), m("150", Some("150"), "150"), m("160", None, "100"), m("170", Some("100"), "100"), m("180", None, "999")];
+        let expanded = ["100".to_string()].into();
+        let rows = thread_rows(&messages, "me", &expanded, &mut Displays::default());
+        let ids: Vec<_> = rows.iter().map(|r| (messages[r.msg].id.as_str(), r.thread_root, r.thread_reply)).collect();
+        assert_eq!(
+            ids,
+            [
+                ("100", true, false),
+                ("160", false, true),
+                ("170", false, true),
+                ("150", true, false),
+                ("180", false, true), // its post isn't loaded: still a reply, in its own card
+            ]
+        );
+    }
+
     #[test]
     fn chats_have_no_cards() {
         let m = |id: &str| Message { id: id.into(), message_type: "Text".into(), ..Default::default() };
@@ -2242,8 +2271,8 @@ mod tests {
 
     #[test]
     fn thumbnails_fit_without_upscaling() {
-        assert_eq!(thumbnail_size(5084, 2592), (360., 184.));
-        assert_eq!(thumbnail_size(1000, 2000), (120., 240.));
+        assert_eq!(thumbnail_size(5084, 2592), (400., 204.));
+        assert_eq!(thumbnail_size(1000, 2000), (150., 300.));
         assert_eq!(thumbnail_size(100, 50), (100., 50.));
         assert_eq!(thumbnail_size(0, 0), (240., 160.));
     }

@@ -123,7 +123,17 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
-## 2026-11-19: zoom in and out (⌘= / ⌘+ / ⌘- / ⌘0)
+## 2026-11-19: channel replies grouped under their post again; inline images in one box
+
+- Boss: "threads answers are not properly put under the main message and image scaling should be all to the same max size". Alerts › Infra Alarms - Prod: a Workflows alert card with 9 replies showed each reply as its own post, out of order, with full-width screenshots.
+- Cause (read-only GET + the cache): `GET …/messages` gives every reply `rootMessageId`, but a Trouter push has `rootMessageId: null` and only `conversationLink …;messageid={root}`. The 6 replies that arrived by push were cached that way, so `thread_rows` made each its own thread (keyed by its own id, which also sorted them oddly). Replying to one of them would also have posted to the wrong root.
+- Fix: `Message::thread_root` (teams-core) falls back to `conversationLink`; the thread grouping, reveal/jump and Reply use it. Already-cached rows are fixed with no refetch. Replies whose post isn't loaded still share one card (unchanged).
+- Images: `richtext::fit_image` fits every image to `IMAGE_BOX` 400×300 (aspect kept, never up). Inline AMS images get fitted `width`/`height` in the display HTML (the HTML view draws at `width`) and an `image:{src}` link; a click opens the viewer on `imgpsh_fullsize`. Attachment thumbnails use the same box (was 360×240). Chats share the code, so they get it too.
+- Tests: `thread_root_falls_back_to_the_conversation_link`, `pushed_replies_join_their_post`, `ams_image_fitted_and_clickable`, `images_fit_the_same_box`, `thumbnails_fit_without_upscaling` updated. `cargo test --workspace` passes, `cargo build -p parley` has no new warnings.
+- Verified (private debug instance, `target/tmp/shots-threadgroup/`): channel light/dark: one card, "Show 8 earlier replies", the latest reply, Reply footer, images 400 pt wide; thread expanded (`jump:`) light/dark: replies in order; a scripted click on an inline image opened the viewer at full size. Nothing was posted.
+- Not done: Teams' "Open N replies from X" wording and its 1-reply preview (we keep "Show N earlier replies" + the last replies); inline images without width/height still draw at column width; the viewer's ←/→ steps only through attachments, not inline images.
+
+ (⌘= / ⌘+ / ⌘- / ⌘0)
 - Zoom like a browser's, 80–200 % in 10 % steps: `theme::Zoom` (a global) scales gpui-component's `Theme.font_size` (16 px) and `mono_font_size` (13 px); its `Root` makes that the window's rem size every frame, so everything in rems (all `text_sm`/`text_xs`, spacing like `px_2`/`gap_1`, inputs, buttons) follows. Actions `ZoomIn`/`ZoomOut`/`ZoomReset` in `main.rs`, bound to cmd-=, cmd-shift-= and cmd-+ (AZERTY), cmd--, cmd-0, plus a View menu (Zoom In, Zoom Out, Actual Size). The level is saved in the settings (`zoom`) by `Shell`'s observer and applied at start; `theme::apply` keeps it across theme changes. The observer also re-measures the chat, Activity and message lists (gpui's `ListState` caches row heights).
 - Converted from px to rems so the layout follows: message text (Teams layout, 15 px), reaction pills, Adaptive Card text sizes, chat list rows (64 px), team and channel rows, list pane (320 px) and rail (68 px) widths, top bar and its search box, list and conversation header heights, the conversation header avatar.
 - Still fixed px (readable at 80–200 %): avatars in the list and messages, icons, image and card sizes, max widths of messages and search pages, the hover reaction bar, badges (10 px), borders and radii, the call screens.

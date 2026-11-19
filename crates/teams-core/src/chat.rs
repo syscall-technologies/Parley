@@ -113,6 +113,15 @@ impl Message {
         self.id.parse().unwrap_or(0)
     }
 
+    /// Channel threads: the post this message belongs to. Trouter pushes have no
+    /// `rootMessageId`, only `conversationLink` ending in `;messageid={root}`.
+    pub fn thread_root(&self) -> Option<&str> {
+        self.root_message_id.as_deref().or_else(|| {
+            let link = self.extra.get("conversationLink")?.as_str()?;
+            link.rsplit_once(";messageid=").map(|(_, root)| root)
+        })
+    }
+
     pub fn is_deleted(&self) -> bool {
         self.properties.get("deletetime").is_some()
     }
@@ -731,6 +740,19 @@ mod tests {
         assert_eq!(m.root_message_id.as_deref(), Some("1"));
         let back = serde_json::to_value(&m).unwrap();
         assert_eq!(back["annotationsSummary"]["a"], 1);
+    }
+
+    /// Live shapes (2026-11-19, a channel reply from GET vs the same reply as cached from a Trouter push), anonymised.
+    #[test]
+    fn thread_root_falls_back_to_the_conversation_link() {
+        let link = "https://notifications.skype.net/v1/users/ME/conversations/19:abc@thread.tacv2;messageid=100";
+        let get = format!(r#"{{"id":"200","from":"x","rootMessageId":"100","conversationLink":"{link}"}}"#);
+        let push = format!(r#"{{"id":"200","from":"x","rootMessageId":null,"conversationLink":"{link}"}}"#);
+        let chat = r#"{"id":"300","from":"x","conversationLink":"https://notifications.skype.net/v1/users/ME/conversations/19:abc@thread.v2"}"#;
+        for json in [get.as_str(), push.as_str()] {
+            assert_eq!(serde_json::from_str::<Message>(json).unwrap().thread_root(), Some("100"));
+        }
+        assert_eq!(serde_json::from_str::<Message>(chat).unwrap().thread_root(), None);
     }
 
     #[test]

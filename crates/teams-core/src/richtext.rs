@@ -23,6 +23,9 @@ re!(MENTION, r#"(?s)<span\b[^>]*schema\.skype\.com/Mention"[^>]*?itemid="([^"]*)
 re!(MENTION_ID_FIRST, r#"(?s)<span\b[^>]*?itemid="([^"]*)"[^>]*schema\.skype\.com/Mention"[^>]*>(.*?)</span>"#);
 re!(CODE_EDITOR_MARKER, r#"(?s)<p\b[^>]*schema\.skype\.com/CodeBlockEditor"[^>]*>.*?</p>"#);
 re!(TARGET, r#"<target>([^<]*)</target>"#);
+re!(AMS_IMG, r#"<img\b[^>]*schema\.skype\.com/AMSImage"[^>]*>"#);
+re!(IMG_SIZE, r#"\b(width|height)="(\d+)""#);
+re!(SRC, r#"\bsrc="(https://[^"]*)""#);
 re!(EDGE_BLANK_PARAS, r#"^(?:\s*<p>(?:&nbsp;|\s|<br\s*/?>)*</p>)+|(?:<p>(?:&nbsp;|\s|<br\s*/?>)*</p>\s*)+$"#);
 
 /// What the conversation view should show for a message.
@@ -98,7 +101,32 @@ pub fn to_display_html(html: &str) -> String {
     let html = MENTION.replace_all(&html, mention);
     let html = MENTION_ID_FIRST.replace_all(&html, mention);
     let html = CODE_EDITOR_MARKER.replace_all(&html, "");
+    let html = AMS_IMG.replace_all(&html, |c: &regex::Captures| inline_image(&c[0]));
     EDGE_BLANK_PARAS.replace_all(html.trim(), "").trim().to_string()
+}
+
+/// Largest box an inline image or image thumbnail is drawn in, like Teams.
+pub const IMAGE_BOX: (u32, u32) = (400, 300);
+
+/// `w`×`h` scaled down to fit [`IMAGE_BOX`], keeping the aspect ratio; never scaled up.
+pub fn fit_image(w: u32, h: u32) -> (u32, u32) {
+    let scale = (IMAGE_BOX.0 as f32 / w as f32).min(IMAGE_BOX.1 as f32 / h as f32).min(1.);
+    ((w as f32 * scale).round().max(1.) as u32, (h as f32 * scale).round().max(1.) as u32)
+}
+
+/// A pasted (AMS) image: its size fitted to [`IMAGE_BOX`] (the HTML view draws it at `width`,
+/// up to the column), and wrapped in an `image:{src}` link so a click opens the viewer.
+fn inline_image(tag: &str) -> String {
+    let size = |name: &str| IMG_SIZE.captures_iter(tag).find(|c| &c[1] == name).and_then(|c| c[2].parse::<u32>().ok()).filter(|&v| v > 0);
+    let mut tag = tag.to_string();
+    if let (Some(w), Some(h)) = (size("width"), size("height")) {
+        let (w, h) = fit_image(w, h);
+        tag = IMG_SIZE.replace_all(&tag, |c: &regex::Captures| format!(r#"{}="{}""#, &c[1], if &c[1] == "width" { w } else { h })).into_owned();
+    }
+    match SRC.captures(&tag).map(|c| c[1].to_string()) {
+        Some(src) => format!(r#"<a href="image:{src}">{tag}</a>"#),
+        None => tag,
+    }
 }
 
 /// An inline emoji `<img>` as text: its `alt`, or the emoji for its `itemid` when `alt` is missing.
@@ -506,9 +534,24 @@ mod tests {
     }
 
     #[test]
-    fn ams_image_kept() {
-        let html = r#"<p><img src="https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-nde-d1-abc/views/imgo" itemtype="http://schema.skype.com/AMSImage" width="470" height="149" alt="image"></p>"#;
-        assert_eq!(to_display_html(html), html);
+    fn ams_image_fitted_and_clickable() {
+        let src = "https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-nde-d1-abc/views/imgo";
+        // Live shape (2026-11-19, a pasted terminal screenshot), anonymised.
+        let html = format!(r#"<p><img src="{src}" itemtype="http://schema.skype.com/AMSImage" itemscope="png" width="1836" height="972" alt="image"></p>"#);
+        let out = format!(r#"<p><a href="image:{src}"><img src="{src}" itemtype="http://schema.skype.com/AMSImage" itemscope="png" width="400" height="212" alt="image"></a></p>"#);
+        assert_eq!(to_display_html(&html), out);
+        // Small images keep their size.
+        let small = format!(r#"<img src="{src}" itemtype="http://schema.skype.com/AMSImage" width="120" height="40">"#);
+        assert_eq!(to_display_html(&small), format!(r#"<a href="image:{src}">{small}</a>"#));
+    }
+
+    #[test]
+    fn images_fit_the_same_box() {
+        assert_eq!(fit_image(1836, 972), (400, 212));
+        assert_eq!(fit_image(796, 452), (400, 227));
+        assert_eq!(fit_image(1000, 2000), (150, 300));
+        assert_eq!(fit_image(1776, 98), (400, 22));
+        assert_eq!(fit_image(100, 50), (100, 50));
     }
 
     fn msg(t: &str, content: &str) -> Message {
