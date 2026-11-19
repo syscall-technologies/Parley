@@ -913,7 +913,9 @@ impl ConversationView {
                     let (images, view, tenant, msg) = (images.clone(), view.clone(), tenant.clone(), message.id.clone());
                     TextView::html(ElementId::Name(key.into()), html)
                         .when(teams, |t| t.text_size(rems(TEAMS_TEXT_SIZE)))
-                        .style(TextViewStyle { paragraph_gap: gpui::rems(0.25), ..Default::default() })
+                        // Like Teams: paragraphs and lists sit line to line (its blank `<p>`s make the gaps).
+                        .line_height(relative(1.43))
+                        .style(TextViewStyle { paragraph_gap: gpui::rems(0.), ..Default::default() })
                         .selectable(true)
                         .image_source(move |uri| images.resolve(uri))
                         .on_link_click(move |url, _, window, cx| {
@@ -930,20 +932,29 @@ impl ConversationView {
                         })
                         .into_any_element()
                 };
-                // Quoted replies and code blocks are drawn here, like Teams; the rest is HTML.
-                let parts = richtext::blocks(&html).into_iter().enumerate().map(|(i, block)| match block {
-                    Block::Html(html) => text_view(if i == 0 { id.clone() } else { format!("{id}-{i}") }, html),
-                    Block::Quote { mri, name, time_ms, text } => {
-                        let name = self.person_name(&mri).unwrap_or(name);
-                        render_quote(name, time_ms, text, cx)
-                    }
-                    Block::Code { language, lines } => render_code(format!("{id}-code-{i}"), language, lines, cx),
+                // Quoted replies and code blocks are drawn here, like Teams; the rest is HTML,
+                // split views of it following on with no gap.
+                let mut prev_html = false;
+                let parts = richtext::blocks(&html).into_iter().enumerate().map(|(i, block)| {
+                    let html_block = matches!(block, Block::Html(_));
+                    let gap = if i > 0 && !(html_block && prev_html) { px(6.) } else { px(0.) };
+                    prev_html = html_block;
+                    let part = match block {
+                        Block::Html(html) => text_view(if i == 0 { id.clone() } else { format!("{id}-{i}") }, html),
+                        Block::Quote { mri, name, time_ms, text } => {
+                            let name = self.person_name(&mri).unwrap_or(name);
+                            render_quote(name, time_ms, text, cx)
+                        }
+                        Block::Code { language, lines } => render_code(format!("{id}-code-{i}"), language, lines, cx),
+                    };
+                    div().pt(gap).child(part)
                 });
-                div().flex().flex_col().gap(px(6.)).children(parts.collect::<Vec<_>>()).into_any_element()
+                div().flex().flex_col().children(parts.collect::<Vec<_>>()).into_any_element()
             }
         };
 
-        let edited = row.edited.then(|| div().text_xs().text_color(theme.muted_foreground).child("Edited"));
+        // "Edited" goes next to the time in the header, like Teams; above the text when there is none.
+        let edited = (row.edited && !row.show_header).then(|| div().text_xs().text_color(theme.muted_foreground).child("Edited"));
         let tint = match &mut self.highlight {
             Some((id, at)) if *id == message.id => highlight_alpha(at.get_or_insert_with(Instant::now).elapsed()),
             _ => None,
@@ -969,10 +980,10 @@ impl ConversationView {
                     .bg(tint.map_or(bubble_bg, |a| bubble_bg.blend(theme.primary.opacity(a))))
             })
             .when(teams, |d| d.w_full().py(px(1.)))
+            .children(edited)
             .child(body)
             .children(thumbnails)
             .children(crate::cards::render(&message.id, &row.app_cards, &self.backend.images(), cx))
-            .children(edited)
             .children(toolbar);
         let bubble = if !can_act {
             bubble.into_any_element()
@@ -1082,7 +1093,10 @@ impl ConversationView {
                 .flex_col()
                 .items_end()
                 .gap_1()
-                .when(row.show_header, |d| d.child(div().text_xs().text_color(theme.muted_foreground).child(row.time.clone())))
+                .when(row.show_header, |d| {
+                    let time = if row.edited { format!("{} · Edited", row.time) } else { row.time.to_string() };
+                    d.child(div().text_xs().text_color(theme.muted_foreground).child(time))
+                })
                 .child(bubble)
                 .children(reactions)
                 .children(receipt)
@@ -1121,6 +1135,7 @@ impl ConversationView {
                         .on_click(cx.listener(move |view, _, _, cx| view.show_profile(&id, cx))),
                 )
                 .child(div().when(teams, |d| d.text_xs()).text_color(theme.muted_foreground).child(row.time.clone()))
+                .when(row.edited, |d| d.child(div().when(teams, |d| d.text_xs()).text_color(theme.muted_foreground).child("Edited")))
         });
         let row_el = row_el
             .flex()
