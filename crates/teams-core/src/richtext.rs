@@ -311,9 +311,36 @@ pub fn html_to_plain(html: &str) -> String {
     unescape(&out).trim().to_string()
 }
 
+re!(ENTITY, r#"&(?:#([0-9]{1,7})|#[xX]([0-9a-fA-F]{1,6})|([a-zA-Z]+));"#);
+
+/// Decodes HTML entities in one pass: numeric (`&#9532;`, `&#x253C;`) and the named ones Teams sends.
+// shortcut: only common named entities; others stay as written, add them if one shows up.
 fn unescape(s: &str) -> String {
-    s.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
-        .replace("&amp;", "&")
+    ENTITY
+        .replace_all(s, |c: &regex::Captures| {
+            let code = match (c.get(1), c.get(2)) {
+                (Some(d), _) => d.as_str().parse().ok(),
+                (_, Some(h)) => u32::from_str_radix(h.as_str(), 16).ok(),
+                _ => None,
+            };
+            if let Some(ch) = code.and_then(char::from_u32) {
+                return ch.to_string();
+            }
+            match c.get(3).map(|n| n.as_str()) {
+                Some("nbsp") => " ",
+                Some("lt") => "<",
+                Some("gt") => ">",
+                Some("quot") => "\"",
+                Some("apos") => "'",
+                Some("amp") => "&",
+                Some("mdash") => "—",
+                Some("ndash") => "–",
+                Some("hellip") => "…",
+                _ => return c[0].to_string(),
+            }
+            .to_string()
+        })
+        .into_owned()
 }
 
 re!(BLOCK, r#"(?s)<blockquote\b[^>]*schema\.skype\.com/Reply".*?</blockquote>|<pre\b([^>]*)>(.*?)</pre>"#);
@@ -338,12 +365,15 @@ pub enum Block {
     },
     /// `<pre>` code: its language (`class="language-scss"`) and lines of (text, highlight.js class) runs.
     Code { language: Option<String>, lines: Vec<Vec<(String, Option<String>)>> },
+    /// One item of a numbered list split for its inline code (`split_list`): the HTML view
+    /// numbers every list from 1, so the app draws the number and the item's HTML beside it.
+    Numbered { number: u32, html: String },
 }
 
 pub fn blocks(html: &str) -> Vec<Block> {
     fn push_html(out: &mut Vec<Block>, s: &str) {
         let s = EDGE_BLANK_PARAS.replace_all(s.trim(), "");
-        out.extend(flow_chunks(s.trim()).into_iter().filter(|c| !c.trim().is_empty()).map(Block::Html));
+        out.extend(flow_chunks(s.trim()).into_iter().filter(|c| !matches!(c, Block::Html(h) if h.trim().is_empty())));
     }
     let mut out = Vec::new();
     let mut last = 0;
@@ -366,16 +396,23 @@ re!(TAG, r#"<(/?)([a-zA-Z][\w-]*)[^>]*>"#);
 /// The HTML view gives every such paragraph of one document the same element id (it has no
 /// source spans), so they share layout state: one drew empty and leaked its bold into the
 /// next. Each piece becomes its own view; plain paragraphs stay together.
-fn flow_chunks(html: &str) -> Vec<String> {
-    let mut chunks = vec![String::new()];
+fn flow_chunks(html: &str) -> Vec<Block> {
+    let mut chunks = vec![Block::Html(String::new())];
     let mut has_flow = false;
     for part in top_level(html).into_iter().flat_map(split_list) {
+        let Block::Html(part) = part else {
+            chunks.extend([part, Block::Html(String::new())]);
+            has_flow = false;
+            continue;
+        };
         let flow = is_flow(&part);
         if flow && has_flow {
-            chunks.push(String::new());
+            chunks.push(Block::Html(String::new()));
             has_flow = false;
         }
-        chunks.last_mut().unwrap().push_str(&part);
+        if let Some(Block::Html(last)) = chunks.last_mut() {
+            last.push_str(&part);
+        }
         has_flow |= flow;
     }
     chunks
@@ -410,9 +447,13 @@ fn top_level(html: &str) -> Vec<&str> {
     out
 }
 
-/// A list with inline code in several items, as lists that each hold one such item.
-// shortcut: a split `<ol>` restarts its numbers (the view ignores `start`); upgrade if one shows up.
-fn split_list(html: &str) -> Vec<String> {
+re!(OL_START, r#"\bstart="(\d+)""#);
+
+/// A list with inline code in several items, as lists that each hold one such item;
+/// a numbered one as its items, each with its number.
+fn split_list(piece: &str) -> Vec<Block> {
+    // A piece carries the text before its element: the "\r\n" Teams puts before `<ol>`.
+    let html = piece.trim();
     let open_end = html.find('>').map_or(0, |i| i + 1);
     let tag = &html[..open_end];
     let name = if tag.starts_with("<ul") { "ul" } else if tag.starts_with("<ol") { "ol" } else { "" };
@@ -420,9 +461,26 @@ fn split_list(html: &str) -> Vec<String> {
     let inner = html.get(open_end..html.len().saturating_sub(close.len()));
     match inner {
         Some(inner) if !name.is_empty() && html.ends_with(&close) && top_level(inner).iter().filter(|i| is_flow(i)).count() > 1 => {
-            flow_chunks(inner).into_iter().map(|items| format!("{tag}{items}{close}")).collect()
+            if name == "ol" {
+                let start: u32 = OL_START.captures(tag).and_then(|c| c[1].parse().ok()).unwrap_or(1);
+                let items = top_level(inner).into_iter().map(str::trim).filter(|i| i.starts_with("<li"));
+                return items
+                    .zip(start..)
+                    .map(|(item, number)| {
+                        let body = item.find('>').map_or("", |i| &item[i + 1..]);
+                        Block::Numbered { number, html: body.strip_suffix("</li>").unwrap_or(body).to_string() }
+                    })
+                    .collect();
+            }
+            flow_chunks(inner)
+                .into_iter()
+                .map(|b| match b {
+                    Block::Html(items) => Block::Html(format!("{tag}{items}{close}")),
+                    b => b,
+                })
+                .collect()
         }
-        _ => vec![html.to_string()],
+        _ => vec![Block::Html(piece.to_string())],
     }
 }
 
@@ -646,6 +704,27 @@ mod tests {
         assert_eq!(blocks(plain), [Block::Html(plain.into())]);
     }
 
+    /// A numbered list split for its inline code keeps counting (it restarted at 1 before).
+    #[test]
+    fn split_numbered_list_keeps_its_numbers() {
+        let html = r#"<ol start="2"><li><code>a</code> one</li><li>two</li>
+<li><code>b</code> three</li></ol><p>end</p>"#;
+        let num = |number, html: &str| Block::Numbered { number, html: html.into() };
+        assert_eq!(
+            blocks(html),
+            [num(2, "<code>a</code> one"), num(3, "two"), num(4, "<code>b</code> three"), Block::Html("<p>end</p>".into())]
+        );
+        // One code item: the list stays whole, in the HTML view.
+        let one = "<ol><li><code>a</code></li><li>b</li></ol>";
+        assert_eq!(blocks(one), [Block::Html(one.into())]);
+        // DevOps Chat (2026-11-19), anonymised: Teams puts "\r\n" before the list, which hid it.
+        let live = "<p>pair:</p>\r\n<ol>\r\n<li><code><strong>a</strong></code> x</li><li><code>b</code> y</li></ol>";
+        assert_eq!(
+            blocks(live),
+            [Block::Html("<p>pair:</p>".into()), num(1, "<code><strong>a</strong></code> x"), num(2, "<code>b</code> y")]
+        );
+    }
+
     #[test]
     fn ams_video_becomes_a_tile() {
         let obj = "https://de-prod.asyncgw.teams.microsoft.com/v1/objects/0-wcde-d3-abc";
@@ -663,6 +742,13 @@ mod tests {
         // Off AMS: no thumbnail is fetched, the link stays.
         let other = r#"<video src="https://evil.example/v/views/video" itemtype="http://schema.skype.com/AMSVideo"></video>"#;
         assert_eq!(to_display_html(other), r#"<a href="https://evil.example/v/views/video">▶ Video</a>"#);
+    }
+
+    /// INFOSEC chat (2026-11-19), a RouterOS code block: box drawing came as numeric entities.
+    #[test]
+    fn code_block_entities_decoded() {
+        let lines = code_lines("&#9532;&#x2500;&#X2502; a &amp;lt; b&nbsp;&lt;c&gt; &bogus;");
+        assert_eq!(lines, [vec![("┼─│ a &lt; b <c> &bogus;".to_string(), None)]]);
     }
 
     #[test]
