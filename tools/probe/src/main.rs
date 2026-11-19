@@ -585,6 +585,17 @@ async fn act(conv: &str, action: &str, msg_id: &str, arg: Option<&str>) -> Resul
         "unreact" => chat::set_reaction(&session, conv, msg_id, arg.unwrap_or("like"), false).await?,
         "read" => chat::mark_read(&session, conv, &msg).await?,
         "typing" => chat::send_typing(&session, conv).await?,
+        "save" => chat::save(&session, &msg).await?,
+        "unsave" => chat::unsave(&session, conv, msg_id).await?,
+        "pin" | "unpin" => {
+            teams_core::csa::set_message_pinned(&session, conv, msg_id, action == "pin").await?;
+            println!("pinned now: {:?}", teams_core::csa::pinbar(&session, conv).await?.pinned_messages());
+        }
+        // `forward <dest> [note]`: arg is "dest" or "dest|note".
+        "forward" => {
+            let (dest, note) = arg.unwrap_or(conv).split_once('|').unwrap_or((arg.unwrap_or(conv), ""));
+            chat::forward(&session, &msg, dest, note).await?;
+        }
         "quote" => {
             let out = chat::Outgoing {
                 html: format!("<p>{}</p>", arg.unwrap_or("quoted reply")),

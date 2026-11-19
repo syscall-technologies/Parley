@@ -69,6 +69,12 @@ pub struct OpenLink(pub String);
 /// The message to jump to wasn't found in the history (the view stays at the newest messages).
 pub struct JumpMissed;
 
+/// "Forward" in a message's menu: the shell asks where to (`conversation_id` is set).
+pub struct ForwardMessage(pub Message);
+
+/// "Mark as unread" went through: the shell shows the chat unread.
+pub struct MarkedUnread(pub String);
+
 /// A message to scroll to (from search or Activity), until it's found or we give up.
 struct Jump {
     id: String,
@@ -221,12 +227,16 @@ pub struct ConversationView {
     debug_emoji: Option<String>,
     /// Layout the rows were last drawn with; a change re-measures them.
     layout: MessageLayout,
+    /// Chats: pinned messages, newest pin first (the bar over the messages).
+    pinned: Vec<Message>,
 }
 
 impl EventEmitter<OpenChatWith> for ConversationView {}
 impl EventEmitter<JumpMissed> for ConversationView {}
 impl EventEmitter<OpenLink> for ConversationView {}
 impl EventEmitter<JoinMeeting> for ConversationView {}
+impl EventEmitter<ForwardMessage> for ConversationView {}
+impl EventEmitter<MarkedUnread> for ConversationView {}
 
 impl ConversationView {
     pub fn new(
@@ -290,9 +300,11 @@ impl ConversationView {
             bar_menu: None,
             debug_emoji: std::env::var("PARLEY_DEBUG_EMOJI").ok(),
             layout: MessageLayout::default(),
+            pinned: Vec::new(),
         };
         view.set_messages(backend.cached_messages(&conv));
         view.refresh(cx);
+        view.load_pins(cx);
         // Ends when the chat closes (the view is dropped).
         cx.spawn(async move |this, cx| {
             loop {
@@ -638,6 +650,122 @@ impl ConversationView {
         self.act(id, Action::React { key: key.to_string(), add: !mine }, cx);
     }
 
+    fn toggle_saved(&mut self, id: &str, cx: &mut Context<Self>) {
+        let saved = self.message(id).is_some_and(|m| m.is_saved(&self.backend.me));
+        self.act(id, Action::Save(!saved), cx);
+    }
+
+    fn forward(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(mut message) = self.message(id).cloned() else { return };
+        message.conversation_id = self.conv.clone();
+        cx.emit(ForwardMessage(message));
+    }
+
+    /// Unread from this message on; our read receipt waits for the next new message.
+    fn mark_unread(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(mut message) = self.message(id).cloned() else { return };
+        message.conversation_id = self.conv.clone();
+        let task = self.backend.mark_unread_from(message);
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |view, cx| match result {
+                Ok(()) => cx.emit(MarkedUnread(view.conv.clone())),
+                Err(e) => {
+                    view.error = Some(format!("Could not mark as unread: {e}").into());
+                    cx.notify();
+                }
+            })
+        })
+        .detach();
+    }
+
+    /// Chats' pin bar. shortcut: read on open and after our own pin/unpin, not on others'
+    /// `ThreadActivity/PinnedItemsUpdate` pushes; re-open the chat to see theirs.
+    fn load_pins(&mut self, cx: &mut Context<Self>) {
+        if self.is_channel {
+            return;
+        }
+        let task = self.backend.pinned(self.conv.clone());
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |view, cx| match result {
+                Ok(pinned) => {
+                    view.pinned = pinned;
+                    cx.notify();
+                }
+                Err(e) => log::debug!("pinned messages: {e}"),
+            })
+        })
+        .detach();
+    }
+
+    fn toggle_pin(&mut self, id: &str, cx: &mut Context<Self>) {
+        let pin = !self.pinned.iter().any(|m| m.id == id);
+        let task = self.backend.set_message_pinned(self.conv.clone(), id.to_string(), pin);
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |view, cx| match result {
+                Ok(()) => view.load_pins(cx),
+                Err(e) => {
+                    view.error = Some(format!("Could not {} the message: {e}", if pin { "pin" } else { "unpin" }).into());
+                    cx.notify();
+                }
+            })
+        })
+        .detach();
+    }
+
+    /// Teams' bar over a chat's messages: the newest pinned message; a click goes to it.
+    fn render_pinned_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let m = self.pinned.first()?;
+        let theme = cx.theme();
+        let (id, unpin_id) = (m.id.clone(), m.id.clone());
+        let name = self.displays.1.iter().find(|(mri, _)| mri == m.sender_mri()).map(|(_, n)| n.clone())
+            .or_else(|| m.display_name.clone())
+            .unwrap_or_default();
+        let preview = richtext::html_to_plain(&m.content).split_whitespace().collect::<Vec<_>>().join(" ");
+        let more = (self.pinned.len() > 1).then(|| format!("{} pinned", self.pinned.len()));
+        Some(
+            div()
+                .id("pinned-bar")
+                .flex_none()
+                .px_6()
+                .py_2()
+                .flex()
+                .items_center()
+                .gap_3()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .text_sm()
+                .cursor_pointer()
+                .hover(|d| d.bg(theme.list_hover))
+                .child(Icon::new(Lucide::Pin).size_4().text_color(theme.primary))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+                        .child(div().truncate().text_xs().text_color(theme.muted_foreground).child(preview)),
+                )
+                .children(more.map(|t| div().flex_none().text_xs().text_color(theme.muted_foreground).child(t)))
+                .child(
+                    Button::new("unpin")
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(Lucide::PinOff))
+                        .tooltip("Unpin")
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            cx.stop_propagation();
+                            view.toggle_pin(&unpin_id, cx);
+                        })),
+                )
+                .on_click(cx.listener(move |view, _, _, cx| view.jump_to(id.clone(), None, cx)))
+                .into_any_element(),
+        )
+    }
+
     fn edit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(message), Some(composer)) = (self.message(id).cloned(), self.composer.clone()) else { return };
         let mut message = message;
@@ -870,6 +998,12 @@ impl ConversationView {
         let Some(message) = self.messages.get(row.msg) else { return div().into_any_element() };
         let id: SharedString = message.id.clone().into();
         let (view, mine, can_act) = (cx.entity().downgrade(), row.mine, !deleted && !matches!(row.display, Display::Notice(_)));
+        let state = MenuState {
+            mine,
+            chat: !self.is_channel,
+            saved: message.is_saved(&self.backend.me),
+            pinned: self.pinned.iter().any(|p| p.id == message.id),
+        };
         // A card message's content is only "Card - access it on …": copy the card's text.
         let plain = match row.app_cards.first() {
             Some(card) if message.message_type == "RichText/Media_Card" => cards::plain_text(card),
@@ -878,7 +1012,7 @@ impl ConversationView {
         // The hover bar stays up while its picker or menu is open (the pointer is over those).
         let bar_open = self.emoji_picker.as_ref().is_some_and(|(m, _)| *m == message.id) || self.bar_menu.as_ref() == Some(&message.id);
         let toolbar = (can_act && (self.hovered == Some(ix) || bar_open))
-            .then(|| self.render_toolbar(id.clone(), message_menu(view.clone(), id.clone(), plain.clone(), mine), cx).into_any_element());
+            .then(|| self.render_toolbar(id.clone(), message_menu(view.clone(), id.clone(), plain.clone(), state), cx).into_any_element());
         let palette = theme::palette(cx);
         let theme = cx.theme();
         let card = row.card;
@@ -1033,7 +1167,7 @@ impl ConversationView {
         let bubble = if !can_act {
             bubble.into_any_element()
         } else {
-            bubble.context_menu(message_menu(view.clone(), id.clone(), plain, mine)).into_any_element()
+            bubble.context_menu(message_menu(view.clone(), id.clone(), plain, state)).into_any_element()
         };
 
         let reactions = (!row.reactions.is_empty()).then(|| {
@@ -1763,12 +1897,22 @@ impl ConversationView {
     }
 }
 
+/// What a message's menu offers.
+#[derive(Clone, Copy)]
+struct MenuState {
+    mine: bool,
+    /// Chats (not channels): Pin and Mark as unread.
+    chat: bool,
+    saved: bool,
+    pinned: bool,
+}
+
 /// A message's actions: the right-click menu, also behind "…" on the hover bar.
 fn message_menu(
     view: WeakEntity<ConversationView>,
     id: SharedString,
     plain: String,
-    mine: bool,
+    state: MenuState,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _window, _cx| {
         let item = |label: &'static str, f: fn(&mut ConversationView, &str, &mut Window, &mut Context<ConversationView>)| {
@@ -1784,8 +1928,16 @@ fn message_menu(
             .item(item("Reply", |v, m, w, cx| v.quote_or_reply(m, w, cx)))
             .item(PopupMenuItem::new("Copy text").on_click(move |_, _, cx| {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()))
-            }));
-        if mine {
+            }))
+            .separator()
+            .item(item(if state.saved { "Unsave this message" } else { "Save this message" }, |v, m, _, cx| v.toggle_saved(m, cx)))
+            .item(item("Forward", |v, m, _, cx| v.forward(m, cx)));
+        if state.chat {
+            menu = menu
+                .item(item(if state.pinned { "Unpin" } else { "Pin" }, |v, m, _, cx| v.toggle_pin(m, cx)))
+                .item(item("Mark as unread", |v, m, _, cx| v.mark_unread(m, cx)));
+        }
+        if state.mine {
             menu = menu
                 .separator()
                 .item(item("Edit", |v, m, w, cx| v.edit(m, w, cx)))
@@ -2239,6 +2391,7 @@ impl Render for ConversationView {
             .children(error)
             .children(notice)
             .children(seeking)
+            .children(self.render_pinned_bar(cx))
             .child(list(self.list.clone(), cx.processor(Self::render_row)).flex_1().pb_4())
             .child(composer)
             .children(profile_card)
