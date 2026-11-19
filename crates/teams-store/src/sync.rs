@@ -60,7 +60,9 @@ fn placeholders(asked: &[String], got: &[mt::Profile]) -> Vec<mt::Profile> {
 /// First call loads the latest page. Later calls ask for messages since the
 /// newest cached one (`startTime`) and page back until that window is exhausted.
 pub async fn sync_messages(session: &Session, store: &Mutex<Store>, conv: &str) -> Result<usize> {
-    let Some(newest) = lock(store).newest_message_ms(conv)? else {
+    // Messages pushed live before the first fetch don't count: they'd hide the history behind them.
+    let newest = if lock(store).has_cursors(conv)? { lock(store).newest_message_ms(conv)? } else { None };
+    let Some(newest) = newest else {
         let page = chat::latest(session, conv, INITIAL_PAGE, 1).await?;
         lock(store).upsert_messages(conv, &page.messages)?;
         lock(store).set_cursors(conv, &Cursors { backward_link: page.metadata.backward_link })?;

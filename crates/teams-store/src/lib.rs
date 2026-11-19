@@ -108,7 +108,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare("INSERT OR REPLACE INTO messages (conv, id, json) VALUES (?1, ?2, ?3)")?;
-            for m in messages {
+            for m in messages.iter().filter(|m| !m.is_control()) {
                 stmt.execute(params![conv, m.arrival_ms(), serde_json::to_string(m)?])?;
             }
         }
@@ -119,7 +119,8 @@ impl Store {
     /// The `limit` most recent messages, oldest first (display order).
     pub fn messages(&self, conv: &str, limit: u32) -> Result<Vec<Message>> {
         let mut stmt = self.conn.prepare(
-            "SELECT json FROM (SELECT id, json FROM messages WHERE conv = ?1 ORDER BY id DESC LIMIT ?2) ORDER BY id",
+            // id 0: control pushes stored before they were filtered out.
+            "SELECT json FROM (SELECT id, json FROM messages WHERE conv = ?1 AND id > 0 ORDER BY id DESC LIMIT ?2) ORDER BY id",
         )?;
         let rows = stmt.query_map(params![conv, limit], |r| r.get::<_, String>(0))?;
         rows.map(|j| Ok(serde_json::from_str(&j?)?)).collect()
@@ -133,6 +134,11 @@ impl Store {
     /// Arrival time (= id) of the newest cached message.
     pub fn newest_message_ms(&self, conv: &str) -> Result<Option<i64>> {
         Ok(self.conn.query_row("SELECT MAX(id) FROM messages WHERE conv = ?1", params![conv], |r| r.get(0))?)
+    }
+
+    /// Whether the conversation had its first page fetched (which always saves cursors).
+    pub fn has_cursors(&self, conv: &str) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT 1 FROM cursors WHERE conv = ?1", params![conv], |_| Ok(())).optional()?.is_some())
     }
 
     pub fn cursors(&self, conv: &str) -> Result<Cursors> {
@@ -208,6 +214,25 @@ mod tests {
         assert_eq!(s.newest_message_ms("other").unwrap(), None);
         assert_eq!(s.count_since("c", 2).unwrap(), 2);
         assert_eq!(s.count_since("c", 4).unwrap(), 0);
+    }
+
+    #[test]
+    fn control_messages_not_stored() {
+        let mut s = Store::open_in_memory().unwrap();
+        let horizon = Message { message_type: "ThreadActivity/MemberConsumptionHorizonUpdate".into(), ..msg("", "{}") };
+        s.upsert_messages("c", &[horizon, msg("5", "a")]).unwrap();
+        let got: Vec<_> = s.messages("c", 10).unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(got, ["5"]);
+    }
+
+    /// Live pushes can fill the cache before the first fetch; only cursors mark it as synced.
+    #[test]
+    fn has_cursors_marks_first_fetch() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.upsert_messages("c", &[msg("5", "pushed")]).unwrap();
+        assert!(!s.has_cursors("c").unwrap());
+        s.set_cursors("c", &Cursors { backward_link: None }).unwrap();
+        assert!(s.has_cursors("c").unwrap());
     }
 
     #[test]

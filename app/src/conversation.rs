@@ -124,7 +124,8 @@ struct CardPart {
 /// Parsed message bodies by message id, so rebuilding rows after a push doesn't
 /// re-parse the whole window: (version, content, display, image attachments, cards).
 #[derive(Default)]
-struct Displays(HashMap<String, (Option<String>, String, Display, Vec<ImagePreview>, Arc<[Card]>)>);
+/// Also holds the chat members' names (MRI, name) for system events.
+struct Displays(HashMap<String, (Option<String>, String, Display, Vec<ImagePreview>, Arc<[Card]>)>, Vec<(String, String)>);
 
 impl Displays {
     fn get(&mut self, m: &Message) -> (Display, Vec<ImagePreview>, Arc<[Card]>) {
@@ -135,7 +136,8 @@ impl Displays {
         {
             return (display.clone(), images.clone(), cards.clone());
         }
-        let display = richtext::display(m);
+        let names = &self.1;
+        let display = richtext::display(m, &|mri| names.iter().find(|(m, _)| m == mri).map(|(_, n)| n.clone()));
         let images: Vec<_> = richtext::attachments(m).into_iter().filter_map(|a| a.image).collect();
         let cards: Arc<[Card]> = cards::cards(m).into();
         self.0.insert(m.id.clone(), (m.version.clone(), m.content.clone(), display.clone(), images.clone(), cards.clone()));
@@ -239,10 +241,10 @@ impl ConversationView {
             is_channel,
             conv: conv.clone(),
             title,
-            members,
+            members: members.clone(),
             messages: Vec::new(),
             rows: Vec::new(),
-            displays: Displays::default(),
+            displays: Displays(HashMap::new(), members),
             list,
             limit: VISIBLE_MESSAGES,
             loading_older: false,
@@ -816,6 +818,21 @@ impl ConversationView {
         let side = if card.is_some() { px(CARD_PADDING) } else { px(24.) };
 
         let body = match &row.display {
+            // Membership and renames: Teams draws these as muted rows with an icon, no time.
+            Display::Notice(text) if card.is_none() && let Some(icon) = notice_icon(&message.message_type) => {
+                return div()
+                    .w_full()
+                    .px(side)
+                    .pt(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(Icon::empty().path(icon).small())
+                    .child(text.clone())
+                    .into_any_element();
+            }
             Display::Notice(text) => {
                 let notice = div()
                     .w_full()
@@ -1648,6 +1665,15 @@ fn thumbnail_size(w: u32, h: u32) -> (f32, f32) {
 /// The image `delta` steps from `current` among `len`, if any (no wrap-around, like Teams).
 fn step(current: usize, len: usize, delta: isize) -> Option<usize> {
     current.checked_add_signed(delta).filter(|&n| n < len)
+}
+
+fn notice_icon(message_type: &str) -> Option<&'static str> {
+    match message_type {
+        "ThreadActivity/AddMember" | "ThreadActivity/MemberJoined" => Some("icons/user-plus.svg"),
+        "ThreadActivity/DeleteMember" | "ThreadActivity/MemberLeft" => Some("icons/user-minus.svg"),
+        "ThreadActivity/TopicUpdate" => Some("icons/pencil.svg"),
+        _ => None,
+    }
 }
 
 fn shows_receipts(is_channel: bool, members: usize) -> bool {
