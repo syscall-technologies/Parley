@@ -122,6 +122,15 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-19: quoted replies and code blocks drawn like Teams
+- Boss: "we are missing some UI design eg: on quoted messages, code blocks".
+- Found (cache, read-only): the official client can send a literal `Display Name` in a quote's `<strong itemprop="mri">`; the MRI is in its `itemid` and the quoted time (ms) in the `time` span's `itemid`. Teams code blocks are `<pre class="language-scss …"><code>` with `<br>` lines, `&nbsp;` spaces and the sender's highlight.js spans (`hljs-keyword`, `hljs-string`…), so colouring needs no new dependency. Details in docs/protocol.md.
+- Change: `richtext::blocks` splits display HTML into HTML, quote and code blocks (`to_display_html` no longer rewrites the quote author). The conversation draws a quote as a bordered card with an accent bar and "Name  dd/mm/yyyy HH:MM" (name from chat members or senders by MRI, else the quote's own), and code as one bordered block: header with code icon, language label ("SCSS") and a Copy button, numbered monospace lines, preserved blank lines and spaces, hljs colours (light and dark), horizontal scroll for long lines.
+- Verified: unit tests `quote_block_sender_and_time`, `code_block_lines_language_and_highlights`, `composed_code_block_splits_newlines`; `cargo test --workspace` passes. Before/after screenshots, light and dark, of a real quote (Tristan) and a real SCSS block (Karim): `target/tmp/shots-msgstyle/` (gitignored).
+- Not verified: the Copy button click (no click test run); language labels beyond a simple rule ("plaintext" → "Plain text", ≤4 letters upper-cased, else capitalised), so e.g. "javascript" shows "Javascript" not "JavaScript".
+
+---
+
 ## 2026-11-06: late join to a running share (keyframe on a changed MP request)
 - Boss: joining a real call while a friend shared from the official client, the stage stayed on "Loading <friend>'s screen…"; the camera worked; a share started after the join worked. Unified log of the three joins: one VideoToolbox decoder per call (the camera), never one for the share.
 - Found (live, dev meeting, probes): on a late subscription the MP sends the sharer a new `controlVideoStreaming` without `KeyFrame` and forwards nothing until the sharer's next keyframe; the late viewer's PLI/FIR are ignored until then (tried every 1 s, PLI and FIR: 0 reached the sharer, so that change was dropped). The web client's Chromium senders keyframe on every changed request unless `KeyFrame=0`; ours only on `KeyFrame=1`. Details: docs/calling.md §26, docs/protocol.md.
