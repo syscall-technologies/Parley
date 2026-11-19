@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 use gpui::{
-    Anchor, AnyElement, Context, ElementId, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, ListAlignment,
-    ListOffset, ListState, SharedString, WeakEntity, Window, div, img, list, prelude::*, px, relative, rgb,
+    Anchor, AnyElement, App, Context, ElementId, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, ListAlignment,
+    ListOffset, ListState, SharedString, Hsla, WeakEntity, Window, div, img, list, prelude::*, px, relative, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
@@ -20,7 +20,7 @@ use gpui_kit_assets::IconName as Lucide;
 use teams_core::cards::{self, Card};
 use teams_core::chat::{self, Horizon, Message, QUICK_REACTIONS, Reaction, reaction_emoji};
 use teams_core::mt::Profile;
-use teams_core::richtext::{self, Display, ImagePreview};
+use teams_core::richtext::{self, Block, Display, ImagePreview};
 
 use crate::backend::{Action, Backend, VISIBLE_MESSAGES};
 use crate::calendar::JoinMeeting;
@@ -767,6 +767,15 @@ impl ConversationView {
         people
     }
 
+    /// A known name for `mri`: chat members, then senders in this conversation.
+    fn person_name(&self, mri: &str) -> Option<String> {
+        let mri = mri.trim_start_matches("8:orgid:");
+        let named = |m: &str| m.trim_start_matches("8:orgid:") == mri;
+        self.members.iter().find(|(m, _)| named(m)).map(|(_, n)| n.clone()).or_else(|| {
+            self.messages.iter().find(|m| named(m.sender_mri())).and_then(|m| m.display_name.clone()).filter(|n| !n.is_empty())
+        })
+    }
+
     fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
         if let Some((root, hidden)) = row.expand.clone() {
@@ -868,21 +877,34 @@ impl ConversationView {
                     Some((id, query)) if *id == message.id => (format!("{id}-marked"), crate::search::mark_terms(html, query, palette.mark)),
                     _ => (message.id.clone(), html.clone()),
                 };
-                TextView::html(ElementId::Name(id.into()), html)
-                    .when(teams, |t| t.text_size(px(TEAMS_TEXT_SIZE)))
-                    .style(TextViewStyle { paragraph_gap: gpui::rems(0.25), ..Default::default() })
-                    .selectable(true)
-                    .image_source(move |uri| images.resolve(uri))
-                    .on_link_click(move |url, _, _, cx| {
-                        // A Teams meeting link opens the pre-join screen, anything else the browser.
-                        if let Some(meeting) = teams_core::calling::meeting_from_join_url(url, &tenant) {
-                            let source = "meeting link in a message".to_string();
-                            view.update(cx, |_, cx| cx.emit(JoinMeeting { meeting, title: "Teams meeting".into(), source })).ok();
-                        } else if richtext::is_safe_link(url) {
-                            cx.open_url(url);
-                        }
-                    })
-                    .into_any_element()
+                let text_view = |key: String, html: String| {
+                    let (images, view, tenant) = (images.clone(), view.clone(), tenant.clone());
+                    TextView::html(ElementId::Name(key.into()), html)
+                        .when(teams, |t| t.text_size(px(TEAMS_TEXT_SIZE)))
+                        .style(TextViewStyle { paragraph_gap: gpui::rems(0.25), ..Default::default() })
+                        .selectable(true)
+                        .image_source(move |uri| images.resolve(uri))
+                        .on_link_click(move |url, _, _, cx| {
+                            // A Teams meeting link opens the pre-join screen, anything else the browser.
+                            if let Some(meeting) = teams_core::calling::meeting_from_join_url(url, &tenant) {
+                                let source = "meeting link in a message".to_string();
+                                view.update(cx, |_, cx| cx.emit(JoinMeeting { meeting, title: "Teams meeting".into(), source })).ok();
+                            } else if richtext::is_safe_link(url) {
+                                cx.open_url(url);
+                            }
+                        })
+                        .into_any_element()
+                };
+                // Quoted replies and code blocks are drawn here, like Teams; the rest is HTML.
+                let parts = richtext::blocks(&html).into_iter().enumerate().map(|(i, block)| match block {
+                    Block::Html(html) => text_view(if i == 0 { id.clone() } else { format!("{id}-{i}") }, html),
+                    Block::Quote { mri, name, time_ms, text } => {
+                        let name = self.person_name(&mri).unwrap_or(name);
+                        render_quote(name, time_ms, text, cx)
+                    }
+                    Block::Code { language, lines } => render_code(format!("{id}-code-{i}"), language, lines, cx),
+                });
+                div().flex().flex_col().gap(px(6.)).children(parts.collect::<Vec<_>>()).into_any_element()
             }
         };
 
@@ -1834,6 +1856,119 @@ fn highlight_alpha(elapsed: Duration) -> Option<f32> {
     const MAX: f32 = 0.3;
     let fading = elapsed.checked_sub(HIGHLIGHT_HOLD).unwrap_or_default();
     (fading < HIGHLIGHT_FADE).then(|| MAX * (1. - fading.as_secs_f32() / HIGHLIGHT_FADE.as_secs_f32()))
+}
+
+/// A quoted reply as a Teams card: accent bar, "Name  19/11/2026 11:29", the quoted text.
+fn render_quote(name: String, time_ms: Option<i64>, text: String, cx: &App) -> AnyElement {
+    let (theme, palette) = (cx.theme(), theme::palette(cx));
+    let time = time_ms.and_then(DateTime::from_timestamp_millis).map(|t| t.with_timezone(&Local).format("%d/%m/%Y %H:%M").to_string());
+    let card = div()
+        .max_w(px(560.))
+        .flex()
+        .gap(px(10.))
+        .p(px(8.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(palette.card_border)
+        .child(div().w(px(3.)).flex_none().rounded(px(2.)).bg(theme.muted_foreground.opacity(0.6)))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .gap(px(2.))
+                .child(div().flex().gap(px(8.)).text_sm().text_color(theme.muted_foreground).child(name).children(time))
+                .child(div().text_color(theme.foreground).child(text)),
+        );
+    // Sized to its content like Teams, not stretched to the message width.
+    div().flex().child(card).into_any_element()
+}
+
+/// A code block like Teams: a header with the language and Copy, then numbered lines.
+fn render_code(id: String, language: Option<String>, lines: Vec<Vec<(String, Option<String>)>>, cx: &App) -> AnyElement {
+    let (theme, palette) = (cx.theme(), theme::palette(cx));
+    let dark = theme.is_dark();
+    let code: String = lines.iter().map(|l| l.iter().map(|(t, _)| t.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n");
+    let digits = lines.len().to_string().len() as f32;
+    let rows = lines.into_iter().enumerate().map(|(n, runs)| {
+        let mut text = String::new();
+        let mut highlights = Vec::new();
+        for (t, class) in runs {
+            if let Some(color) = class.and_then(|c| code_color(&c, dark)) {
+                highlights.push((text.len()..text.len() + t.len(), gpui::HighlightStyle { color: Some(color), ..Default::default() }));
+            }
+            text.push_str(&t);
+        }
+        if text.is_empty() {
+            text.push(' ');
+        }
+        div()
+            .flex()
+            .gap(px(16.))
+            .child(div().w(px(8. * digits + 8.)).flex_none().text_right().text_color(theme.muted_foreground).child((n + 1).to_string()))
+            .child(div().flex_none().child(gpui::StyledText::new(text).with_highlights(highlights)))
+    });
+    let copy = Button::new(ElementId::Name(format!("{id}-copy").into()))
+        .ghost()
+        .xsmall()
+        .icon(Icon::new(Lucide::Copy))
+        .tooltip("Copy code")
+        .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.clone())));
+    div()
+        .w_full()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(palette.card_border)
+        .bg(palette.card)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(12.))
+                .py(px(4.))
+                .border_b_1()
+                .border_color(palette.card_border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(Icon::new(Lucide::SquareCode).small())
+                        .children(language.map(|l| richtext::code_language_label(&l))),
+                )
+                .child(copy),
+        )
+        .child(
+            div()
+                .id(ElementId::Name(id.into()))
+                .overflow_x_scroll()
+                .px(px(12.))
+                .py(px(10.))
+                .font_family(theme.mono_font_family.clone())
+                .text_sm()
+                .line_height(relative(1.6))
+                .whitespace_nowrap()
+                .children(rows.collect::<Vec<_>>()),
+        )
+        .into_any_element()
+}
+
+/// Colours for highlight.js classes (Teams sends its highlighting in the code HTML).
+fn code_color(class: &str, dark: bool) -> Option<Hsla> {
+    let (dark_hex, light_hex) = match class {
+        "keyword" | "selector-tag" | "meta" | "doctag" => (0x9a9cf8, 0x5b5fc7),
+        "string" | "regexp" | "addition" | "selector-attr" => (0x7ec27e, 0x107c10),
+        "comment" | "quote" => (0x8a8a8a, 0x707070),
+        "number" | "literal" | "symbol" | "bullet" | "deletion" => (0xd19a66, 0xa0522d),
+        "title" | "section" | "function" | "selector-id" | "selector-class" => (0xdcdcaa, 0x795e26),
+        "attr" | "attribute" | "variable" | "template-variable" | "property" | "params" => (0x9cdcfe, 0x0451a5),
+        "built_in" | "type" | "class" | "name" | "tag" => (0x4ec9b0, 0x267f99),
+        _ => return None,
+    };
+    Some(theme::color(if dark { dark_hex } else { light_hex }))
 }
 
 /// "14:05" today, "Mon 14:05" this week, "29/10/2026 14:05" otherwise (local time).

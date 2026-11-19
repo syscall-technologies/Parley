@@ -21,7 +21,6 @@ re!(ALT, r#"\balt="([^"]*)""#);
 re!(ITEMID, r#"\bitemid="([^"]*)""#);
 re!(MENTION, r#"(?s)<span\b[^>]*schema\.skype\.com/Mention"[^>]*?itemid="([^"]*)"[^>]*>(.*?)</span>"#);
 re!(MENTION_ID_FIRST, r#"(?s)<span\b[^>]*?itemid="([^"]*)"[^>]*schema\.skype\.com/Mention"[^>]*>(.*?)</span>"#);
-re!(REPLY_AUTHOR, r#"(?s)<strong\b[^>]*itemprop="mri"[^>]*>(.*?)</strong>"#);
 re!(CODE_EDITOR_MARKER, r#"(?s)<p\b[^>]*schema\.skype\.com/CodeBlockEditor"[^>]*>.*?</p>"#);
 re!(TARGET, r#"<target>([^<]*)</target>"#);
 re!(EDGE_BLANK_PARAS, r#"^(?:\s*<p>(?:&nbsp;|\s|<br\s*/?>)*</p>)+|(?:<p>(?:&nbsp;|\s|<br\s*/?>)*</p>\s*)+$"#);
@@ -98,7 +97,6 @@ pub fn to_display_html(html: &str) -> String {
     let mention = |c: &regex::Captures| format!(r#"<a href="mention:{}">{}</a>"#, &c[1], &c[2]);
     let html = MENTION.replace_all(&html, mention);
     let html = MENTION_ID_FIRST.replace_all(&html, mention);
-    let html = REPLY_AUTHOR.replace_all(&html, "<p><b>$1</b></p>");
     let html = CODE_EDITOR_MARKER.replace_all(&html, "");
     EDGE_BLANK_PARAS.replace_all(html.trim(), "").trim().to_string()
 }
@@ -263,8 +261,115 @@ pub fn html_to_plain(html: &str) -> String {
             _ => {}
         }
     }
-    out.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
-        .replace("&amp;", "&").trim().to_string()
+    unescape(&out).trim().to_string()
+}
+
+fn unescape(s: &str) -> String {
+    s.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+re!(BLOCK, r#"(?s)<blockquote\b[^>]*schema\.skype\.com/Reply".*?</blockquote>|<pre\b([^>]*)>(.*?)</pre>"#);
+re!(QUOTE_AUTHOR, r#"(?s)<strong\b([^>]*itemprop="mri"[^>]*)>(.*?)</strong>"#);
+re!(QUOTE_TIME, r#"<span\b[^>]*itemprop="time"[^>]*>"#);
+re!(QUOTE_PREVIEW, r#"(?s)<p\b[^>]*itemprop="preview"[^>]*>(.*?)</p>"#);
+re!(CODE_LANGUAGE, r#"\bclass="[^"]*?\blanguage-([\w+#.-]+)"#);
+re!(CODE_TOKEN, r#"<span\b[^>]*?class="hljs-([\w-]+)[^>]*>|<span\b[^>]*>|</span>|<br\s*/?>|<[^>]*>|[^<]+"#);
+
+/// Display HTML split into what the HTML view draws and what the app draws itself.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Block {
+    Html(String),
+    /// A quoted reply (`<blockquote itemtype=".../Reply">`), drawn as a card.
+    Quote {
+        mri: String,
+        /// The name in the quote; some clients send a literal "Display Name", so prefer a known name for `mri`.
+        name: String,
+        /// The quoted message's time (ms), from the `time` span's `itemid`.
+        time_ms: Option<i64>,
+        text: String,
+    },
+    /// `<pre>` code: its language (`class="language-scss"`) and lines of (text, highlight.js class) runs.
+    Code { language: Option<String>, lines: Vec<Vec<(String, Option<String>)>> },
+}
+
+pub fn blocks(html: &str) -> Vec<Block> {
+    fn push_html(out: &mut Vec<Block>, s: &str) {
+        let s = EDGE_BLANK_PARAS.replace_all(s.trim(), "");
+        if !s.trim().is_empty() {
+            out.push(Block::Html(s.trim().to_string()));
+        }
+    }
+    let mut out = Vec::new();
+    let mut last = 0;
+    for c in BLOCK.captures_iter(html) {
+        let m = c.get(0).unwrap();
+        push_html(&mut out, &html[last..m.start()]);
+        last = m.end();
+        out.push(match c.get(2) {
+            Some(code) => Block::Code { language: CODE_LANGUAGE.captures(&c[1]).map(|l| l[1].to_string()), lines: code_lines(code.as_str()) },
+            None => quote_block(m.as_str()),
+        });
+    }
+    push_html(&mut out, &html[last..]);
+    out
+}
+
+fn quote_block(html: &str) -> Block {
+    let author = QUOTE_AUTHOR.captures(html);
+    let itemid = |tag: &str| ITEMID.captures(tag).map(|c| c[1].to_string());
+    let text = match QUOTE_PREVIEW.captures(html) {
+        Some(p) => html_to_plain(&p[1]),
+        None => html_to_plain(&QUOTE_AUTHOR.replace(html, "")),
+    };
+    Block::Quote {
+        mri: author.as_ref().and_then(|a| itemid(&a[1])).unwrap_or_default(),
+        name: author.map(|a| html_to_plain(&a[2])).unwrap_or_default(),
+        time_ms: QUOTE_TIME.find(html).and_then(|t| itemid(t.as_str())).and_then(|t| t.parse().ok()),
+        text,
+    }
+}
+
+/// `<code>` content as lines of runs; highlight.js spans (Teams sends them) give each run its class.
+fn code_lines(html: &str) -> Vec<Vec<(String, Option<String>)>> {
+    let mut lines = vec![Vec::new()];
+    let mut classes: Vec<Option<String>> = Vec::new();
+    for t in CODE_TOKEN.captures_iter(html) {
+        let tok = &t[0];
+        if let Some(class) = t.get(1) {
+            classes.push(Some(class.as_str().to_string()));
+        } else if tok.starts_with("<span") {
+            classes.push(classes.last().cloned().flatten());
+        } else if tok == "</span>" {
+            classes.pop();
+        } else if tok.starts_with("<br") {
+            lines.push(Vec::new());
+        } else if !tok.starts_with('<') {
+            let class = classes.last().cloned().flatten();
+            for (i, part) in unescape(tok).replace('\r', "").split('\n').enumerate() {
+                if i > 0 {
+                    lines.push(Vec::new());
+                }
+                let line: &mut Vec<(String, Option<String>)> = lines.last_mut().unwrap();
+                match line.last_mut() {
+                    Some((text, c)) if *c == class => text.push_str(part),
+                    _ if !part.is_empty() => line.push((part.to_string(), class.clone())),
+                    _ => {}
+                }
+            }
+        }
+    }
+    lines
+}
+
+/// Teams' label for a code language: "SCSS", "JSON", "Plain text".
+pub fn code_language_label(language: &str) -> String {
+    // shortcut: no full name table (Teams' says "C#", "JavaScript"); upgrade if a label looks wrong.
+    match language {
+        "plaintext" => "Plain text".into(),
+        l if l.len() <= 4 => l.to_uppercase(),
+        l => l[..1].to_uppercase() + &l[1..],
+    }
 }
 
 fn call_notice(xml: &str) -> String {
@@ -341,11 +446,57 @@ mod tests {
     }
 
     #[test]
-    fn reply_author_on_own_line() {
-        let html = r#"<blockquote itemscope itemtype="http://schema.skype.com/Reply" itemid="1"><strong itemprop="mri" itemid="8:orgid:x">Jane Doe</strong><span itemprop="time" itemid="1"></span><p itemprop="preview">question?</p></blockquote>answer"#;
-        let out = to_display_html(html);
-        assert!(out.contains("<p><b>Jane Doe</b></p>"), "{out}");
-        assert!(out.contains("question?") && out.ends_with("answer"));
+    fn quote_block_sender_and_time() {
+        // A real reply from the official client, which sends a literal "Display Name".
+        let html = to_display_html(
+            r#"<blockquote itemscope itemtype="http://schema.skype.com/Reply" itemid="1795084142513"><strong itemprop="mri" itemid="8:orgid:e0d2">Display Name</strong><span itemprop="time" itemid="1795084142513"></span><p itemprop="preview">360mb de ram &amp; more</p></blockquote>
+<p>ahahahah</p>"#,
+        );
+        assert_eq!(
+            blocks(&html),
+            vec![
+                Block::Quote { mri: "8:orgid:e0d2".into(), name: "Display Name".into(), time_ms: Some(1795084142513), text: "360mb de ram & more".into() },
+                Block::Html("<p>ahahahah</p>".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn code_block_lines_language_and_highlights() {
+        let html = to_display_html(
+            r#"<p>see</p><p itemtype="http://schema.skype.com/CodeBlockEditor" id="x_c">
+&nbsp;</p>
+<pre class="language-scss language-was-auto-selected" itemid="c"><code>[870]&nbsp;KPI&nbsp;&lt;kpi<span class="hljs-keyword">@er</span>.com&gt;<br><br>{<br> &nbsp;<span class="hljs-string">&quot;a&quot;</span>:&nbsp;1,<br>&nbsp;</code></pre>
+<p></p>
+<p>&nbsp;</p>"#,
+        );
+        let s = |t: &str, c: Option<&str>| (t.to_string(), c.map(str::to_string));
+        assert_eq!(
+            blocks(&html),
+            vec![
+                Block::Html("<p>see</p>".into()),
+                Block::Code {
+                    language: Some("scss".into()),
+                    lines: vec![
+                        vec![s("[870] KPI <kpi", None), s("@er", Some("keyword")), s(".com>", None)],
+                        vec![],
+                        vec![s("{", None)],
+                        vec![s("  ", None), s("\"a\"", Some("string")), s(": 1,", None)],
+                        vec![s(" ", None)],
+                    ],
+                },
+            ]
+        );
+        assert_eq!(code_language_label("scss"), "SCSS");
+        assert_eq!(code_language_label("markdown"), "Markdown");
+    }
+
+    #[test]
+    fn composed_code_block_splits_newlines() {
+        let Block::Code { language, lines } = &blocks(&compose_html("```\nls\n\n  cd x\n```"))[0] else { panic!() };
+        assert_eq!(*language, None);
+        let text: Vec<String> = lines.iter().map(|l| l.iter().map(|(t, _)| t.as_str()).collect()).collect();
+        assert_eq!(text, ["ls", "", "  cd x"]);
     }
 
     #[test]

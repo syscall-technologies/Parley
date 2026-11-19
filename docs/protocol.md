@@ -212,6 +212,11 @@ Call history, `48:calllogs` (checked live 2026-11-03, read-only; the HARs have n
 ## Quoted reply (chats, verified)
 - Content: `<blockquote itemscope itemtype="http://schema.skype.com/Reply" itemid="{msgId}"><strong itemprop="mri" itemid="8:orgid:{sender}">{Name}</strong><span itemprop="time" itemid="{msgId}"></span><p itemprop="preview">{text}</p></blockquote>`, then the reply HTML.
 - Properties: `qtdMsgs` set to the JSON string of `[{"messageId":<id>,"sender":"8:orgid:…","time":<id>,"message":null,"validationResult":"Valid","sharedRefId":null,"replyChainId":null}]`. The server then sets `hasValidMsgReferences`.
+- Received quotes (cache, 2026-11-19): the official client can send a literal `Display Name` in the `<strong itemprop="mri">`, so show the name known for its `itemid` MRI. The `time` span's `itemid` is the quoted message's time in ms (Teams shows it as `19/11/2026 11:29`).
+
+## Code blocks in messages (cache, 2026-11-19)
+- `<p itemtype="http://schema.skype.com/CodeBlockEditor" id="x_codeBlockEditor-…">&nbsp;</p>` (an editor marker, dropped) then `<pre class="language-scss language-was-auto-selected" itemid="codeBlockEditor-…"><code>…</code></pre>`.
+- Inside `<code>`: lines split by `<br>`, spaces as `&nbsp;`, and the sender's highlight.js colouring as `<span class="hljs-keyword|string|comment|…">`. Teams shows the language in the block header ("SCSS").
 
 ## Profile pictures (verified)
 `GET {regionGtms.middleTier}/beta/users/{my oid}/profilepicturev2/{mri}?displayname={name}&size=HR64x64|HR96x96` with Bearer (spaces token) and `x-skypetoken`. Returns `image/jpeg`.

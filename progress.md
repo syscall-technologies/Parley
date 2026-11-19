@@ -122,6 +122,15 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-19: quoted replies and code blocks drawn like Teams
+- Boss: "we are missing some UI design eg: on quoted messages, code blocks".
+- Found (cache, read-only): the official client can send a literal `Display Name` in a quote's `<strong itemprop="mri">`; the MRI is in its `itemid` and the quoted time (ms) in the `time` span's `itemid`. Teams code blocks are `<pre class="language-scss …"><code>` with `<br>` lines, `&nbsp;` spaces and the sender's highlight.js spans (`hljs-keyword`, `hljs-string`…), so colouring needs no new dependency. Details in docs/protocol.md.
+- Change: `richtext::blocks` splits display HTML into HTML, quote and code blocks (`to_display_html` no longer rewrites the quote author). The conversation draws a quote as a bordered card with an accent bar and "Name  dd/mm/yyyy HH:MM" (name from chat members or senders by MRI, else the quote's own), and code as one bordered block: header with code icon, language label ("SCSS") and a Copy button, numbered monospace lines, preserved blank lines and spaces, hljs colours (light and dark), horizontal scroll for long lines.
+- Verified: unit tests `quote_block_sender_and_time`, `code_block_lines_language_and_highlights`, `composed_code_block_splits_newlines`; `cargo test --workspace` passes. Before/after screenshots, light and dark, of a real quote (Tristan) and a real SCSS block (Karim): `target/tmp/shots-msgstyle/` (gitignored).
+- Not verified: the Copy button click (no click test run); language labels beyond a simple rule ("plaintext" → "Plain text", ≤4 letters upper-cased, else capitalised), so e.g. "javascript" shows "Javascript" not "JavaScript".
+
+---
+
 ## 2026-11-19: group chats missed messages and showed a junk control row
 - Boss: in a group chat created today, Parley showed only the newest message plus "Chat updated (MemberConsumptionHorizonUpdate) · 01/01/1970 01:00"; Teams shows two system rows (member added, renamed) and an earlier message with an @mention.
 - Found: a read-only GET of the chat's history (`startTime=1`) returned all four messages, so nothing was dropped by the server, the mention or the type. The cache held only the two Trouter pushes (David's message and the id-less horizon update stored as id 0) and no cursors: the pushes arrived before the chat was ever opened, so `sync_messages` took the newest cached id as "already synced" and fetched only newer messages, and scroll-back had no cursor.
