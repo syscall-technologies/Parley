@@ -1221,6 +1221,11 @@ impl ConversationView {
         };
         if tint.is_some() {
             window.request_animation_frame();
+        } else if self.highlight.as_ref().is_some_and(|(id, _)| *id == message.id) {
+            // The fade is over: drop the search marks with it (Boss asked for them to clear).
+            self.highlight = None;
+            self.marked = None;
+            window.request_animation_frame(); // this frame still drew the marks
         }
         // In a card, messages sit on the card itself (no bubble), ours like everyone else's.
         let bubble_bg = if card.is_some() {
