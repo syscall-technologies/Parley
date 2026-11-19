@@ -1,5 +1,6 @@
 //! Main window: sign-in gate, left rail, list pane and conversation pane.
 
+use crate::theme::{SPACE_HALF, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5, SPACE_6, SPACE_8};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -88,7 +89,7 @@ fn render_splash(cx: &App) -> AnyElement {
         .flex_col()
         .items_center()
         .justify_center()
-        .gap_4()
+        .gap(SPACE_4)
         .bg(theme.background)
         .child(
             div()
@@ -106,7 +107,7 @@ fn render_splash(cx: &App) -> AnyElement {
         )
         .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child(crate::APP_NAME))
         .child(div().text_sm().text_color(theme.muted_foreground).child("Invoke the right of parley."))
-        .child(div().flex().gap_2().children((0..3).map(dot)))
+        .child(div().flex().gap(SPACE_2).children((0..3).map(dot)))
         .into_any_element()
 }
 
@@ -172,7 +173,7 @@ struct DragPreview(SharedString);
 impl Render for DragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        div().px_3().py_1().rounded(px(6.)).bg(theme.background).border_1().border_color(theme.primary).shadow_md().text_sm().child(self.0.clone())
+        div().px(SPACE_3).py(SPACE_1).rounded(px(6.)).bg(theme.background).border_1().border_color(theme.primary).shadow_md().text_sm().child(self.0.clone())
     }
 }
 
@@ -1054,23 +1055,13 @@ impl Shell {
     }
 
     fn render_activity(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme::Palette { selection, on_selection, .. } = theme::palette(cx);
         let theme = cx.theme();
-        let chips = div().px_3().pb_2().flex().gap_1().children(
+        let chips = chip_row().children(
             [(ActivityFilter::Unread, "Unread"), (ActivityFilter::Mentions, "@Mentions"), (ActivityFilter::TagMentions, "Tag mentions")]
                 .into_iter()
                 .map(|(f, label)| {
-                    let active = self.activity_filter == f;
-                    div()
-                        .id(label)
-                        .px_2()
-                        .py(px(2.))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(if active { theme.primary } else { theme.border })
-                        .when(active, |d| d.bg(theme.primary.opacity(0.15)).text_color(theme.primary))
-                        .text_xs()
-                        .cursor_pointer()
-                        .child(label)
+                    chip(label, self.activity_filter == f, selection, on_selection, theme)
                         .on_click(cx.listener(move |shell, _, _, cx| {
                             shell.activity_filter = if shell.activity_filter == f { ActivityFilter::All } else { f };
                             shell.rebuild_activity();
@@ -1079,13 +1070,13 @@ impl Shell {
                 }),
         );
         let empty = self.activity_items.is_empty().then(|| {
-            div().px_4().py_3().text_sm().text_color(theme.muted_foreground).child("Nothing here.")
+            div().px(theme::PANE_KEYLINE).py(SPACE_3).text_sm().text_color(theme.muted_foreground).child("Nothing here.")
         });
         div()
             .size_full()
             .flex()
             .flex_col()
-            .children(self.activity_search.clone().map(|i| div().px_3().pb_2().child(Input::new(&i))))
+            .children(self.activity_search.clone().map(|i| div().px(theme::PANE_KEYLINE).pt(SPACE_3).child(Input::new(&i))))
             .child(chips)
             .children(empty)
             .child(
@@ -1107,7 +1098,8 @@ impl Shell {
             Kind::Call => Some("📞".into()),
             Kind::Other => None,
         };
-        let avatar = div().relative().flex_none().child(crate::avatar::sized(self.avatar_for(a.actor_mri.as_deref(), &a.actor), theme::AVATAR_MD)).children(badge.map(|b| {
+        // Avatar-sized (not row-tall), so the kind badge sits on the avatar's corner.
+        let avatar = div().relative().flex_none().h(rems(theme::AVATAR_MD)).child(crate::avatar::sized(self.avatar_for(a.actor_mri.as_deref(), &a.actor), theme::AVATAR_MD)).children(badge.map(|b| {
             div()
                 .absolute()
                 .bottom(px(-2.))
@@ -1125,32 +1117,32 @@ impl Shell {
         }));
         let title = format!("{} {}", a.actor, a.summary);
         div()
-            .px_2()
-            .py_1()
+            .px(theme::PILL_INSET)
             .child(
                 div()
                     .id(("activity", ix))
                     .w_full()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(6.))
+                    .pr(LIST_PAD)
+                    .py(SPACE_3)
+                    .rounded(px(8.))
                     .flex()
-                    .gap_3()
                     .cursor_pointer()
                     .hover(|d| d.bg(theme.list_hover))
-                    .child(div().w(rems(0.625)).flex_none().pt(rems(0.75)).flex().justify_center().when(!a.is_read, |d| d.child(unread_dot(theme))))
+                    // The dot centred on the avatar's (32 px) middle.
+                    .child(dot_gutter((!a.is_read).then(|| unread_dot(theme))).h(rems(theme::AVATAR_MD)))
                     .child(avatar)
                     .child(
                         div()
+                            .ml(SPACE_3)
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
+                            .gap(SPACE_HALF)
                             .child(
                                 div()
                                     .flex()
-                                    .gap_2()
+                                    .gap(SPACE_2)
                                     .child(
                                         div()
                                             .flex_1()
@@ -1362,28 +1354,28 @@ impl Shell {
         let theme = cx.theme();
         let Some(s) = &self.search else { return div().id("search-page") };
         let (max_people, max_messages, max_files) = s.tab.limits();
-        let header = |t: &'static str| div().w_full().max_w(rems(56.25)).flex_none().pt_6().pb_3().text_base().font_weight(FontWeight::SEMIBOLD).child(t);
+        let header = |t: &'static str| div().w_full().max_w(rems(56.25)).flex_none().pt(SPACE_6).pb(SPACE_3).text_base().font_weight(FontWeight::SEMIBOLD).child(t);
         let card = |id: SharedString| {
             div()
                 .id(id)
                 .w_full()
                 .max_w(rems(56.25))
                 .flex_none()
-                .px_5()
-                .py_4()
-                .mb_3()
+                .px(SPACE_5)
+                .py(SPACE_4)
+                .mb(SPACE_3)
                 .rounded(px(8.))
                 .bg(theme.secondary)
                 .cursor_pointer()
                 .hover(|d| d.bg(theme.list_hover))
                 .overflow_hidden()
         };
-        let tabs = div().flex().gap_2().pb_2().children(SearchTab::ALL.into_iter().map(|(tab, label)| {
+        let tabs = div().flex().gap(SPACE_2).pb(SPACE_2).children(SearchTab::ALL.into_iter().map(|(tab, label)| {
             let active = s.tab == tab;
             div()
                 .id(label)
-                .px_3()
-                .py_1()
+                .px(SPACE_3)
+                .py(SPACE_1)
                 .rounded_full()
                 .border_1()
                 .border_color(if active { theme.primary } else { theme.border })
@@ -1402,18 +1394,18 @@ impl Shell {
             .id("search-page")
             .size_full()
             .overflow_y_scroll()
-            .px_8()
-            .py_6()
+            .px(SPACE_8)
+            .py(SPACE_6)
             .flex()
             .flex_col()
             .items_center()
-            .child(div().w_full().max_w(rems(56.25)).text_xl().font_weight(FontWeight::BOLD).pb_3().child(format!("Results for \"{}\"", s.query)))
+            .child(div().w_full().max_w(rems(56.25)).text_xl().font_weight(FontWeight::BOLD).pb(SPACE_3).child(format!("Results for \"{}\"", s.query)))
             .child(div().w_full().max_w(rems(56.25)).child(tabs));
         if s.loading {
-            col = col.child(div().py_2().text_sm().text_color(theme.muted_foreground).child("Searching…"));
+            col = col.child(div().py(SPACE_2).text_sm().text_color(theme.muted_foreground).child("Searching…"));
         }
         if let Some(e) = &s.error {
-            col = col.child(div().py_2().text_xs().text_color(theme.danger).child(e.clone()));
+            col = col.child(div().py(SPACE_2).text_xs().text_color(theme.danger).child(e.clone()));
         }
         let r = &s.results;
         if max_people > 0 && !r.people.is_empty() {
@@ -1424,7 +1416,7 @@ impl Shell {
                     card(format!("sp-{i}").into())
                         .flex()
                         .items_center()
-                        .gap_3()
+                        .gap(SPACE_3)
                         .child(crate::avatar::sized(self.avatar_for(Some(&p.mri), &p.name), theme::AVATAR_MD))
                         .child(div().flex().flex_col().child(div().text_sm().child(p.name.clone())).child(
                             div().text_xs().text_color(theme.muted_foreground).child(p.email.clone()),
@@ -1446,12 +1438,12 @@ impl Shell {
                     card(format!("sm-{i}").into())
                         .flex()
                         .flex_col()
-                        .gap_3()
-                        .child(div().w_full().pb_2().border_b_1().border_color(theme.border).text_xs().text_color(theme.muted_foreground).truncate().child(location))
+                        .gap(SPACE_3)
+                        .child(div().w_full().pb(SPACE_2).border_b_1().border_color(theme.border).text_xs().text_color(theme.muted_foreground).truncate().child(location))
                         .child(
                             div()
                                 .flex()
-                                .gap_3()
+                                .gap(SPACE_3)
                                 .child(crate::avatar::sized(self.avatar_for(m.sender_mri.as_deref(), &m.sender), theme::AVATAR_MD))
                                 .child(
                                     div()
@@ -1459,11 +1451,11 @@ impl Shell {
                                         .min_w_0()
                                         .flex()
                                         .flex_col()
-                                        .gap_1()
+                                        .gap(SPACE_1)
                                         .child(
                                             div()
                                                 .flex()
-                                                .gap_2()
+                                                .gap(SPACE_2)
                                                 .text_sm()
                                                 .child(div().font_weight(FontWeight::SEMIBOLD).child(m.sender.clone()))
                                                 .child(div().text_color(theme.muted_foreground).child(when)),
@@ -1489,7 +1481,7 @@ impl Shell {
                     card(format!("sf-{i}").into())
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap(SPACE_1)
                         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("📄 {}", f.name)))
                         .child(div().w_full().text_xs().text_color(theme.muted_foreground).truncate().child(crate::search::file_location(&f.url, &f.location)))
                         .child(div().text_xs().text_color(theme.muted_foreground).child(format!("Modified by {} · {when}", f.modified_by)))
@@ -1504,7 +1496,7 @@ impl Shell {
         }
         let empty = r.people.is_empty() && r.messages.is_empty() && r.files.is_empty();
         if !s.loading && s.error.is_none() && empty {
-            col = col.child(div().py_4().text_sm().text_color(theme.muted_foreground).child("No results."));
+            col = col.child(div().py(SPACE_4).text_sm().text_color(theme.muted_foreground).child("No results."));
         }
         col
     }
@@ -1526,7 +1518,7 @@ impl Shell {
                     .top(rems(2.25))
                     .left(rems(-12.))
                     .right_0()
-                    .py_2()
+                    .py(SPACE_2)
                     .rounded(px(8.))
                     .border_1()
                     .border_color(theme.border)
@@ -1534,7 +1526,7 @@ impl Shell {
                     .shadow_lg()
                     .flex()
                     .flex_col()
-                    .child(div().px_4().pt_1().pb_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child("Recent messages"))
+                    .child(div().px(SPACE_4).pt(SPACE_1).pb(SPACE_2).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child("Recent messages"))
                     .children(self.suggestions.iter().enumerate().map(|(i, m)| {
                         let (conv, fallback, id) = (m.conversation_id.clone(), m.location.clone(), m.message_id.clone());
                         let when = chrono::DateTime::parse_from_rfc3339(&m.sent).map(|t| format_time(t.timestamp_millis())).unwrap_or_default();
@@ -1546,10 +1538,10 @@ impl Shell {
                         let ranges: Vec<_> = base.iter().map(|r| r.start + offset..r.end + offset).collect();
                         div()
                             .id(("suggestion", i))
-                            .px_4()
-                            .py_2()
+                            .px(SPACE_4)
+                            .py(SPACE_2)
                             .flex()
-                            .gap_3()
+                            .gap(SPACE_3)
                             .cursor_pointer()
                             .hover(|d| d.bg(theme.list_hover))
                             .child(crate::avatar::sized(self.avatar_for(m.sender_mri.as_deref(), &m.sender), theme::AVATAR_MD))
@@ -1559,7 +1551,7 @@ impl Shell {
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .gap_1()
+                                    .gap(SPACE_1)
                                     .child(div().w_full().text_sm().line_clamp(2).child(highlighted(&text, &ranges)))
                                     .child(div().w_full().text_xs().truncate().text_color(theme.muted_foreground).child(location)),
                             )
@@ -1570,8 +1562,8 @@ impl Shell {
                     }))
                     .child(
                         div()
-                            .mt_1()
-                            .pt_2()
+                            .mt(SPACE_1)
+                            .pt(SPACE_2)
                             .border_t_1()
                             .border_color(theme.border)
                             .flex()
@@ -1584,7 +1576,7 @@ impl Shell {
             .with_priority(1)
         });
         // search-fields.md: the toolbar's trailing search field.
-        div().flex_none().pr_3().child(
+        div().flex_none().pr(theme::PANE_KEYLINE).child(
                 div()
                     .relative()
                     .w(rems(17.))
@@ -1862,14 +1854,14 @@ impl Shell {
 
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let section = |title: &'static str| div().pt_4().pb_2().text_sm().font_weight(FontWeight::SEMIBOLD).child(title);
+        let section = |title: &'static str| div().pt(SPACE_4).pb(SPACE_2).text_sm().font_weight(FontWeight::SEMIBOLD).child(title);
         let setting = |label: &'static str, help: &'static str, control: AnyElement, theme: &gpui_component::Theme| {
             div()
-                .py_2()
+                .py(SPACE_2)
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_4()
+                .gap(SPACE_4)
                 .border_b_1()
                 .border_color(theme.border)
                 .child(div().flex().flex_col().child(div().text_sm().child(label)).child(
@@ -1881,9 +1873,9 @@ impl Shell {
             .id("settings")
             .size_full()
             .overflow_y_scroll()
-            .px_8()
-            .pt_2()
-            .pb_8()
+            .px(SPACE_8)
+            .pt(SPACE_2)
+            .pb(SPACE_8)
             .flex()
             .flex_col()
             .child(section("Chat list"))
@@ -2021,7 +2013,7 @@ impl Shell {
                         ),
                         theme,
                     ))
-                    .children(self.settings.share_beyond_teams().then(|| div().py_2().text_xs().text_color(theme.danger).child(SHARE_BEYOND_TEAMS_HINT)))
+                    .children(self.settings.share_beyond_teams().then(|| div().py(SPACE_2).text_xs().text_color(theme.danger).child(SHARE_BEYOND_TEAMS_HINT)))
             })
             .child(section("Appearance"))
             .child(setting(
@@ -2038,13 +2030,13 @@ impl Shell {
                 "System follows macOS light/dark mode.",
                 div()
                     .flex()
-                    .gap_1()
+                    .gap(SPACE_1)
                     .children([ThemePref::System, ThemePref::Light, ThemePref::Dark].into_iter().map(|pref| {
                         let active = self.settings.theme == pref;
                         div()
                             .id(SharedString::from(format!("theme-{pref:?}")))
-                            .px_3()
-                            .py_1()
+                            .px(SPACE_3)
+                            .py(SPACE_1)
                             .rounded(px(4.))
                             .border_1()
                             .border_color(if active { theme.primary } else { theme.border })
@@ -2062,13 +2054,13 @@ impl Shell {
                 "Teams lines up every message on the left; Bubbles puts yours on the right.",
                 div()
                     .flex()
-                    .gap_1()
+                    .gap(SPACE_1)
                     .children([(MessageLayout::Teams, "Teams"), (MessageLayout::Bubbles, "Bubbles")].into_iter().map(|(layout, label)| {
                         let active = self.settings.message_layout == layout;
                         div()
                             .id(SharedString::from(format!("layout-{label}")))
-                            .px_3()
-                            .py_1()
+                            .px(SPACE_3)
+                            .py(SPACE_1)
                             .rounded(px(4.))
                             .border_1()
                             .border_color(if active { theme.primary } else { theme.border })
@@ -2118,12 +2110,12 @@ impl Shell {
         let theme = cx.theme();
         let copy_text = text.to_string();
         let button = |id: &'static str, label: &'static str| {
-            div().id(id).px_1().rounded(px(3.)).cursor_pointer().hover(|d| d.bg(theme.list_hover)).child(label)
+            div().id(id).px(SPACE_1).rounded(px(3.)).cursor_pointer().hover(|d| d.bg(theme.list_hover)).child(label)
         };
         div()
             .flex()
             .items_center()
-            .gap_2()
+            .gap(SPACE_2)
             .min_w_0()
             .when(self.status_is_error, |d| d.text_color(theme.danger))
             .child(div().min_w_0().truncate().child(text))
@@ -2810,7 +2802,7 @@ impl Shell {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap_4()
+            .gap(SPACE_4)
             .child(
                 gpui::img(Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, include_bytes!("../assets/parley-logo.svg").to_vec())))
                     .size(rems(7.5)),
@@ -2847,13 +2839,14 @@ impl Shell {
             div()
                 .id(label)
                 .relative()
-                .h(rems(2.))
-                .mx_2()
-                .px_2()
+                .flex_none()
+                .h(SPACE_8)
+                .mx(theme::PILL_INSET)
+                .px(SPACE_3)
                 .flex()
                 .items_center()
                 .when(compact, |d| d.justify_center())
-                .gap_2()
+                .gap(SPACE_2)
                 .rounded(px(6.))
                 .text_sm()
                 .cursor_pointer()
@@ -2877,10 +2870,10 @@ impl Shell {
             .flex_1()
             .min_w_0()
             .h(rems(2.75))
-            .px_2()
+            .px(SPACE_3)
             .flex()
             .items_center()
-            .gap_2()
+            .gap(SPACE_2)
             .rounded(px(6.))
             .cursor_pointer()
             .hover(|d| d.bg(theme.list_hover))
@@ -2904,12 +2897,11 @@ impl Shell {
             .h_full()
             .flex()
             .flex_col()
-            .gap(px(2.))
             .bg(palette.sidebar)
             .border_r_1()
             .border_color(theme.border)
-            // The traffic lights' row.
-            .child(drag_area().h(px(crate::TOOLBAR_H)).flex_none())
+            // The traffic lights' row: the first item starts 12 pt under the lights (they don't zoom).
+            .child(drag_area().h(px(crate::TRAFFIC_LIGHTS.y + 14. + 12.)).flex_none())
             .child(item(Tab::Activity, Icon::new(IconName::Bell), "Activity", cx))
             .child(item(Tab::Chat, Icon::new(IconName::MessagesSquare), "Chat", cx))
             .child(item(Tab::Calendar, Icon::new(IconName::Calendar), "Calendar", cx))
@@ -2917,12 +2909,12 @@ impl Shell {
             .child(drag_area().flex_1())
             .child(
                 div()
-                    .mx_2()
-                    .mb_2()
+                    .mx(theme::PILL_INSET)
+                    .mb(theme::PILL_INSET)
                     .flex()
                     .when(compact, |d| d.flex_col())
                     .items_center()
-                    .gap_1()
+                    .gap(SPACE_1)
                     .child(me_button)
                     .child(Button::new("settings").ghost().small().icon(IconName::Settings).tooltip("Settings (⌘,)").on_click(|_, _, cx| cx.defer(crate::settings_window::open))),
             )
@@ -2946,7 +2938,7 @@ impl Shell {
             Tab::Chat => self.render_chats(cx).into_any_element(),
             Tab::Activity => self.render_activity(cx).into_any_element(),
             Tab::Calendar | Tab::Calls => div()
-                .p_4()
+                .p(SPACE_4)
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
                 .child("Coming soon (M7).")
@@ -2964,9 +2956,8 @@ impl Shell {
             .border_color(theme.border)
             .children(search.filter(|_| self.tab == Tab::Chat).map(|input| {
                 div()
-                    .px_3()
-                    .pt_2()
-                    .pb_2()
+                    .px(theme::PANE_KEYLINE)
+                    .pt(SPACE_3)
                     .on_key_down(cx.listener(|shell, ev: &gpui::KeyDownEvent, window, cx| {
                         if ev.keystroke.key == "escape" {
                             shell.clear_search(window, cx);
@@ -2977,8 +2968,8 @@ impl Shell {
             .when(self.tab == Tab::Chat, |d| d.child(self.render_filter_chips(cx)))
             .children(self.section_edit.as_ref().filter(|_| self.tab == Tab::Chat).map(|(_, input)| {
                 div()
-                    .px_3()
-                    .pb_2()
+                    .px(theme::PANE_KEYLINE)
+                    .pb(SPACE_2)
                     .on_key_down(cx.listener(|shell, ev: &gpui::KeyDownEvent, _, cx| {
                         if ev.keystroke.key == "escape" {
                             shell.section_edit = None;
@@ -3005,8 +2996,8 @@ impl Shell {
             .w(rems(LIST_W))
             .flex_none()
             .h_full()
-            .pl_4()
-            .pr_2()
+            .pl(theme::PANE_KEYLINE)
+            .pr(theme::PANE_KEYLINE - SPACE_1)
             .flex()
             .items_center()
             .justify_between()
@@ -3015,7 +3006,7 @@ impl Shell {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(SPACE_2)
                     .children(self.syncing.then(|| div().text_xs().text_color(theme.muted_foreground).child("Syncing…")))
                     .when(self.tab == Tab::Activity, |d| {
                         let shell = cx.entity().downgrade();
@@ -3160,23 +3151,8 @@ impl Shell {
     fn render_filter_chips(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme::Palette { selection, on_selection, .. } = theme::palette(cx);
         let theme = cx.theme();
-        div().px_3().pb_2().flex().flex_wrap().gap_1().children(Filter::CHIPS.into_iter().map(|(filter, label)| {
-            let active = self.filter == filter;
-            // Capsule toggles: the active one filled with the accent (white text, 5.4:1).
-            div()
-                .id(label)
-                .h(rems(1.5))
-                .px_3()
-                .flex()
-                .items_center()
-                .rounded_full()
-                .when(active, |d| d.bg(selection).text_color(on_selection))
-                .when(!active, |d| d.bg(theme.secondary).hover(|d| d.bg(theme.secondary_hover)))
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .cursor_pointer()
-                .child(label)
-                .on_click(cx.listener(move |shell, _, _, cx| shell.set_filter(filter, cx)))
+        chip_row().children(Filter::CHIPS.into_iter().map(|(filter, label)| {
+            chip(label, self.filter == filter, selection, on_selection, theme).on_click(cx.listener(move |shell, _, _, cx| shell.set_filter(filter, cx)))
         }))
     }
 
@@ -3185,19 +3161,19 @@ impl Shell {
         div()
             .flex()
             .flex_col()
-            .pb_1()
-            .child(div().px_4().pb_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child("People"))
+            .pb(SPACE_1)
+            .child(div().px(theme::PANE_KEYLINE).pb(SPACE_1).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child("People"))
             .children(self.list_people.iter().enumerate().map(|(i, p)| {
                 let mri = p.mri.clone();
                 div()
                     .id(("list-person", i))
-                    .mx_2()
-                    .px_2()
-                    .py_1()
+                    .mx(theme::PILL_INSET)
+                    .px(LIST_PAD)
+                    .py(SPACE_1)
                     .rounded(px(6.))
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(SPACE_2)
                     .cursor_pointer()
                     .hover(|d| d.bg(theme.list_hover))
                     .child(crate::avatar::sized(self.avatar_for(Some(&p.mri), &p.name), theme::AVATAR_MD))
@@ -3216,12 +3192,12 @@ impl Shell {
         let droppable = is_user_section || key == chat_list::CHATS_KEY;
         let header = div()
             .id(("section", ix))
-            .px_4()
-            .pt_4()
-            .pb_1()
+            .px(theme::PANE_KEYLINE)
+            .pt(SPACE_4)
+            .pb(SPACE_1)
             .flex()
             .items_center()
-            .gap_1()
+            .gap(SPACE_1)
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.muted_foreground)
@@ -3281,16 +3257,16 @@ impl Shell {
             }
         };
         div()
-            .px_2()
+            .px(theme::PILL_INSET)
             .child(
                 div()
                     .id(("team", t))
-                    .h(rems(2.25))
-                    .px_2()
+                    .h(SPACE_8)
+                    .px(LIST_PAD)
                     .rounded(px(6.))
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(SPACE_2)
                     .cursor_pointer()
                     .hover(|d| d.bg(theme.list_hover))
                     .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size_4())
@@ -3332,9 +3308,8 @@ impl Shell {
         let secondary = if is_selected { palette.on_selection.opacity(0.85) } else { theme.muted_foreground };
         let row = div()
             .id(SharedString::from(format!("channel-{}", channel.id)))
-            .h(rems(2.))
-            .pl(rems(1.))
-            .pr_2()
+            .h(SPACE_8)
+            .pr(LIST_PAD)
             .rounded(px(6.))
             .flex()
             .items_center()
@@ -3342,9 +3317,10 @@ impl Shell {
             .cursor_pointer()
             .when(is_selected, |d| d.bg(palette.selection).text_color(palette.on_selection))
             .when(!is_selected, |d| d.hover(|d| d.bg(theme.list_hover)))
-            .child(div().w(rems(1.75)).flex_none().flex().justify_center().when(unread, |d| d.child(unread_dot(theme).when(is_selected, |d| d.bg(palette.on_selection)))))
-            .child(div().min_w_0().truncate().when(unread, |d| d.font_weight(FontWeight::BOLD)).child(channel.display_name.clone()))
-            .children(crate::team_pages::kind_icon(channel.kind()).map(|i| i.size_3().ml_1().flex_none().text_color(secondary)))
+            .child(dot_gutter(unread.then(|| unread_dot(theme).when(is_selected, |d| d.bg(palette.on_selection)))))
+            // Under the team's avatar: chevron (16) + gap (8) past the keyline.
+            .child(div().ml(SPACE_6).min_w_0().truncate().when(unread, |d| d.font_weight(FontWeight::BOLD)).child(channel.display_name.clone()))
+            .children(crate::team_pages::kind_icon(channel.kind()).map(|i| i.size_3().ml(SPACE_1).flex_none().text_color(secondary)))
             .child(div().flex_1())
             .on_click(cx.listener({
                 let (id, title) = (id.clone(), title.clone());
@@ -3355,7 +3331,7 @@ impl Shell {
         let dragged = DraggedRow { conv: channel.id.clone(), section: section.clone(), name: channel.display_name.clone().into() };
         let menu = self.row_menu(id, section, false, false, false, link, cx);
         let row = row.on_drag(dragged, |d, _, _, cx| cx.new(|_| DragPreview(d.name.clone())));
-        div().px_2().child(row.context_menu(menu)).into_any_element()
+        div().px(theme::PILL_INSET).child(row.context_menu(menu)).into_any_element()
     }
 
     fn render_chat_row(&self, ix: usize, selected: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
@@ -3372,21 +3348,20 @@ impl Shell {
         let item = div()
             .id(ix)
             .size_full()
-            .pl_1()
-            .pr_2()
+            .pr(LIST_PAD)
             .rounded(px(8.))
             .flex()
             .items_center()
-            .gap_2()
             .cursor_pointer()
             .text_color(fg)
             .when(is_selected, |d| d.bg(palette.selection))
             .when(!is_selected, |d| d.hover(|d| d.bg(theme.list_hover)))
             // Mail: the unread dot sits in a leading gutter.
-            .child(div().w(rems(0.625)).flex_none().flex().justify_center().when(loud, |d| d.child(unread_dot(theme).when(is_selected, |d| d.bg(palette.on_selection)))))
+            .child(dot_gutter(loud.then(|| unread_dot(theme).when(is_selected, |d| d.bg(palette.on_selection)))))
             .child(presence_halo(crate::avatar::sized(self.row_avatar(row), theme::AVATAR_MD), presence))
             .child(
                 div()
+                    .ml(SPACE_3)
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -3394,7 +3369,7 @@ impl Shell {
                     .child(
                         div()
                             .flex()
-                            .gap_2()
+                            .gap(SPACE_2)
                             .child(
                                 div()
                                     .flex_1()
@@ -3430,7 +3405,7 @@ impl Shell {
                 shell.drop_row(dragged, target_section.clone(), Some(target.clone()), cx)
             }))
             .context_menu(menu);
-        div().w_full().h(rems(CHAT_ROW_HEIGHT)).px_2().child(item).into_any_element()
+        div().w_full().h(rems(CHAT_ROW_HEIGHT)).px(theme::PILL_INSET).child(item).into_any_element()
     }
 
     fn render_status_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3439,11 +3414,11 @@ impl Shell {
         let entry = |id: SharedString, dot: Availability, label: &'static str, active: bool, theme: &gpui_component::Theme| {
             div()
                 .id(id)
-                .px_3()
-                .py_1()
+                .px(SPACE_3)
+                .py(SPACE_1)
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(SPACE_2)
                 .text_sm()
                 .cursor_pointer()
                 .hover(|d| d.bg(theme.list_hover))
@@ -3461,7 +3436,7 @@ impl Shell {
             .bottom(rems(3.5))
             .left(rems(0.75))
             .w(rems(13.75))
-            .py_1()
+            .py(SPACE_1)
             .rounded(px(6.))
             .border_1()
             .border_color(theme.border)
@@ -3476,26 +3451,26 @@ impl Shell {
                     .on_click(cx.listener(move |shell, _, _, cx| shell.set_status(Some(a), cx))),
             );
         }
-        menu.child(div().h(px(1.)).my_1().bg(theme.border)).child(
+        menu.child(div().h(px(1.)).my(SPACE_1).bg(theme.border)).child(
             div()
                 .id("status-reset")
-                .px_3()
-                .py_1()
+                .px(SPACE_3)
+                .py(SPACE_1)
                 .text_sm()
                 .cursor_pointer()
                 .hover(|d| d.bg(theme.list_hover))
                 .child("Reset status")
                 .on_click(cx.listener(|shell, _, _, cx| shell.set_status(None, cx))),
         )
-        .child(div().h(px(1.)).my_1().bg(theme.border))
+        .child(div().h(px(1.)).my(SPACE_1).bg(theme.border))
         .child(
             div()
                 .id("saved")
-                .px_3()
-                .py_1()
+                .px(SPACE_3)
+                .py(SPACE_1)
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(SPACE_2)
                 .text_sm()
                 .cursor_pointer()
                 .hover(|d| d.bg(theme.list_hover))
@@ -3506,12 +3481,12 @@ impl Shell {
                     shell.open_saved(cx);
                 })),
         )
-        .child(div().h(px(1.)).my_1().bg(theme.border))
+        .child(div().h(px(1.)).my(SPACE_1).bg(theme.border))
         .child(
             div()
                 .id("sign-out")
-                .px_3()
-                .py_1()
+                .px(SPACE_3)
+                .py(SPACE_1)
                 .text_sm()
                 .cursor_pointer()
                 .hover(|d| d.bg(theme.list_hover))
@@ -3539,7 +3514,7 @@ fn channel_header(shell: &gpui::WeakEntity<Shell>, conv: &str, cx: &mut App) -> 
         div()
             .id(id)
             .h_full()
-            .px_2()
+            .px(SPACE_2)
             .flex()
             .items_center()
             .text_sm()
@@ -3568,7 +3543,7 @@ fn channel_header(shell: &gpui::WeakEntity<Shell>, conv: &str, cx: &mut App) -> 
         .h_full()
         .flex()
         .items_center()
-        .gap_1()
+        .gap(SPACE_1)
         .children(kind.and_then(crate::team_pages::kind_icon).map(|i| i.size_4().flex_none().text_color(theme.muted_foreground)))
         .child(div().w_2())
         .child(tab("channel-posts", "Posts", !files, false))
@@ -3659,7 +3634,37 @@ fn picture_avatar(backend: Option<&Backend>, conv: &str, name: &str, partner: Op
 
 /// Unread rows: an accent dot in the row's leading gutter (Mail).
 fn unread_dot(theme: &gpui_component::Theme) -> Div {
-    div().flex_none().size(rems(0.5)).rounded_full().bg(theme.primary)
+    div().flex_none().size(SPACE_2).rounded_full().bg(theme.primary)
+}
+
+/// A list row's padding inside its pill: pill inset + this = the pane keyline.
+const LIST_PAD: gpui::Rems = SPACE_4;
+
+/// The leading gutter of a list row's pill, from its edge to the keyline; the unread dot sits in it.
+fn dot_gutter(dot: Option<Div>) -> Div {
+    div().w(LIST_PAD).flex_none().flex().items_center().justify_center().children(dot)
+}
+
+/// The filter chips' row: on the pane keyline, 12 pt under the toolbar's divider.
+fn chip_row() -> Div {
+    div().px(theme::PANE_KEYLINE).pt(SPACE_3).pb(SPACE_2).flex().flex_wrap().gap(SPACE_2)
+}
+
+/// A capsule filter toggle: the active one filled with the accent (white text, 5.4:1).
+fn chip(label: &'static str, active: bool, selection: Hsla, on_selection: Hsla, theme: &gpui_component::Theme) -> gpui::Stateful<Div> {
+    div()
+        .id(label)
+        .h(SPACE_6)
+        .px(SPACE_2)
+        .flex()
+        .items_center()
+        .rounded_full()
+        .when(active, |d| d.bg(selection).text_color(on_selection))
+        .when(!active, |d| d.bg(theme.secondary).hover(|d| d.bg(theme.secondary_hover)))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .child(label)
 }
 
 /// Empty toolbar space that moves the window, and zooms it on a double click (the title bar's
@@ -3801,8 +3806,8 @@ impl Render for Shell {
                 .flex()
                 .items_center()
                 .justify_between()
-                .px_4()
-                .py_1()
+                .px(SPACE_4)
+                .py(SPACE_1)
                 .bg(palette.selection)
                 .text_color(palette.on_selection)
                 .text_sm()
@@ -3918,8 +3923,8 @@ impl Render for Shell {
                     div()
                         .flex()
                         .justify_between()
-                        .px_3()
-                        .py_1()
+                        .px(SPACE_3)
+                        .py(SPACE_1)
                         .border_t_1()
                         .border_color(theme.border)
                         .bg(theme.background)

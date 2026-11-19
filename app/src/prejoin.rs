@@ -5,6 +5,7 @@
 //! are toggled on; Join now, Cancel and dropping the view close both. Its toggles carry into the
 //! call ([`JoinOptions`]).
 
+use crate::theme::{SPACE_HALF, SPACE_2, SPACE_3, SPACE_4, SPACE_8};
 use std::time::Duration;
 
 use gpui::{AnyElement, Context, EventEmitter, FontWeight, ObjectFit, SharedString, Window, div, prelude::*, px, rgb};
@@ -347,7 +348,7 @@ impl PreJoinView {
         div()
             .flex()
             .items_end()
-            .gap(px(2.))
+            .gap(SPACE_HALF)
             .h(px(14.))
             .children((0..METER_BARS).map(|i| {
                 div().w(px(4.)).h(px(6. + i as f32 * 0.7)).rounded(px(1.)).bg(if self.choices.mic && i < lit { theme.primary } else { theme.border })
@@ -360,10 +361,10 @@ impl Render for PreJoinView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let row = |label: &'static str, control: AnyElement| {
-            div().py_1p5().flex().items_center().justify_between().gap_4().border_b_1().border_color(theme.border).child(div().text_sm().child(label)).child(control)
+            div().py(SPACE_2).flex().items_center().justify_between().gap(SPACE_4).border_b_1().border_color(theme.border).child(div().text_sm().child(label)).child(control)
         };
         let toggle = |icon: &'static str, label: &'static str, switch: Switch| {
-            div().flex().items_center().gap_2().text_sm().child(Icon::empty().path(icon).small()).child(label).child(switch)
+            div().flex().items_center().gap(SPACE_2).text_sm().child(Icon::empty().path(icon).small()).child(label).child(switch)
         };
         let mic_note = self.mic_error.clone().filter(|_| self.choices.mic).map(|e| div().text_xs().text_color(theme.danger).child(format!("Microphone: {e}")));
         div()
@@ -376,10 +377,10 @@ impl Render for PreJoinView {
             .child(
                 div()
                     .w(px(520.))
-                    .py_8()
+                    .py(SPACE_8)
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap(SPACE_3)
                     .child(div().text_xl().font_weight(FontWeight::BOLD).child(self.title.clone()))
                     .child(div().text_sm().text_color(theme.muted_foreground).child("Choose your video and audio options"))
                     .child(self.render_preview())
@@ -394,7 +395,7 @@ impl Render for PreJoinView {
                                 Switch::new("prejoin-camera").checked(self.choices.camera).on_change(cx.listener(|view, _: &bool, _, cx| view.toggle_camera(cx))),
                             ))
                             .child(
-                                div().flex().items_center().gap_3().child(self.render_meter(cx)).child(toggle(
+                                div().flex().items_center().gap(SPACE_3).child(self.render_meter(cx)).child(toggle(
                                     if self.choices.mic { "icons/mic.svg" } else { "icons/mic-off.svg" },
                                     "Microphone",
                                     Switch::new("prejoin-mic").checked(self.choices.mic).on_change(cx.listener(|view, _: &bool, _, cx| view.toggle_mic(cx))),
@@ -421,10 +422,10 @@ impl Render for PreJoinView {
                     ))
                     .child(
                         div()
-                            .pt_2()
+                            .pt(SPACE_2)
                             .flex()
                             .justify_end()
-                            .gap_2()
+                            .gap(SPACE_2)
                             .child(Button::new("prejoin-cancel").outline().label("Cancel").on_click(cx.listener(|view, _, _, cx| view.cancel(cx))))
                             .child(Button::new("prejoin-join").primary().label("Join now").on_click(cx.listener(|view, _, _, cx| view.join_now(cx)))),
                     ),

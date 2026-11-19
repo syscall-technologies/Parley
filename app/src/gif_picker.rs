@@ -1,6 +1,7 @@
 //! GIF and sticker picker for the composer, like Teams': a "Search Giphy" box over a grid of
 //! GIFs (trending-ish results for "hello" until you type), and the built-in sticker packs.
 
+use crate::theme::{SPACE_HALF, SPACE_1, SPACE_2, SPACE_3};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -106,8 +107,8 @@ impl GifPicker {
         let active = self.tab == tab;
         div()
             .id(label)
-            .px_3()
-            .py_1()
+            .px(SPACE_3)
+            .py(SPACE_1)
             .text_sm()
             .cursor_pointer()
             .border_b_2()
@@ -130,7 +131,7 @@ impl Render for GifPicker {
             div()
                 .id(id)
                 .size(px(CELL))
-                .p_1()
+                .p(SPACE_1)
                 .rounded(px(6.))
                 .cursor_pointer()
                 .hover(|d| d.bg(theme.list_hover))
@@ -148,7 +149,7 @@ impl Render for GifPicker {
                 };
                 let gifs: Vec<_> = self.gifs.clone();
                 div()
-                    .children(note.map(|n| div().p_2().text_sm().text_color(theme.muted_foreground).child(n)))
+                    .children(note.map(|n| div().p(SPACE_2).text_sm().text_color(theme.muted_foreground).child(n)))
                     .children(gifs.into_iter().enumerate().map(|(i, g)| {
                         let html = funstuff::gif_html(&g);
                         cell(format!("gif-{i}").into(), g.preview, g.title.into(), html, cx)
@@ -162,12 +163,12 @@ impl Render for GifPicker {
         let mut packs: Vec<&'static str> = self.stickers.iter().map(|s| s.category).collect();
         packs.dedup();
         let pack_tabs = (self.tab == Tab::Stickers).then(|| {
-            div().flex().flex_wrap().gap_1().children(packs.into_iter().map(|pack| {
+            div().flex().flex_wrap().gap(SPACE_1).children(packs.into_iter().map(|pack| {
                 let active = pack == self.pack;
                 div()
                     .id(SharedString::from(format!("pack-{pack}")))
-                    .px_2()
-                    .py(px(2.))
+                    .px(SPACE_2)
+                    .py(SPACE_HALF)
                     .rounded(px(10.))
                     .text_xs()
                     .cursor_pointer()
@@ -186,7 +187,7 @@ impl Render for GifPicker {
             .w(px(CELL * COLUMNS as f32 + 24.))
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(SPACE_2)
             .child(
                 div()
                     .flex()

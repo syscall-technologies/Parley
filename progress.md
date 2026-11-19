@@ -124,6 +124,12 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-19: applelook alignment pass (Boss: "fix this ugly aligns")
+- **4 pt grid** (`theme.rs`): `SPACE_HALF`/`SPACE_1`…`SPACE_8` = 2/4/8/12/16/20/24/32 px in rems (Zoom scales them). Every gpui quarter-rem padding/margin/gap (`px_3()` = 11.25 px off the 15 px rem) became the matching token app-wide, as did the ad-hoc `px(2.)`/`px(4.)`/`px(12.)` ones.
+- **Keylines:** `PILL_INSET` 8 (selection pills, both sides), `PANE_KEYLINE` 24 (list and conversation panes: title, search field, chips, row avatars, section headers, composer, header on the leading edge; times, toolbar glyphs, search field, hover bar, receipts on the trailing one), sidebar 20 = the traffic lights' column (`TRAFFIC_LIGHTS` moved to x 20). Unread dots hang in the 16 pt gutter between pill edge and keyline (`shell::dot_gutter`). Chips are one shared capsule (`shell::chip`, 24 pt), Activity's too, 12 pt under the toolbar.
+- **Messages:** the own-message accent bar is gone; rows have 4 pt above and below (the hover fill), a new sender 16 pt more, reactions or not; reaction pills 24 pt with the "+" 8 pt off; the Teams-layout hover bar is pinned to the row's top-right (16 pt over its top edge) on the trailing keyline; the avatar top meets the name's cap height (18 px header line + 4 pt).
+- Screenshot runs no longer send read receipts (`PARLEY_DEBUG_SEND_DRY` gates `Backend::mark_read`). Shots and measured keylines: `target/tmp/shots-applelook/align/` (`report.md`).
+
 ## 2026-11-19: "applelook" experiment: a Mac-native UI rework (branch `0xSeb/applelook`, not for merge unless Boss likes it)
 - Plan, token table with contrast figures, wireframe, signature and critique: `target/tmp/shots-applelook/plan.md`; before/after shots (light and dark: group chat, channel thread, Activity, Calendar, Settings; meeting dark) in `target/tmp/shots-applelook/{before,after}/`; the design review of the result in `target/tmp/shots-applelook/review.md`.
 - **Window:** transparent title bar, traffic lights inline in a 52 pt toolbar row (`TitlebarOptions { appears_transparent, traffic_light_position }`, `app_owns_titlebar_drag`), empty toolbar space drags the window and double-click zooms (`shell::drag_area`). `WindowBackgroundAppearance::Blurred` behind a translucent sidebar; opaque when Reduce Transparency is on (`platform::reduce_transparency`). Min size 760 × 480. Full-window pages (signed out, pre-join, call) get a bare draggable strip with the title.

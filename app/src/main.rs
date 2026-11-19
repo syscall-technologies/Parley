@@ -44,6 +44,9 @@ actions!(parley, [ShowActivity, ShowChat, ShowCalendar, ShowCalls, FocusSearch, 
 
 /// The main window's toolbar row (52 pt): the traffic lights sit centred in it.
 pub const TOOLBAR_H: f32 = 52.;
+/// The close button's origin: x on the sidebar's keyline (its items' icons start there), centred
+/// in the toolbar row.
+pub const TRAFFIC_LIGHTS: gpui::Point<f32> = gpui::Point { x: theme::SIDEBAR_KEYLINE_PX, y: 18. };
 
 fn main() {
     env_logger::init();
@@ -100,7 +103,7 @@ fn show_main_window(cx: &mut App) {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             // A unified toolbar: no title bar, the traffic lights inline in the app's toolbar row.
-            titlebar: Some(TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(point(px(18.), px(18.))) }),
+            titlebar: Some(TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(point(px(TRAFFIC_LIGHTS.x), px(TRAFFIC_LIGHTS.y))) }),
             app_owns_titlebar_drag: true,
             // The sidebar shows the desktop through (unless Reduce Transparency is on).
             window_background: if theme::vibrant() { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Opaque },

@@ -1,5 +1,6 @@
 //! Teams' "Forward this message" dialog: pick a chat or channel, add an optional message.
 
+use crate::theme::{SPACE_1, SPACE_2, SPACE_3, SPACE_6};
 use std::sync::Arc;
 
 use gpui::{Context, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, SharedString, Subscription, Window, div, prelude::*, px, rems};
@@ -113,9 +114,9 @@ impl Render for ForwardDialog {
             Some(title) => div()
                 .flex()
                 .items_center()
-                .gap_2()
-                .px_2()
-                .py_1()
+                .gap(SPACE_2)
+                .px(SPACE_2)
+                .py(SPACE_1)
                 .rounded(px(4.))
                 .bg(theme.secondary)
                 .text_sm()
@@ -136,11 +137,11 @@ impl Render for ForwardDialog {
         };
         let found = if self.picked.is_none() { matches(&self.targets, &self.to.read(cx).value()) } else { Vec::new() };
         let list = (!found.is_empty()).then(|| {
-            div().flex().flex_col().py_1().rounded(px(6.)).border_1().border_color(theme.border).children(found.into_iter().map(|ix| {
+            div().flex().flex_col().py(SPACE_1).rounded(px(6.)).border_1().border_color(theme.border).children(found.into_iter().map(|ix| {
                 div()
                     .id(("forward-target", ix))
-                    .px_3()
-                    .py_1()
+                    .px(SPACE_3)
+                    .py(SPACE_1)
                     .text_sm()
                     .truncate()
                     .cursor_pointer()
@@ -154,9 +155,9 @@ impl Render for ForwardDialog {
         let original = div()
             .flex()
             .flex_col()
-            .gap_1()
-            .px_3()
-            .py_2()
+            .gap(SPACE_1)
+            .px(SPACE_3)
+            .py(SPACE_2)
             .rounded(px(4.))
             .border_l_4()
             .border_color(theme.border)
@@ -171,8 +172,8 @@ impl Render for ForwardDialog {
             .max_w_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_6()
+            .gap(SPACE_3)
+            .p(SPACE_6)
             .rounded(px(8.))
             .bg(theme.background)
             .border_1()
@@ -180,15 +181,15 @@ impl Render for ForwardDialog {
             .shadow_lg()
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(div().text_lg().font_weight(FontWeight::BOLD).child("Forward this message"))
-            .child(div().flex().items_center().gap_3().child(div().text_sm().child("To:")).child(div().flex_1().child(to_row)))
+            .child(div().flex().items_center().gap(SPACE_3).child(div().text_sm().child("To:")).child(div().flex_1().child(to_row)))
             .children(list)
-            .child(div().flex().flex_col().gap_2().p_3().rounded(px(6.)).border_1().border_color(theme.border).child(Input::new(&self.note)).child(original))
+            .child(div().flex().flex_col().gap(SPACE_2).p(SPACE_3).rounded(px(6.)).border_1().border_color(theme.border).child(Input::new(&self.note)).child(original))
             .children(self.error.clone().map(|e| div().text_xs().text_color(theme.danger).child(e)))
             .child(
                 div()
                     .flex()
                     .justify_end()
-                    .gap_2()
+                    .gap(SPACE_2)
                     .child(Button::new("forward-cancel").outline().label("Cancel").on_click(cx.listener(|_, _, _, cx| cx.emit(ForwardClosed))))
                     .child(
                         Button::new("forward-send")

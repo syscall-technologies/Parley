@@ -1,7 +1,7 @@
 //! Mac look (applelook): semantic surfaces and text in light and dark, the system accent colour
 //! (Parley indigo when the Mac is on "Multicolor"), and a type scale on the macOS text styles.
 
-use gpui::{App, Global, Hsla, Window, WindowAppearance, px, rgb};
+use gpui::{App, Global, Hsla, Rems, Window, WindowAppearance, px, rgb};
 use gpui_component::{Theme, ThemeMode};
 
 use crate::settings::ThemePref;
@@ -14,10 +14,31 @@ const SELECTION_DARK: u32 = 0x4f52b2;
 // The app's size scale, in rems (px at 100 % / 15) so ⌘= / ⌘- scales it. A 15 px rem puts gpui's text
 // steps on the macOS text styles: `text_xs` 11.25 (Subheadline: captions, times), `text_sm` 13.1 (Body:
 // rows, UI), `TEXT_BODY` 14 (message text, one step up because it is read all day), `text_base` 15
-// (Title 3: pane titles), `text_lg` 16.9 (Title 2: page titles); spacing `gap_1`/`_2`/`_3`/`_4`/`_6`
-// (≈4/8/11/15/23); icons `size_4` (inline), `ICON_TOOLBAR` (toolbars, composer).
+// (Title 3: pane titles), `text_lg` 16.9 (Title 2: page titles); spacing on the `SPACE_*` grid below
+// (not gpui's `gap_2`/`px_3`…, which are quarter rems: 3.75 px steps off a 15 px rem); icons `size_4`
+// (inline), `ICON_TOOLBAR` (toolbars, composer).
 /// Root rem in px at 100 %.
 const REM: f32 = 15.;
+
+// Spacing: a 4 pt grid with 8 pt as the main step (HIG layout, the common 8-point grid), in rems so
+// Zoom scales it. Paddings, margins and gaps use these; `SPACE_HALF` only for hairline nudges.
+pub const SPACE_HALF: Rems = Rems(2. / REM);
+pub const SPACE_1: Rems = Rems(4. / REM);
+pub const SPACE_2: Rems = Rems(8. / REM);
+pub const SPACE_3: Rems = Rems(12. / REM);
+pub const SPACE_4: Rems = Rems(16. / REM);
+pub const SPACE_5: Rems = Rems(20. / REM);
+pub const SPACE_6: Rems = Rems(24. / REM);
+pub const SPACE_8: Rems = Rems(32. / REM);
+
+// Keylines. Every pane has one leading and one trailing edge that its title, chips, rows' content and
+// trailing icons share; selection pills sit `PILL_INSET` in from both pane edges.
+/// Selection pills' inset from the pane edges (both sides).
+pub const PILL_INSET: Rems = SPACE_2;
+/// Sidebar keyline: the traffic lights' column (`SIDEBAR_KEYLINE_PX` from the window edge).
+pub const SIDEBAR_KEYLINE_PX: f32 = 20.;
+/// List and conversation panes' keyline, from the pane's leading and trailing edges.
+pub const PANE_KEYLINE: Rems = SPACE_6;
 /// Message text: 14 px at 100 %.
 pub const TEXT_BODY: f32 = 14. / REM;
 /// Avatars: thread replies and reactions (24), chat list and messages (32), profile cards (40).

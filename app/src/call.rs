@@ -11,6 +11,7 @@ mod hands;
 
 pub use bar::CallSettings;
 
+use crate::theme::{SPACE_HALF, SPACE_1, SPACE_2, SPACE_3, SPACE_4};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -505,9 +506,9 @@ impl CallView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap_3()
-                .px_4()
-                .py_1p5()
+                .gap(SPACE_3)
+                .px(SPACE_4)
+                .py(SPACE_2)
                 .bg(rgb(LEAVE))
                 .text_sm()
                 .child(Icon::empty().path("icons/screen-share.svg").small())
@@ -515,8 +516,8 @@ impl CallView {
                 .child(
                     div()
                         .id("share-banner-stop")
-                        .px_3()
-                        .py_0p5()
+                        .px(SPACE_3)
+                        .py(SPACE_HALF)
                         .rounded(px(4.))
                         .bg(rgb(TEXT))
                         .text_color(rgb(LEAVE))
@@ -537,7 +538,7 @@ impl CallView {
 
     /// Screen Recording is missing, or sharing failed.
     fn share_status(&self) -> Option<AnyElement> {
-        let strip = || div().flex().items_center().gap_3().px_4().py_1().bg(rgb(ERROR_STRIP)).text_sm();
+        let strip = || div().flex().items_center().gap(SPACE_3).px(SPACE_4).py(SPACE_1).bg(rgb(ERROR_STRIP)).text_sm();
         if self.share_permission_needed {
             #[cfg(target_os = "macos")]
             return Some(
@@ -576,7 +577,7 @@ impl CallView {
     /// back when someone else arrives). An admit failure shows here too.
     fn lobby_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if let Some(e) = &self.admit_error {
-            return Some(div().px_4().py_1().bg(rgb(ERROR_STRIP)).text_sm().child(format!("Couldn't admit: {e}")).into_any_element());
+            return Some(div().px(SPACE_4).py(SPACE_1).bg(rgb(ERROR_STRIP)).text_sm().child(format!("Couldn't admit: {e}")).into_any_element());
         }
         let waiting = self.waiting();
         if self.in_lobby || waiting.is_empty() || waiting.len() <= self.lobby_viewed {
@@ -591,9 +592,9 @@ impl CallView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap_3()
-                .px_4()
-                .py_1p5()
+                .gap(SPACE_3)
+                .px(SPACE_4)
+                .py(SPACE_2)
                 .bg(rgb(TILE))
                 .text_sm()
                 .child(Icon::empty().path("icons/users.svg").small())
@@ -601,8 +602,8 @@ impl CallView {
                 .child(
                     div()
                         .id("lobby-banner-view")
-                        .px_3()
-                        .py_0p5()
+                        .px(SPACE_3)
+                        .py(SPACE_HALF)
                         .rounded(px(4.))
                         .bg(rgb(TALKING))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -630,16 +631,16 @@ impl CallView {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap_3()
+            .gap(SPACE_3)
             .child(crate::avatar::person(&self.backend, Some(&self.me), &self.backend.my_name))
             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Waiting for someone to let you in"))
             .child(div().text_sm().text_color(rgb(MUTED_TEXT)).child(format!("Hi, {}. Someone will let you in shortly.", self.backend.my_name)))
             .child(
                 div()
                     .id("lobby-leave")
-                    .mt_2()
-                    .px_4()
-                    .py_1p5()
+                    .mt(SPACE_2)
+                    .px(SPACE_4)
+                    .py(SPACE_2)
                     .rounded(px(4.))
                     .bg(rgb(LEAVE))
                     .hover(|d| d.opacity(0.9))
@@ -658,14 +659,14 @@ impl CallView {
         if waiting.is_empty() {
             return None;
         }
-        let link = |id: SharedString| div().id(id).px_2().py_0p5().rounded(px(4.)).text_xs().font_weight(FontWeight::SEMIBOLD).cursor_pointer().hover(|d| d.bg(rgb(TILE)));
+        let link = |id: SharedString| div().id(id).px(SPACE_2).py(SPACE_HALF).rounded(px(4.)).text_xs().font_weight(FontWeight::SEMIBOLD).cursor_pointer().hover(|d| d.bg(rgb(TILE)));
         let all = waiting.clone();
         Some(
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
-                .pb_2()
+                .gap(SPACE_1)
+                .pb(SPACE_2)
                 .child(
                     div()
                         .flex()
@@ -683,8 +684,8 @@ impl CallView {
                     div()
                         .flex()
                         .items_center()
-                        .gap_2()
-                        .py_1()
+                        .gap(SPACE_2)
+                        .py(SPACE_1)
                         .child(crate::avatar::person(&self.backend, Some(&mri), &name).small())
                         .child(div().flex_1().min_w_0().text_sm().truncate().child(name))
                         .child(link(format!("lobby-admit-{mri}").into()).bg(rgb(TALKING)).child("Admit").on_click(cx.listener(move |view, _, _, cx| view.admit(Some(who.clone()), cx))))
@@ -759,7 +760,7 @@ impl CallView {
             div()
                 .flex()
                 .items_center()
-                .gap_3()
+                .gap(SPACE_3)
                 .h(px(48.))
                 .child(
                     div()
@@ -796,14 +797,14 @@ impl CallView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px_4()
-                    .pb_4()
+                    .px(SPACE_4)
+                    .pb(SPACE_4)
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap(SPACE_2)
                     .child(Input::new(&filter).suffix(Icon::empty().path("icons/search.svg").size(px(16.)).text_color(muted_fg)))
                     .when(!raised.is_empty(), |d| {
-                        d.child(div().pt_2().text_size(px(13.)).text_color(muted_fg).child(format!("Raised hands ({})", raised.len())))
+                        d.child(div().pt(SPACE_2).text_size(px(13.)).text_color(muted_fg).child(format!("Raised hands ({})", raised.len())))
                             .children(raised.iter().enumerate().map(|(i, name)| div().text_size(px(14.)).truncate().child(format!("{}. ✋ {name}", i + 1))))
                     })
                     .children(lobby)
@@ -812,8 +813,8 @@ impl CallView {
                             .id("call-in-meeting")
                             .flex()
                             .items_center()
-                            .gap_1()
-                            .py_1()
+                            .gap(SPACE_1)
+                            .py(SPACE_1)
                             .rounded(px(4.))
                             .cursor_pointer()
                             .hover(move |d| d.bg(hover))
@@ -844,7 +845,7 @@ impl Render for CallView {
             .flex_col()
             .bg(rgb(STAGE))
             .text_color(rgb(TEXT))
-            .children(status.map(|s| div().px_4().py_1().bg(rgb(ERROR_STRIP)).text_sm().child(s)))
+            .children(status.map(|s| div().px(SPACE_4).py(SPACE_1).bg(rgb(ERROR_STRIP)).text_sm().child(s)))
             .children(self.share_status())
             .children(self.sharing_banner(cx))
             .children(self.lobby_banner(cx));

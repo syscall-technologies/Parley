@@ -1,6 +1,7 @@
 //! Teams' channel and team pages: the channel Files tab (SharePoint folder through Graph),
 //! the channel/team info panel, and "Join a team" (suggestions, search, code).
 
+use crate::theme::{SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6, SPACE_8};
 use std::sync::Arc;
 
 use gpui::{
@@ -61,7 +62,7 @@ pub fn notifications_summary(n: &ChannelNotifications) -> Vec<(&'static str, Str
 }
 
 fn section_title(text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
-    div().pt_4().pb_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(cx.theme().muted_foreground).child(text.into())
+    div().pt(SPACE_4).pb(SPACE_1).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(cx.theme().muted_foreground).child(text.into())
 }
 
 // ---------------------------------------------------------------- Files tab
@@ -183,9 +184,9 @@ impl Render for FilesView {
         let toolbar = div()
             .flex()
             .items_center()
-            .gap_1()
-            .px_6()
-            .py_2()
+            .gap(SPACE_1)
+            .px(SPACE_6)
+            .py(SPACE_2)
             .text_sm()
             .children(crumbs)
             .child(div().flex_1())
@@ -196,9 +197,9 @@ impl Render for FilesView {
         let header = div()
             .flex()
             .items_center()
-            .gap_3()
-            .mx_6()
-            .px_2()
+            .gap(SPACE_3)
+            .mx(SPACE_6)
+            .px(SPACE_2)
             .h(rems(2.))
             .border_b_1()
             .border_color(theme.border)
@@ -225,9 +226,9 @@ impl Render for FilesView {
                 .id(("file", ix))
                 .flex()
                 .items_center()
-                .gap_3()
-                .mx_6()
-                .px_2()
+                .gap(SPACE_3)
+                .mx(SPACE_6)
+                .px(SPACE_2)
                 .h(rems(2.5))
                 .text_sm()
                 .border_b_1()
@@ -241,7 +242,7 @@ impl Render for FilesView {
                 .child(div().w(rems(1.75)).children(download))
                 .on_click(cx.listener(move |view, _, _, cx| view.open_item(ix, cx)))
         });
-        let note = |text: SharedString| div().px_8().py_4().text_sm().text_color(theme.muted_foreground).child(text);
+        let note = |text: SharedString| div().px(SPACE_8).py(SPACE_4).text_sm().text_color(theme.muted_foreground).child(text);
         let empty = (!self.loading && self.error.is_none() && self.items.is_empty()).then(|| note("This folder is empty.".into()));
         div()
             .flex()
@@ -260,7 +261,7 @@ impl Render for FilesView {
                     .children(self.error.clone().map(note))
                     .children(empty),
             )
-            .children(self.status.clone().map(|s| div().px_6().py_1().text_xs().text_color(theme.muted_foreground).child(s)))
+            .children(self.status.clone().map(|s| div().px(SPACE_6).py(SPACE_1).text_xs().text_color(theme.muted_foreground).child(s)))
     }
 }
 
@@ -352,13 +353,13 @@ impl Render for InfoPanel {
             .flex()
             .items_center()
             .h(rems(3.5))
-            .px_4()
+            .px(SPACE_4)
             .border_b_1()
             .border_color(theme.border)
             .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(title))
             .child(Button::new("info-close").ghost().small().icon(Lucide::X).tooltip("Close").on_click(cx.listener(|_, _, _, cx| cx.emit(CloseInfo))));
         let about = div()
-            .child(div().pt_4().text_lg().font_weight(FontWeight::SEMIBOLD).child(name))
+            .child(div().pt(SPACE_4).text_lg().font_weight(FontWeight::SEMIBOLD).child(name))
             .children(lines.into_iter().map(|l| div().text_sm().text_color(muted).child(l)))
             .child(section_title("About", cx))
             .child(div().text_sm().when(description.is_none(), |d| d.text_color(muted)).child(description.filter(|d| !d.is_empty()).unwrap_or("No description".into())));
@@ -383,7 +384,7 @@ impl Render for InfoPanel {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(SPACE_1)
                     .h(rems(1.75))
                     .text_sm()
                     .child(div().min_w_0().truncate().child(c.display_name.clone()))
@@ -401,7 +402,7 @@ impl Render for InfoPanel {
                     div()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap(SPACE_2)
                         .h(rems(2.))
                         .text_sm()
                         .child({
@@ -435,8 +436,8 @@ impl Render for InfoPanel {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px_4()
-                    .pb_4()
+                    .px(SPACE_4)
+                    .pb(SPACE_4)
                     .child(about)
                     .when_some(notifications, |d, n| d.child(section_title("Notifications", cx)).child(n))
                     .when_some(channels, |d, c| d.child(section_title("Channels", cx)).child(c))
@@ -580,10 +581,10 @@ impl Render for JoinTeamsPage {
                 .id(id)
                 .w(rems(15.))
                 .h(rems(11.))
-                .p_4()
+                .p(SPACE_4)
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(SPACE_1)
                 .rounded(px(8.))
                 .border_1()
                 .border_color(theme.border)
@@ -592,7 +593,7 @@ impl Render for JoinTeamsPage {
         let code_card = card("join-code".into())
             .items_center()
             .justify_center()
-            .gap_2()
+            .gap(SPACE_2)
             .child(Icon::new(Lucide::UserPlus).size_6().text_color(theme.primary))
             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Join a team with a code"))
             .child(Input::new(&self.code).small())
@@ -614,7 +615,7 @@ impl Render for JoinTeamsPage {
                     div()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap(SPACE_2)
                         .child(crate::avatar::sized(gpui_component::avatar::Avatar::new().name(crate::avatar::initials_name(&t.display_name)), crate::theme::AVATAR_MD))
                         .child(div().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(t.display_name.clone())),
                 )
@@ -628,20 +629,20 @@ impl Render for JoinTeamsPage {
             .size_full()
             .overflow_y_scroll()
             .bg(crate::theme::palette(cx).chat_bg)
-            .p_6()
+            .p(SPACE_6)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_4()
-                    .pb_4()
+                    .gap(SPACE_4)
+                    .pb(SPACE_4)
                     .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Join a team"))
                     .child(div().flex_1())
                     .child(div().w(rems(16.)).child(Input::new(&self.search).small().prefix(Icon::new(Lucide::Search).size_4()))),
             )
-            .children(self.status.clone().map(|s| div().pb_3().text_sm().child(s)))
-            .child(div().flex().flex_wrap().gap_4().child(code_card).children(cards))
-            .when(self.loading, |d| d.child(div().pt_4().text_sm().text_color(theme.muted_foreground).child("Loading…")))
+            .children(self.status.clone().map(|s| div().pb(SPACE_3).text_sm().child(s)))
+            .child(div().flex().flex_wrap().gap(SPACE_4).child(code_card).children(cards))
+            .when(self.loading, |d| d.child(div().pt(SPACE_4).text_sm().text_color(theme.muted_foreground).child("Loading…")))
             .children(empty)
     }
 }

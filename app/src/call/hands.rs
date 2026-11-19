@@ -2,6 +2,7 @@
 //! the hand on tiles and in the participants list, "N raised hands", and reactions floating
 //! up a tile. Hands come from the roster (`publishedStates`), reactions from `receiveMessage`.
 
+use crate::theme::{SPACE_1, SPACE_2, SPACE_3};
 use std::time::{Duration, Instant};
 
 use gpui::{Animation, AnimationExt as _, AnyElement, Context, ElementId, div, prelude::*, px, rgb};
@@ -187,8 +188,8 @@ impl CallView {
             let items = REACTIONS.iter().map(|&(name, emoji, label)| {
                 div()
                     .id(ElementId::Name(format!("call-react-{name}").into()))
-                    .px_1p5()
-                    .py_1()
+                    .px(SPACE_2)
+                    .py(SPACE_1)
                     .rounded(px(4.))
                     .text_xl()
                     .cursor_pointer()
@@ -201,10 +202,10 @@ impl CallView {
                 gpui::anchored().anchor(gpui::Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(
                     div()
                         .id("call-react-menu")
-                        .mb_2()
+                        .mb(SPACE_2)
                         .flex()
-                        .gap_1()
-                        .p_1()
+                        .gap(SPACE_1)
+                        .p(SPACE_1)
                         .rounded(px(8.))
                         .bg(rgb(MENU))
                         .shadow_lg()
@@ -244,8 +245,8 @@ impl CallView {
                 .top(px(8.))
                 .left(px(16.))
                 .max_w(px(420.))
-                .px_3()
-                .py_1()
+                .px(SPACE_3)
+                .py(SPACE_1)
                 .rounded(px(16.))
                 .bg(rgb(MENU))
                 .text_sm()

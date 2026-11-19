@@ -2,6 +2,7 @@
 //! side panel (the usual conversation view, so sending works as in any chat), with an unread
 //! badge while the panel is closed. One side panel at a time, as in Teams.
 
+use crate::theme::{SPACE_1};
 use gpui::{AnyElement, Context, Entity, div, prelude::*, px, rgb};
 use gpui_component::ActiveTheme as _;
 use teams_core::chat::Message;
@@ -115,7 +116,7 @@ impl CallView {
                             .right(px(12.))
                             .min_w(px(16.))
                             .h(px(16.))
-                            .px_1()
+                            .px(SPACE_1)
                             .rounded_full()
                             .bg(rgb(BADGE))
                             .text_xs()

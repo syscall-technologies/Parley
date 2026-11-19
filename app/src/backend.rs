@@ -409,6 +409,10 @@ impl Backend {
 
     /// Fire-and-forget read receipt up to `message`.
     pub fn mark_read(&self, message: Message) {
+        // Screenshot runs open chats without marking them read on the live account.
+        if std::env::var_os("PARLEY_DEBUG_SEND_DRY").is_some() {
+            return;
+        }
         let session = self.session.clone();
         self.spawn(async move {
             if let Err(e) = chat::mark_read(&session, &message.conversation_id, &message).await {

@@ -2,6 +2,7 @@
 //! share on the main stage with the cameras in a strip), what to subscribe to for it, and a
 //! tile that draws a decoded frame (zero-copy `surface()`) or the participant's avatar.
 
+use crate::theme::{SPACE_2};
 use gpui::{AnyElement, Hsla, ObjectFit, Pixels, div, prelude::*, px, rgb};
 use gpui_component::Icon;
 use teams_core::video::{FS_1080P, FS_180P, Want, camera_fs};
@@ -137,12 +138,12 @@ pub fn tile(id: (&'static str, usize), size: (f32, f32), person: &Person, frame:
                 .bottom_2()
                 .max_w(px(size.0 - 16.))
                 .h(px(28.))
-                .px_2()
+                .px(SPACE_2)
                 .rounded(px(4.))
                 .bg(gpui::black().opacity(0.6))
                 .flex()
                 .items_center()
-                .gap_1p5()
+                .gap(SPACE_2)
                 .text_size(px(14.))
                 .child(div().truncate().child(person.name.clone()))
                 .when(person.muted, |d| d.child(Icon::empty().path("icons/mic-off.svg").size(px(16.)).flex_none())),

@@ -1,6 +1,7 @@
 //! The "Share content" picker (M12): Screens and Windows with a live thumbnail each, like
 //! Teams' share tray. Sources and thumbnails come from ScreenCaptureKit off the UI thread.
 
+use crate::theme::{SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_8};
 use std::sync::Arc;
 
 use gpui::{AnyElement, Context, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, RenderImage, SharedString, Window, div, img, prelude::*, px, rgb};
@@ -96,14 +97,14 @@ impl SharePicker {
         let picked = source.clone();
         div()
             .id(("share-source", ix))
-            .p_2()
+            .p(SPACE_2)
             .rounded(px(6.))
             .bg(rgb(TILE))
             .hover(|d| d.bg(rgb(HOVER)))
             .cursor_pointer()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(SPACE_2)
             .child(preview)
             .child(label)
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(SharePicked(picked.clone()))))
@@ -117,9 +118,9 @@ impl SharePicker {
             div()
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap(SPACE_2)
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(div().flex().flex_wrap().gap_3().children(tiles))
+                .child(div().flex().flex_wrap().gap(SPACE_3).children(tiles))
                 .into_any_element()
         })
     }
@@ -163,14 +164,14 @@ impl Render for SharePicker {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_4()
-                    .py_3()
+                    .px(SPACE_4)
+                    .py(SPACE_3)
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Share content"))
                     .child(
                         div()
                             .id("share-cancel")
-                            .px_3()
-                            .py_1()
+                            .px(SPACE_3)
+                            .py(SPACE_1)
                             .rounded(px(4.))
                             .cursor_pointer()
                             .text_sm()
@@ -185,11 +186,11 @@ impl Render for SharePicker {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px_4()
-                    .pb_4()
+                    .px(SPACE_4)
+                    .pb(SPACE_4)
                     .flex()
                     .flex_col()
-                    .gap_4()
+                    .gap(SPACE_4)
                     .children(note.map(|n| div().text_sm().text_color(rgb(MUTED_TEXT)).child(n)))
                     .children(self.section("Screens", SourceKind::Display, cx))
                     .children(self.section("Windows", SourceKind::Window, cx)),
@@ -198,7 +199,7 @@ impl Render for SharePicker {
             .id("share-picker")
             .absolute()
             .inset_0()
-            .p_8()
+            .p(SPACE_8)
             .flex()
             .items_center()
             .justify_center()

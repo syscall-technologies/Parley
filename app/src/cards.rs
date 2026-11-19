@@ -1,6 +1,7 @@
 //! Cards in messages (Adaptive Cards, hero/thumbnail, connector cards), drawn natively from
 //! `teams_core::cards`. Only Action.OpenUrl works; actions that talk to the bot are disabled.
 
+use crate::theme::{SPACE_1, SPACE_2, SPACE_3};
 use std::cell::Cell;
 use std::sync::Arc;
 
@@ -29,10 +30,10 @@ pub fn render(msg: &str, cards: &[Card], images: &Arc<ImageCache>, cx: &App) -> 
     let r = Renderer { msg, images, n: Cell::new(0), cx };
     Some(
         div()
-            .pt_1()
+            .pt(SPACE_1)
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(SPACE_2)
             .children(cards.iter().map(|card| {
                 div()
                     .w_full()
@@ -92,14 +93,14 @@ impl Renderer<'_> {
             Element::ImageSet { images, size } => div()
                 .flex()
                 .flex_wrap()
-                .gap_2()
+                .gap(SPACE_2)
                 .children(images.iter().map(|i| self.image(i, Some(*size))))
                 .into_any_element(),
             Element::Container { items, style, url } => {
                 let bg = self.style_bg(*style);
                 let d = div()
                     .id(self.id("box"))
-                    .when_some(bg, |d, bg| d.p_2().rounded(px(4.)).bg(bg))
+                    .when_some(bg, |d, bg| d.p(SPACE_2).rounded(px(4.)).bg(bg))
                     .child(self.items(items));
                 self.link(d, url.clone())
             }
@@ -131,12 +132,12 @@ impl Renderer<'_> {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(SPACE_1)
                     .text_size(rems(0.875))
                     .children(facts.iter().map(|(title, value)| {
                         div()
                             .flex()
-                            .gap_3()
+                            .gap(SPACE_3)
                             .child(div().w(title_w).flex_none().font_weight(FontWeight::SEMIBOLD).child(title.clone()))
                             .child(div().flex_1().min_w(px(0.)).child(self.text_view(&Text { wrap: true, ..Default::default() }, cards::markdown(value))))
                     }))
@@ -214,12 +215,12 @@ impl Renderer<'_> {
         div()
             .flex()
             .flex_wrap()
-            .gap_2()
+            .gap(SPACE_2)
             .children(actions.iter().map(|a| {
                 let button = div()
                     .id(self.id("action"))
-                    .px_3()
-                    .py_1()
+                    .px(SPACE_3)
+                    .py(SPACE_1)
                     .rounded(px(4.))
                     .border_1()
                     .text_sm()
