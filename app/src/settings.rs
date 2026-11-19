@@ -28,11 +28,13 @@ pub struct Settings {
     /// Screen sharing caps; `Auto` is what Teams sends (1080p, up to 30 fps).
     pub share_resolution: ShareResolution,
     pub share_frame_rate: ShareFrameRate,
+    /// UI zoom in percent (`theme::Zoom`).
+    pub zoom: u16,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { show_hidden_chats: false, theme: ThemePref::default(), show_resource_bar: true, notifications: true, notify_mentions_only: false, message_layout: MessageLayout::default(), mic_device: None, speaker_device: None, camera_device: None, echo_cancellation: false, noise_suppression: false, share_resolution: ShareResolution::default(), share_frame_rate: ShareFrameRate::default() }
+        Self { show_hidden_chats: false, theme: ThemePref::default(), show_resource_bar: true, notifications: true, notify_mentions_only: false, message_layout: MessageLayout::default(), mic_device: None, speaker_device: None, camera_device: None, echo_cancellation: false, noise_suppression: false, share_resolution: ShareResolution::default(), share_frame_rate: ShareFrameRate::default(), zoom: 100 }
     }
 }
 

@@ -31,7 +31,7 @@ use teams_core::session::{Session, http_client};
 /// The app's name as macOS shows it (app identity, menu bar, tray).
 const APP_NAME: &str = "Parley";
 
-actions!(parley, [About, Quit, Hide, HideOthers, ShowAll]);
+actions!(parley, [About, Quit, Hide, HideOthers, ShowAll, ZoomIn, ZoomOut, ZoomReset]);
 
 fn main() {
     env_logger::init();
@@ -107,7 +107,18 @@ fn app_menu(cx: &mut App) {
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    cx.on_action(|_: &ZoomIn, cx| theme::Zoom::current(cx).step(true).apply(cx));
+    cx.on_action(|_: &ZoomOut, cx| theme::Zoom::current(cx).step(false).apply(cx));
+    cx.on_action(|_: &ZoomReset, cx| theme::Zoom::DEFAULT.apply(cx));
     cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("cmd-h", Hide, None), KeyBinding::new("alt-cmd-h", HideOthers, None)]);
+    // Cmd++ arrives as cmd-= on US layouts and as cmd-shift-= or cmd-+ on others (AZERTY).
+    cx.bind_keys([
+        KeyBinding::new("cmd-=", ZoomIn, None),
+        KeyBinding::new("cmd-shift-=", ZoomIn, None),
+        KeyBinding::new("cmd-+", ZoomIn, None),
+        KeyBinding::new("cmd--", ZoomOut, None),
+        KeyBinding::new("cmd-0", ZoomReset, None),
+    ]);
     cx.set_menus([Menu::new(APP_NAME).items([
         MenuItem::action(format!("About {APP_NAME}"), About),
         MenuItem::separator(),
@@ -116,6 +127,11 @@ fn app_menu(cx: &mut App) {
         MenuItem::action("Show All", ShowAll),
         MenuItem::separator(),
         MenuItem::action(format!("Quit {APP_NAME}"), Quit),
+    ]),
+    Menu::new("View").items([
+        MenuItem::action("Zoom In", ZoomIn),
+        MenuItem::action("Zoom Out", ZoomOut),
+        MenuItem::action("Actual Size", ZoomReset),
     ])]);
 }
 

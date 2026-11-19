@@ -1,6 +1,6 @@
 //! Teams look: brand purple accent and chat surfaces, light and dark.
 
-use gpui::{App, Hsla, Window, WindowAppearance, rgb};
+use gpui::{App, Global, Hsla, Window, WindowAppearance, px, rgb};
 use gpui_component::{Theme, ThemeMode};
 
 use crate::settings::ThemePref;
@@ -80,6 +80,7 @@ pub fn apply(pref: ThemePref, window: Option<&mut Window>, cx: &mut App) {
         ),
     };
     Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+    let zoom = Zoom::current(cx);
     Theme::update(cx, |theme| {
         let (brand, hover) = if dark { (BRAND_DARK, BRAND) } else { (BRAND, BRAND_HOVER) };
         theme.primary = color(brand);
@@ -87,6 +88,7 @@ pub fn apply(pref: ThemePref, window: Option<&mut Window>, cx: &mut App) {
         theme.link = color(brand);
         theme.link_hover = color(hover);
         theme.ring = color(brand);
+        set_font_sizes(theme, zoom);
         if dark {
             theme.sidebar = color(0x141414);
             theme.list_active = color(0x2d2d2d);
@@ -99,4 +101,58 @@ pub fn apply(pref: ThemePref, window: Option<&mut Window>, cx: &mut App) {
             theme.list_hover = color(0xfafafa);
         }
     });
+}
+
+/// UI zoom in percent (⌘= / ⌘- / ⌘0), like a browser's. It sets the theme's font size, which
+/// gpui-component's `Root` makes the window's rem size, so every rem-based length follows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Zoom(pub u16);
+
+impl Global for Zoom {}
+
+impl Zoom {
+    pub const DEFAULT: Self = Self(100);
+    const MIN: u16 = 80;
+    const MAX: u16 = 200;
+    const STEP: u16 = 10;
+
+    pub fn current(cx: &App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or(Self::DEFAULT)
+    }
+
+    /// One step in or out, kept within 80–200 % (a saved value off the grid snaps back onto it).
+    pub fn step(self, zoom_in: bool) -> Self {
+        let level = self.0.clamp(Self::MIN, Self::MAX);
+        Self(if zoom_in { (level + Self::STEP).min(Self::MAX) } else { level.saturating_sub(Self::STEP).max(Self::MIN) })
+    }
+
+    /// Makes `self` (clamped) the app's zoom and refreshes every window.
+    pub fn apply(self, cx: &mut App) {
+        let zoom = Self(self.0.clamp(Self::MIN, Self::MAX));
+        cx.set_global(zoom);
+        Theme::update(cx, |theme| set_font_sizes(theme, zoom));
+    }
+}
+
+/// gpui-component's defaults (16 px text, 13 px code), scaled by `zoom`.
+fn set_font_sizes(theme: &mut Theme, zoom: Zoom) {
+    let f = zoom.0 as f32 / 100.;
+    theme.font_size = px(16. * f);
+    theme.mono_font_size = px(13. * f);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Zoom;
+
+    #[test]
+    fn zoom_steps_and_clamps() {
+        assert_eq!(Zoom::DEFAULT.step(true), Zoom(110));
+        assert_eq!(Zoom::DEFAULT.step(false), Zoom(90));
+        assert_eq!(Zoom(80).step(false), Zoom(80));
+        assert_eq!(Zoom(200).step(true), Zoom(200));
+        // Out-of-range saved values come back in range first.
+        assert_eq!(Zoom(500).step(false), Zoom(190));
+        assert_eq!(Zoom(0).step(true), Zoom(90));
+    }
 }

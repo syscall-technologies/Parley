@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use gpui::{AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, div, img, prelude::FluentBuilder, px, relative};
+use gpui::{AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, Rems, SharedString, StatefulInteractiveElement, Styled, div, img, prelude::FluentBuilder, px, relative, rems};
 use gpui_component::ActiveTheme;
 use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::tooltip::Tooltip;
@@ -132,7 +132,7 @@ impl Renderer<'_> {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .text_size(px(14.))
+                    .text_size(rems(0.875))
                     .children(facts.iter().map(|(title, value)| {
                         div()
                             .flex()
@@ -299,13 +299,13 @@ fn column_width(d: gpui::Stateful<gpui::Div>, c: &Column) -> gpui::Stateful<gpui
 }
 
 /// Teams' host config font sizes.
-fn font_size(size: Size) -> Pixels {
-    px(match size {
-        Size::Small => 12.,
-        Size::Default => 14.,
-        Size::Medium => 16.,
-        Size::Large => 18.,
-        Size::ExtraLarge => 24.,
+fn font_size(size: Size) -> Rems {
+    rems(match size {
+        Size::Small => 0.75,
+        Size::Default => 0.875,
+        Size::Medium => 1.,
+        Size::Large => 1.125,
+        Size::ExtraLarge => 1.5,
     })
 }
 
