@@ -62,6 +62,10 @@ const ZOOM_LIMITS: (f32, f32) = (0.25, 4.);
 /// Asks the shell to open the 1:1 chat with someone (from a profile card).
 pub struct OpenChatWith(pub String);
 
+/// A Teams deep link (`/l/message`, `/l/chat`, ...) was clicked: the shell opens it in-app
+/// when it knows the conversation, else in the browser.
+pub struct OpenLink(pub String);
+
 /// The message to jump to wasn't found in the history (the view stays at the newest messages).
 pub struct JumpMissed;
 
@@ -218,6 +222,7 @@ pub struct ConversationView {
 
 impl EventEmitter<OpenChatWith> for ConversationView {}
 impl EventEmitter<JumpMissed> for ConversationView {}
+impl EventEmitter<OpenLink> for ConversationView {}
 impl EventEmitter<JoinMeeting> for ConversationView {}
 
 impl ConversationView {
@@ -917,13 +922,16 @@ impl ConversationView {
                         .selectable(true)
                         .image_source(move |uri| images.resolve(uri))
                         .on_link_click(move |url, _, window, cx| {
-                            // An inline image opens the viewer, a Teams meeting link the pre-join screen, anything else the browser.
+                            // An inline image opens the viewer, a Teams meeting link the pre-join screen, other
+                            // Teams deep links the shell (in-app when it can), anything else the browser.
                             if let Some(src) = url.strip_prefix("image:") {
                                 let full = src.strip_suffix("/views/imgo").map_or(src.to_string(), |o| format!("{o}/views/imgpsh_fullsize"));
                                 view.update(cx, |v, cx| v.open_image(msg.clone(), full, window, cx)).ok();
                             } else if let Some(meeting) = teams_core::calling::meeting_from_join_url(url, &tenant) {
                                 let source = "meeting link in a message".to_string();
                                 view.update(cx, |_, cx| cx.emit(JoinMeeting { meeting, title: "Teams meeting".into(), source })).ok();
+                            } else if crate::links::target(url).is_some() {
+                                view.update(cx, |_, cx| cx.emit(OpenLink(url.to_string()))).ok();
                             } else if richtext::is_safe_link(url) {
                                 cx.open_url(url);
                             }

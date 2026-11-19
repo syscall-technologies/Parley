@@ -34,7 +34,7 @@ use crate::calendar::{CalendarView, JoinMeeting, OpenConversation};
 use crate::call::{CallClosed, CallMinimized, CallView};
 use crate::calls::CallsView;
 use crate::chat_list::{self, Filter, Item, RowKind, Section};
-use crate::conversation::{ConversationView, JumpMissed, OpenChatWith, format_time};
+use crate::conversation::{ConversationView, JumpMissed, OpenChatWith, OpenLink, format_time};
 use crate::platform;
 use crate::prejoin::{JoinNow, JoinOptions, PreJoinCancelled, PreJoinSettings, PreJoinView};
 use crate::settings::{MessageLayout, Settings, ShareFrameRate, ShareResolution, ThemePref};
@@ -658,7 +658,8 @@ impl Shell {
             .detach();
         }
         // Dev aid for screenshots/tests: open the n-th chat, a conversation id, `tab:<name>`,
-        // `jump:<query>` (first message hit), `suggest:<query>` (results + dropdown) or `activity:<n>`.
+        // `jump:<query>` (first message hit), `suggest:<query>` (results + dropdown), `activity:<n>`
+        // or `link:<Teams deep link>` (as if clicked in a message).
         if let Ok(target) = std::env::var("PARLEY_DEBUG_OPEN") {
             let tab = match target.as_str() {
                 "tab:activity" => Some(Tab::Activity),
@@ -760,6 +761,8 @@ impl Shell {
             } else if let Some(q) = target.strip_prefix("jump:") {
                 self.debug_jump = true;
                 self.run_search(q.to_string(), cx);
+            } else if let Some(url) = target.strip_prefix("link:") {
+                self.open_link(url, cx);
             } else if let Some(n) = target.strip_prefix("activity:") {
                 // Opens the n-th cached Activity item's source without marking it read.
                 self.tab = Tab::Activity;
@@ -922,19 +925,43 @@ impl Shell {
     /// Opens an Activity item's chat or channel at its message.
     fn open_activity_source(&mut self, a: &Activity, cx: &mut Context<Self>) {
         let Some(thread) = a.thread_id.clone() else { return };
-        let title = self
+        let fallback = a.location.clone().unwrap_or_else(|| a.actor.clone());
+        let title = self.thread_title(&thread).unwrap_or_else(|| fallback.into());
+        self.open(thread.clone(), title, cx);
+        if let Some(id) = a.message_id.clone() {
+            self.jump_to(&thread, id, None, cx);
+        }
+    }
+
+    /// A chat's title or "Team › Channel"; `None` for a conversation we don't have.
+    fn thread_title(&self, thread: &str) -> Option<SharedString> {
+        self
             .chats
             .iter()
             .find(|r| r.id == thread)
             .map(|r| r.title.clone())
             .or_else(|| {
                 let data = self.data.as_ref()?;
-                data.sidebar.channel(&thread).map(|(t, c)| SharedString::from(format!("{} › {}", t.display_name, c.display_name)))
+                data.sidebar.channel(thread).map(|(t, c)| SharedString::from(format!("{} › {}", t.display_name, c.display_name)))
             })
-            .unwrap_or_else(|| a.location.clone().unwrap_or_else(|| a.actor.clone()).into());
-        self.open(thread.clone(), title, cx);
-        if let Some(id) = a.message_id.clone() {
-            self.jump_to(&thread, id, None, cx);
+    }
+
+    /// A Teams deep link from a message: its chat or channel (at the message) in-app; the browser
+    /// for one we don't have.
+    fn open_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        let target = crate::links::target(url);
+        let title = target.as_ref().and_then(|t| self.thread_title(&t.conv));
+        let (Some(target), Some(title)) = (target, title) else {
+            if teams_core::richtext::is_safe_link(url) {
+                cx.open_url(url);
+            }
+            return;
+        };
+        self.search = None;
+        self.tab = Tab::Chat;
+        self.open(target.conv.clone(), title, cx);
+        if let Some(id) = target.message {
+            self.jump_to(&target.conv, id, None, cx);
         }
     }
 
@@ -2433,6 +2460,7 @@ impl Shell {
         });
         cx.subscribe(&view, |shell, _, event: &OpenChatWith, cx| shell.open_chat_with(&event.0, cx)).detach();
         cx.subscribe(&view, |shell, _, e: &JoinMeeting, cx| shell.join_meeting(e.meeting.clone(), e.title.clone(), &e.source, true, cx)).detach();
+        cx.subscribe(&view, |shell, _, e: &OpenLink, cx| shell.open_link(&e.0, cx)).detach();
         cx.subscribe(&view, |shell, _, _: &JumpMissed, cx| {
             shell.notify_info("Couldn't find that message in the history; showing the latest messages.", cx)
         })
