@@ -123,6 +123,16 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-19: chat management (mute, hide, pin, rename, people)
+- **Row menu** (chats): Pin / Unpin (the Favorites folder, already the first section), Move to <custom section>, Mute / Unmute, Mark as read/unread, Hide / Unhide, Copy link. Channels get Pin / Unpin too.
+- **Header** (`app/src/chat_manage.rs`, a small entity the conversation view draws): a pencil after a group chat's title (inline rename box, Enter saves, focus loss cancels), the member count button (Teams' people icon + number), and "…" with the same menu as the row. The count opens a People panel: members (you marked "(You)"), a remove ✕ on the others (asks first), Add people (Substrate people search, click to add), Leave (asks first; the conversation closes).
+- **Muted chats** keep their unread state but show it quietly (no tint, bold or dot) and have a bell-off icon; they already didn't notify or count in the badge.
+- **Hidden chats** (Hide) leave the Chats list until a newer message arrives; "Show hidden chats" in Settings shows them, with Unhide in the menu.
+- Verified live (per-user, restored): hide/unhide on `48:notes` and on an old quiet group chat (`unpinnedTime` set, CSA `hiddenTime` appears; after unhide the property and CSA fields are gone, exactly as before). Mute, pin, mark unread were verified earlier (M7).
+- **Not verified live** (others would see them, and the requests are not in the HARs): rename (`threads/{id}/properties?name=topic`), add/remove member and leave (`threads/{id}/members/{mri}`). Built from the skypeweb API shape; see `docs/protocol.md`. Teams' "Include chat history" choice when adding people is not offered (we send no `shareHistoryTime`).
+- Screenshots (private instance): `target/tmp/shots-chatmgmt/` (header, people panel light/dark, row menu dark, rename box).
+- Tests: `csa::tests::hidden_until_the_next_message`.
+
 ## 2026-11-19: message text no longer lost, spacing like Teams, "Edited" in the header, video tiles
 
 - Boss: "the messages are not spaced correctly on parley compared to teams it does not make reading easy." Group chat, Tristan 12:19: the second paragraph ("**TL;DR** … `/tmp` …") drew as an empty grey bar, the two bullets below it were all bold, gaps were uneven and "Edited" floated between paragraphs and reactions.

@@ -46,6 +46,17 @@ pub struct Backend {
     active_call: Arc<Mutex<Option<mpsc::UnboundedSender<CallCmd>>>>,
 }
 
+/// A change to one chat, from its list row or header (`Backend::manage_chat`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChatOp {
+    Mute(bool),
+    Hide(bool),
+    /// New group chat name.
+    Rename(String),
+    /// Adds (`true`) or removes a member (MRI); removing ourselves leaves the chat.
+    Member(String, bool),
+}
+
 /// A change to the chat list sections (CSA conversation folders).
 #[derive(Clone, Debug, PartialEq)]
 pub enum FolderOp {
@@ -474,7 +485,7 @@ impl Backend {
         &self,
         conv: String,
         section: Option<(Option<String>, Option<String>)>,
-        mute: Option<bool>,
+        op: Option<ChatOp>,
         folders: Option<teams_core::csa::ConversationFolders>,
     ) -> JoinHandle<Result<SidebarData>> {
         let (session, store) = (self.session.clone(), self.store.clone());
@@ -482,9 +493,14 @@ impl Backend {
             if let (Some((from, to)), Some(folders)) = (section, folders.as_ref()) {
                 teams_core::csa::move_item(&session, folders, &conv, from.as_deref(), to.as_deref()).await.map_err(|e| e.to_string())?;
             }
-            if let Some(mute) = mute {
-                chat::set_muted(&session, &conv, mute).await.map_err(|e| e.to_string())?;
-            }
+            let done = match &op {
+                Some(ChatOp::Mute(mute)) => chat::set_muted(&session, &conv, *mute).await,
+                Some(ChatOp::Hide(hide)) => chat::set_hidden(&session, &conv, *hide).await,
+                Some(ChatOp::Rename(topic)) => chat::set_topic(&session, &conv, topic).await,
+                Some(ChatOp::Member(mri, add)) => chat::set_member(&session, &conv, mri, *add).await,
+                None => Ok(()),
+            };
+            done.map_err(|e| e.to_string())?;
             let sidebar = sync::sync_sidebar(&session, &store).await.map_err(|e| e.to_string())?;
             Ok(with_names(&store.lock().unwrap(), sidebar))
         })

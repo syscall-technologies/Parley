@@ -178,6 +178,8 @@ pub struct ConversationView {
     avatar: Option<Rc<dyn Fn(&Window) -> AnyElement>>,
     /// Meeting chats: the header's Join.
     join: Option<MeetingJoin>,
+    /// Header chat management (rename, people, "…"), set by the shell.
+    manage: Option<Entity<crate::chat_manage::ChatManage>>,
     /// The pointer is over that Join (gpui's hover state, for `call::join_activation`). Kept here
     /// because gpui only reports hover changes: state made in `render` would reset on every frame.
     join_hovered: bool,
@@ -265,6 +267,7 @@ impl ConversationView {
             subtitle: None,
             avatar: None,
             join: None,
+            manage: None,
             join_hovered: false,
             last_read: None,
             window_active,
@@ -411,6 +414,21 @@ impl ConversationView {
 
     pub fn set_join(&mut self, join: Option<MeetingJoin>) {
         self.join = join;
+    }
+
+    pub fn set_manage(&mut self, manage: Entity<crate::chat_manage::ChatManage>) {
+        self.manage = Some(manage);
+    }
+
+    pub fn manage(&self) -> Option<Entity<crate::chat_manage::ChatManage>> {
+        self.manage.clone()
+    }
+
+    pub fn set_title(&mut self, title: SharedString, cx: &mut Context<Self>) {
+        if self.title != title {
+            self.title = title;
+            cx.notify();
+        }
     }
 
     pub fn set_avatar(&mut self, avatar: Option<Rc<dyn Fn(&Window) -> AnyElement>>) {
@@ -2080,6 +2098,13 @@ impl Render for ConversationView {
             self.list.reset(self.rows.len());
         }
         let profile_card = self.render_profile_card(cx);
+        let manage = self.manage.clone();
+        let title = match &manage {
+            Some(m) => m.update(cx, |m, cx| m.render_title(self.title.clone(), cx)),
+            None => div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()).into_any_element(),
+        };
+        let manage_buttons = manage.as_ref().map(|m| m.update(cx, |m, cx| m.render_buttons(cx)));
+        let people = manage.as_ref().and_then(|m| m.update(cx, |m, cx| m.render_panel(cx)));
         let theme = cx.theme();
         let header = div()
             .h(rems(3.5))
@@ -2092,7 +2117,7 @@ impl Render for ConversationView {
             .border_color(theme.border)
             .bg(theme.background)
             .children(self.avatar.as_ref().map(|a| a(window)))
-            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
+            .child(title)
             .children(self.subtitle.clone().map(|s| div().flex_none().text_xs().text_color(theme.muted_foreground).child(s)))
             .children(self.typing.as_ref().map(|(t, _)| {
                 div().text_xs().italic().text_color(theme.muted_foreground).child(t.clone())
@@ -2132,7 +2157,8 @@ impl Render for ConversationView {
                     }
                 };
                 div().ml_auto().flex_none().flex().items_center().gap_1().child(button).children(browser)
-            }));
+            }))
+            .children(manage_buttons.map(|b| div().when(self.join.is_none(), |d| d.ml_auto()).child(b)));
         let error = self.error.clone().map(|e| div().px_6().py_1().text_xs().text_color(theme.danger).child(e));
         let notice = self.notice.clone().map(|n| div().px_6().py_1().text_xs().text_color(theme.muted_foreground).child(n));
         let seeking = self.jump.as_ref().filter(|j| j.pages > 0).map(|_| {
@@ -2151,6 +2177,7 @@ impl Render for ConversationView {
             .child(list(self.list.clone(), cx.processor(Self::render_row)).flex_1().pb_4())
             .child(composer)
             .children(profile_card)
+            .children(people)
             .children(self.render_viewer(cx))
     }
 }

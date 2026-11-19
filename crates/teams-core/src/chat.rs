@@ -518,6 +518,47 @@ pub async fn set_muted(session: &Session, conversation_id: &str, muted: bool) ->
     put_property(session, conversation_id, "alerts", (if muted { "false" } else { "true" }).into()).await
 }
 
+/// Hides a chat from the list until its next message (`unpinnedTime` = now), or shows it again
+/// (the property removed). CSA reports it back as `unpinnedTime` / `hiddenTime`.
+pub async fn set_hidden(session: &Session, conversation_id: &str, hidden: bool) -> Result<()> {
+    if hidden {
+        return put_property(session, conversation_id, "unpinnedTime", now_ms().into()).await;
+    }
+    let (base, token) = chat_base(session).await?;
+    let resp = session
+        .http()
+        .delete(format!("{base}/v1/users/ME/conversations/{}/properties?name=unpinnedTime", encode(conversation_id)))
+        .header("Authentication", format!("skypetoken={token}"))
+        .header("behavioroverride", "redirectAs404")
+        .json(&serde_json::json!({"unpinnedTime": ""}))
+        .send()
+        .await?;
+    check(resp, "chatsvc property").await
+}
+
+/// Renames a group chat (thread `topic`; everyone sees it). Not verified live.
+pub async fn set_topic(session: &Session, thread_id: &str, topic: &str) -> Result<()> {
+    let (base, token) = chat_base(session).await?;
+    let resp = session
+        .http()
+        .put(format!("{base}/v1/threads/{}/properties?name=topic", encode(thread_id)))
+        .header("Authentication", format!("skypetoken={token}"))
+        .json(&serde_json::json!({ "topic": topic }))
+        .send()
+        .await?;
+    check(resp, "chatsvc set topic").await
+}
+
+/// Adds (`add`) or removes a member of a group chat; removing ourselves leaves the chat.
+/// Everyone sees it. Not verified live.
+pub async fn set_member(session: &Session, thread_id: &str, mri: &str, add: bool) -> Result<()> {
+    let (base, token) = chat_base(session).await?;
+    let url = format!("{base}/v1/threads/{}/members/{}", encode(thread_id), encode(mri));
+    let req = if add { session.http().put(url).json(&serde_json::json!({"role": "User"})) } else { session.http().delete(url) };
+    let resp = req.header("Authentication", format!("skypetoken={token}")).send().await?;
+    check(resp, "chatsvc thread member").await
+}
+
 /// Marks a chat unread from `message` on (Teams' "Mark as unread").
 pub async fn mark_unread(session: &Session, conversation_id: &str, message: &Message) -> Result<()> {
     let client_id = message.client_message_id.clone().unwrap_or_else(|| message.id.clone());
