@@ -41,7 +41,7 @@ use crate::forward::{ForwardClosed, ForwardDialog, Forwarded};
 use crate::saved::{OpenSaved, SavedView};
 use crate::platform;
 use crate::prejoin::{JoinNow, JoinOptions, PreJoinCancelled, PreJoinSettings, PreJoinView};
-use crate::settings::{MessageLayout, Settings, ShareFrameRate, ShareResolution, ThemePref};
+use crate::settings::{Accent, Backdrop, MessageLayout, Settings, ShareFrameRate, ShareResolution, ThemePref};
 use crate::theme::{self, Zoom};
 use crate::stats::StatsView;
 use crate::team_pages::{CloseInfo, FilesView, InfoPanel, InfoSubject, JoinTeamsPage, TeamJoined};
@@ -593,7 +593,7 @@ impl Shell {
         // `PARLEY_DEBUG_ZOOM=<percent>` overrides the saved zoom (screenshots).
         let zoom = std::env::var("PARLEY_DEBUG_ZOOM").ok().and_then(|z| z.parse().ok()).unwrap_or(self.settings.zoom);
         Zoom(zoom).apply(cx);
-        theme::apply(self.settings.theme, None, cx);
+        self.apply_look(cx);
         self.settings.message_layout.apply(cx);
         if !self.settings.show_resource_bar {
             self.stats = None;
@@ -1831,6 +1831,16 @@ impl Shell {
         cx.notify();
     }
 
+    /// The accent and backdrop globals from the settings, then the theme, in every window.
+    /// `PARLEY_DEBUG_BACKDROP=plain|tinted|gradient` overrides the saved backdrop (screenshots).
+    fn apply_look(&self, cx: &mut Context<Self>) {
+        let backdrop = std::env::var("PARLEY_DEBUG_BACKDROP").ok().and_then(|n| Backdrop::ALL.into_iter().find(|b| format!("{b:?}").eq_ignore_ascii_case(&n)));
+        cx.set_global(self.settings.accent);
+        cx.set_global(backdrop.unwrap_or(self.settings.backdrop));
+        theme::apply(self.settings.theme, None, cx);
+        cx.refresh_windows();
+    }
+
     fn set_theme(&mut self, pref: ThemePref, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.theme = pref;
         if let Some(backend) = self.backend() {
@@ -1864,10 +1874,10 @@ impl Shell {
                 .gap(SPACE_4)
                 .border_b_1()
                 .border_color(theme.border)
-                .child(div().flex().flex_col().child(div().text_sm().child(label)).child(
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_sm().child(label)).child(
                     div().text_xs().text_color(theme.muted_foreground).child(help),
                 ))
-                .child(control)
+                .child(div().flex_none().child(control))
         };
         div()
             .id("settings")
@@ -1878,6 +1888,128 @@ impl Shell {
             .pb(SPACE_8)
             .flex()
             .flex_col()
+            .child(section("Appearance"))
+            .child(setting(
+                "Show resource usage bar",
+                "CPU and memory used by this app, at the bottom of the window.",
+                Switch::new("show-resources")
+                    .checked(self.settings.show_resource_bar)
+                    .on_change(cx.listener(|shell, checked: &bool, _, cx| shell.set_show_resource_bar(*checked, cx)))
+                    .into_any_element(),
+                theme,
+            ))
+            .child(setting(
+                "Theme",
+                "System follows macOS light/dark mode.",
+                div()
+                    .flex()
+                    .gap(SPACE_1)
+                    .children([ThemePref::System, ThemePref::Light, ThemePref::Dark].into_iter().map(|pref| {
+                        let active = self.settings.theme == pref;
+                        div()
+                            .id(SharedString::from(format!("theme-{pref:?}")))
+                            .px(SPACE_3)
+                            .py(SPACE_1)
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(if active { theme.primary } else { theme.border })
+                            .text_sm()
+                            .cursor_pointer()
+                            .when(active, |d| d.text_color(theme.primary))
+                            .child(format!("{pref:?}"))
+                            .on_click(cx.listener(move |shell, _, window, cx| shell.set_theme(pref, window, cx)))
+                    }))
+                    .into_any_element(),
+                theme,
+            ))
+            .child(setting(
+                "Accent colour",
+                self.settings.accent.label(),
+                {
+                    // System Settings' row of colour dots; the picked one has a dot in its middle.
+                    let dark = theme.is_dark();
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(SPACE_2)
+                        .children(Accent::ALL.into_iter().map(|accent| {
+                            let picked = self.settings.accent == accent;
+                            div()
+                                .id(SharedString::from(format!("accent-{accent:?}")))
+                                .size(SPACE_5)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(theme::swatch(accent, dark))
+                                .border_1()
+                                .border_color(gpui::black().opacity(0.12))
+                                .cursor_pointer()
+                                .when(picked, |d| d.child(div().size(SPACE_2).rounded_full().bg(gpui::white())))
+                                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(accent.label()).build(window, cx))
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    shell.update_settings(cx, |s| s.accent = accent);
+                                    shell.apply_look(cx);
+                                }))
+                        }))
+                        .into_any_element()
+                },
+                theme,
+            ))
+            .child(setting(
+                "Background",
+                "A wash of the accent on the sidebar and toolbar.",
+                div()
+                    .flex()
+                    .gap(SPACE_1)
+                    .children(Backdrop::ALL.into_iter().map(|backdrop| {
+                        let active = self.settings.backdrop == backdrop;
+                        div()
+                            .id(SharedString::from(format!("backdrop-{backdrop:?}")))
+                            .px(SPACE_3)
+                            .py(SPACE_1)
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(if active { theme.primary } else { theme.border })
+                            .text_sm()
+                            .cursor_pointer()
+                            .when(active, |d| d.text_color(theme.primary))
+                            .child(format!("{backdrop:?}"))
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                shell.update_settings(cx, |s| s.backdrop = backdrop);
+                                shell.apply_look(cx);
+                            }))
+                    }))
+                    .into_any_element(),
+                theme,
+            ))
+            .child(setting(
+                "Message layout",
+                "Teams lines up every message on the left; Bubbles puts yours on the right.",
+                div()
+                    .flex()
+                    .gap(SPACE_1)
+                    .children([(MessageLayout::Teams, "Teams"), (MessageLayout::Bubbles, "Bubbles")].into_iter().map(|(layout, label)| {
+                        let active = self.settings.message_layout == layout;
+                        div()
+                            .id(SharedString::from(format!("layout-{label}")))
+                            .px(SPACE_3)
+                            .py(SPACE_1)
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(if active { theme.primary } else { theme.border })
+                            .text_sm()
+                            .cursor_pointer()
+                            .when(active, |d| d.text_color(theme.primary))
+                            .child(label)
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                shell.update_settings(cx, |s| s.message_layout = layout);
+                                layout.apply(cx);
+                            }))
+                    }))
+                    .into_any_element(),
+                theme,
+            ))
             .child(section("Chat list"))
             .child(setting(
                 "Show hidden chats",
@@ -2015,67 +2147,6 @@ impl Shell {
                     ))
                     .children(self.settings.share_beyond_teams().then(|| div().py(SPACE_2).text_xs().text_color(theme.danger).child(SHARE_BEYOND_TEAMS_HINT)))
             })
-            .child(section("Appearance"))
-            .child(setting(
-                "Show resource usage bar",
-                "CPU and memory used by this app, at the bottom of the window.",
-                Switch::new("show-resources")
-                    .checked(self.settings.show_resource_bar)
-                    .on_change(cx.listener(|shell, checked: &bool, _, cx| shell.set_show_resource_bar(*checked, cx)))
-                    .into_any_element(),
-                theme,
-            ))
-            .child(setting(
-                "Theme",
-                "System follows macOS light/dark mode.",
-                div()
-                    .flex()
-                    .gap(SPACE_1)
-                    .children([ThemePref::System, ThemePref::Light, ThemePref::Dark].into_iter().map(|pref| {
-                        let active = self.settings.theme == pref;
-                        div()
-                            .id(SharedString::from(format!("theme-{pref:?}")))
-                            .px(SPACE_3)
-                            .py(SPACE_1)
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(if active { theme.primary } else { theme.border })
-                            .text_sm()
-                            .cursor_pointer()
-                            .when(active, |d| d.text_color(theme.primary))
-                            .child(format!("{pref:?}"))
-                            .on_click(cx.listener(move |shell, _, window, cx| shell.set_theme(pref, window, cx)))
-                    }))
-                    .into_any_element(),
-                theme,
-            ))
-            .child(setting(
-                "Message layout",
-                "Teams lines up every message on the left; Bubbles puts yours on the right.",
-                div()
-                    .flex()
-                    .gap(SPACE_1)
-                    .children([(MessageLayout::Teams, "Teams"), (MessageLayout::Bubbles, "Bubbles")].into_iter().map(|(layout, label)| {
-                        let active = self.settings.message_layout == layout;
-                        div()
-                            .id(SharedString::from(format!("layout-{label}")))
-                            .px(SPACE_3)
-                            .py(SPACE_1)
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(if active { theme.primary } else { theme.border })
-                            .text_sm()
-                            .cursor_pointer()
-                            .when(active, |d| d.text_color(theme.primary))
-                            .child(label)
-                            .on_click(cx.listener(move |shell, _, _, cx| {
-                                shell.update_settings(cx, |s| s.message_layout = layout);
-                                layout.apply(cx);
-                            }))
-                    }))
-                    .into_any_element(),
-                theme,
-            ))
     }
 
     /// Error in the status bar: stays until closed, can be copied, and is logged.
@@ -3305,7 +3376,7 @@ impl Shell {
         let is_selected = selected == Some(channel.id.as_str());
         let unread = self.chats.iter().any(|r| r.id == channel.id && r.unread);
         let palette = theme::palette(cx);
-        let secondary = if is_selected { palette.on_selection.opacity(0.85) } else { theme.muted_foreground };
+        let secondary = if is_selected { palette.on_selection } else { theme.muted_foreground };
         let row = div()
             .id(SharedString::from(format!("channel-{}", channel.id)))
             .h(SPACE_8)
@@ -3343,7 +3414,7 @@ impl Shell {
         let loud = row.unread && !row.muted;
         let palette = theme::palette(cx);
         // Mail's selection: an accent fill, its text white.
-        let (fg, secondary) = if is_selected { (palette.on_selection, palette.on_selection.opacity(0.85)) } else { (theme.foreground, theme.muted_foreground) };
+        let (fg, secondary) = if is_selected { (palette.on_selection, palette.on_selection) } else { (theme.foreground, theme.muted_foreground) };
         let presence = row.partner.as_ref().and_then(|p| self.presence.get(p)).map(|(a, activity)| (*a, activity.as_str()));
         let item = div()
             .id(ix)
@@ -3862,7 +3933,7 @@ impl Render for Shell {
                     .items_center()
                     .border_b_1()
                     .border_color(theme.border)
-                    .bg(theme.background)
+                    .bg(theme::palette(cx).toolbar)
                     .child(self.list_toolbar(cx))
                     .child(drag_area().flex_1().h_full())
                     .children(top_search.map(|input| self.render_top_bar(input, cx).into_any_element()));

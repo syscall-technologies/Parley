@@ -30,11 +30,15 @@ pub struct Settings {
     pub share_frame_rate: ShareFrameRate,
     /// UI zoom in percent (`theme::Zoom`).
     pub zoom: u16,
+    /// The accent colour (`System` follows macOS).
+    pub accent: Accent,
+    /// The window chrome's backdrop: plain, tinted or a gradient of the accent.
+    pub backdrop: Backdrop,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { show_hidden_chats: false, theme: ThemePref::default(), show_resource_bar: true, notifications: true, notify_mentions_only: false, message_layout: MessageLayout::default(), mic_device: None, speaker_device: None, camera_device: None, echo_cancellation: false, noise_suppression: false, share_resolution: ShareResolution::default(), share_frame_rate: ShareFrameRate::default(), zoom: 100 }
+        Self { show_hidden_chats: false, theme: ThemePref::default(), show_resource_bar: true, notifications: true, notify_mentions_only: false, message_layout: MessageLayout::default(), mic_device: None, speaker_device: None, camera_device: None, echo_cancellation: false, noise_suppression: false, share_resolution: ShareResolution::default(), share_frame_rate: ShareFrameRate::default(), zoom: 100, accent: Accent::default(), backdrop: Backdrop::default() }
     }
 }
 
@@ -122,10 +126,65 @@ pub enum ThemePref {
     Dark,
 }
 
+/// The accent colour, as in System Settings › Appearance (a global: `theme::apply` reads it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum Accent {
+    /// macOS's accent; Parley indigo when the Mac is on "Multicolor".
+    #[default]
+    System,
+    Indigo,
+    Blue,
+    Purple,
+    Pink,
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Graphite,
+}
+
+impl gpui::Global for Accent {}
+
+impl Accent {
+    pub const ALL: [Self; 10] = [Self::System, Self::Indigo, Self::Blue, Self::Purple, Self::Pink, Self::Red, Self::Orange, Self::Yellow, Self::Green, Self::Graphite];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Indigo => "Parley indigo",
+            Self::Blue => "Blue",
+            Self::Purple => "Purple",
+            Self::Pink => "Pink",
+            Self::Red => "Red",
+            Self::Orange => "Orange",
+            Self::Yellow => "Yellow",
+            Self::Green => "Green",
+            Self::Graphite => "Graphite",
+        }
+    }
+}
+
+/// The window chrome's backdrop (sidebar, toolbar, list pane); content stays neutral. A global.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum Backdrop {
+    #[default]
+    Plain,
+    /// A faint wash of the accent over the chrome.
+    Tinted,
+    /// A soft accent gradient down the sidebar and across the toolbar.
+    Gradient,
+}
+
+impl gpui::Global for Backdrop {}
+
+impl Backdrop {
+    pub const ALL: [Self; 3] = [Self::Plain, Self::Tinted, Self::Gradient];
+}
+
 /// How chat messages are laid out (channel threads are always cards).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub enum MessageLayout {
-    /// Like Teams: everyone left-aligned, no bubbles, ours marked by an accent bar.
+    /// Like Teams: everyone left-aligned, no bubbles.
     Teams,
     /// Ours right-aligned, everyone in bubbles (Messages); the Mac look's default.
     #[default]
