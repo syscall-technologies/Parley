@@ -124,6 +124,21 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-23: memory fix: images are drawn downscaled (286 MB steady, 732 MB peak before)
+- **Cause:** gpui decodes every image it draws at full resolution and keeps it in its asset cache (and the GPU atlas) for the life of the app; our `ImageCache` LRU drops only the encoded bytes. A 12 MP photo or a Retina screenshot costs ~45-50 MB of RAM plus as much of GPU memory, even shown in a 670 pt bubble or as a 64 pt composer thumbnail. Boss's run (PID 19513, `heap -s`): 5 live blocks of exactly 42,106,880 bytes (a ~4096×2570 screenshot decoded as RGBA), 202 MB of the 286 MB footprint. The upload path was checked too: a 40 MB file adds 40-50 MB only while it uploads, then it is freed.
+- **Not one commit:** inline images have been decoded full size since 2026-11-02. The 90-130 MB measured on 2026-11-05 had no big images on screen. composer2 and attach (2026-11-23) added drag and drop and the paperclip, which made big photos and screenshots common in the composer and in sent messages, so no bisect was run.
+- **Fix:** `ImageCache::resolve` (message images, attachment thumbnails, GIF picker) now downscales anything over `SHOWN_MAX_PX` = 1600 px before gpui sees it, and animated GIFs are left as they are. The image viewer uses the new `resolve_full`, so it keeps full resolution for zoom. Composer thumbnails go through the new `backend::thumbnail` (256 px), and the original bytes are still what gets uploaded. Unit test `thumbnails_are_small_and_keep_small_or_broken_images`.
+- **Measured** (release, private instance, `PARLEY_DEBUG_SEND_DRY=1`, `footprint` every 3-5 s; files in `target/tmp/memfix/`):
+
+| Scenario | Before (cd841f6) peak / end | After peak / end |
+|---|---|---|
+| Idle, no chat open, 3 min | n/a (parser bug) / 93 MB | not re-run |
+| Chat with the most images (124 small), 2.5 min | 164 / 131 MB | not re-run (no image over 1600 px) |
+| Notes (with a Retina screenshot) + drop 40 MB file + drop 12 MP photo, 2 min | 279 / 232 MB (Malloc Large 47 MB, IOAccelerator 60 MB) | 185 / 157 MB (no Malloc Large, IOAccelerator 10 MB) |
+| Boss's session (attach + browsing) | 732 / 286 MB (5 × 42 MB Malloc Large) | not reproducible privately; expected ~120 MB (5 × ≤6.4 MB) |
+
+- **Left:** gpui's asset cache still never evicts, so each distinct image viewed stays decoded (now ≤10 MB each). The image viewer still decodes at full size. A real fix needs `remove_asset`/`drop_image` when our LRU evicts, which is a design change. The peak during a whole-file upload (file size × ~2 for a moment) is unchanged.
+
 ## 2026-11-23: one-click Attach button and real file attachments
 
 - **Paperclip** in the composer's field, before emoji (same ghost `toolbar_button` size and hover). One click opens the macOS open panel directly (`prompt_for_paths`, several files allowed); tooltip "Attach files (⌥⌘O)"; ⌥⌘O does the same while focus is in the composer (`composer::AttachFiles`, key context `Composer`). Parley has one composer for posts, chats and thread replies, so replies get it too.

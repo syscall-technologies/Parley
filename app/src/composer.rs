@@ -275,7 +275,9 @@ impl Composer {
     fn attach_image(&mut self, image: Arc<Image>) -> bool {
         let bytes = image.bytes().to_vec();
         let Ok(size) = imagesize::blob_size(&bytes) else { return false };
-        self.images.push((PastedImage { bytes, width: size.width as u32, height: size.height as u32 }, image));
+        // The original is uploaded; only a small copy is drawn (gpui keeps drawn images decoded).
+        let thumb = crate::backend::thumbnail(image, THUMB_MAX_PX);
+        self.images.push((PastedImage { bytes, width: size.width as u32, height: size.height as u32 }, thumb));
         true
     }
 
@@ -741,6 +743,9 @@ fn file_size(bytes: u64) -> String {
         _ => format!("{:.1} MB", bytes as f64 / 1e6),
     }
 }
+
+/// A composer thumbnail is 4 rem tall: 256 px covers Retina at 200 % zoom.
+const THUMB_MAX_PX: u32 = 256;
 
 /// The format a dropped file attaches as (HEIC is converted to JPEG); `None`: not an image.
 fn dropped_image(path: &Path) -> Option<ImageFormat> {

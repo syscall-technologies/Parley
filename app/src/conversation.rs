@@ -1937,7 +1937,7 @@ impl ConversationView {
                     .m_auto()
                     .w(relative(zoom))
                     .h(relative(zoom))
-                    .child(img(cache.resolve(&url)).size_full().object_fit(gpui::ObjectFit::Contain))
+                    .child(img(cache.resolve_full(&url)).size_full().object_fit(gpui::ObjectFit::Contain))
                     .context_menu(move |menu, _window, _cx| {
                         let (v1, v2, u1, u2, name) = (view.clone(), view.clone(), url.clone(), url.clone(), name.clone());
                         menu.item(PopupMenuItem::new("Copy image").on_click(move |_, _, cx| {

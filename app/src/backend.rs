@@ -1824,7 +1824,15 @@ impl ImageCache {
 
     /// Image source for a URL in message HTML. Remote images download in the
     /// background; the view is re-rendered once they arrive.
+    /// One larger than [`SHOWN_MAX_PX`] on a side is downscaled first (GIFs stay animated): gpui
+    /// keeps every image it has drawn decoded for good, so a 12 MP screenshot shown in a
+    /// 670 pt bubble would cost ~100 MB of RAM and GPU memory.
     pub fn resolve(self: &Arc<Self>, url: &str) -> ImageSource {
+        self.load(url, Some(SHOWN_MAX_PX))
+    }
+
+    /// Full resolution, for the image viewer (it zooms).
+    pub fn resolve_full(self: &Arc<Self>, url: &str) -> ImageSource {
         self.load(url, None)
     }
 
@@ -1856,6 +1864,8 @@ impl ImageCache {
                     ams::fetch_public(&url, MAX_IMAGE_BYTES).await
                 };
                 let bytes = match (bytes, max_px) {
+                    // Animated GIFs in messages stay as they are (MAX_DECODED_PIXELS bounds them).
+                    (Ok(b), Some(SHOWN_MAX_PX)) if sniff_format(&b) == Some(ImageFormat::Gif) => Ok(b),
                     (Ok(b), Some(max)) => Ok(tokio::task::spawn_blocking(move || downscale(b, max)).await.unwrap_or_default()),
                     (bytes, _) => bytes,
                 };
@@ -1876,6 +1886,17 @@ impl ImageCache {
             });
         }
         ImageSource::Image(self.placeholder.clone())
+    }
+}
+
+/// Longest side of a message image or a composer thumbnail as handed to gpui: a 670 pt bubble on Retina at 120 % zoom.
+pub const SHOWN_MAX_PX: u32 = 1600;
+
+/// `image` downscaled to fit `max` px (see [`downscale`]); one that fits or can't be decoded stays as it is.
+pub fn thumbnail(image: Arc<Image>, max: u32) -> Arc<Image> {
+    match downscale(image.bytes().to_vec(), max) {
+        b if b.is_empty() || b == image.bytes() => image,
+        b => Arc::new(Image::from_bytes(ImageFormat::Png, b)),
     }
 }
 
@@ -2109,6 +2130,22 @@ mod tests {
         let size = imagesize::blob_size(&downscale(png(1000, 250), 100)).unwrap();
         assert_eq!((size.width, size.height), (100, 25));
         assert!(downscale(b"not an image".to_vec(), 100).is_empty());
+    }
+
+    #[test]
+    fn thumbnails_are_small_and_keep_small_or_broken_images() {
+        let png = |w, h| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(w, h).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            Arc::new(Image::from_bytes(ImageFormat::Png, out.into_inner()))
+        };
+        let big = thumbnail(png(4032, 3024), 256);
+        let size = imagesize::blob_size(big.bytes()).unwrap();
+        assert_eq!((size.width, size.height), (256, 192));
+        let small = png(100, 50);
+        assert!(Arc::ptr_eq(&thumbnail(small.clone(), 256), &small));
+        let broken = Arc::new(Image::from_bytes(ImageFormat::Jpeg, vec![0xff, 0xd8, 0xff, 0]));
+        assert!(Arc::ptr_eq(&thumbnail(broken.clone(), 256), &broken));
     }
 
     /// GIF89a with an 8000×8000 logical screen and `frames` 1×1 frames (see audit #2).
