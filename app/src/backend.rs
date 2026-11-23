@@ -1908,6 +1908,9 @@ fn downscale(bytes: Vec<u8>, max: u32) -> Vec<u8> {
     if fits {
         return bytes;
     }
+    if !within_decode_budget(&bytes) {
+        return Vec::new();
+    }
     let Ok(img) = image::load_from_memory(&bytes) else { return Vec::new() };
     let mut out = std::io::Cursor::new(Vec::new());
     match img.thumbnail(max, max).write_to(&mut out, image::ImageFormat::Png) {
@@ -2178,6 +2181,11 @@ mod tests {
         assert_eq!(gif_frame_pixels(&gif, 480 * 270), 3 * 480 * 270);
         assert!(within_decode_budget(&gif));
         assert!(!within_decode_budget(b"not an image"));
+    }
+
+    #[test]
+    fn downscale_rejects_bombs() {
+        assert!(downscale(bomb_gif(1), 1600).is_empty());
     }
 
     #[test]
