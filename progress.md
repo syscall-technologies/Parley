@@ -124,6 +124,22 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-23: two Metal drawables per window; the viewer takes Esc after a click and blocks clicks
+- **Drawables (own commit, easy to revert):** gpui sets `maximumDrawableCount` to 3 and doesn't expose it, so `platform::double_buffer` sets 2 on the window's `CAMetalLayer` via objc after the main and call windows open. `PARLEY_DEBUG_DRAWABLES=3` restores gpui's three for A/B checks, and `PARLEY_DEBUG_WINDOW=<w>x<h>` opens the main window at a given size.
+- **Measured:** optimized build with debug assertions (`CARGO_TARGET_DIR=target/memfix-opt CARGO_PROFILE_DEV_OPT_LEVEL=3`; reads the keychain without a prompt). Window 2560×1410 pt on the 144 Hz 5K display. The long group chat was open, Animations on, with 30 scroll steps. A temporary probe redrew the chat every frame and logged frame intervals per 600 frames; it is not committed.
+
+| | 3 drawables | 2 drawables |
+|---|---|---|
+| Footprint | ~320 MB | ~237 MB |
+| IOSurface | 169 MB (3 × 56 MB drawables + small) | 113 MB (2 × 56 MB) |
+| Frames over 10.5 ms (1.5 refreshes), median per 600 | ~5 (0.8 %) | ~12 (2 %) |
+| p99 frame interval | ~10 ms | ~13 ms |
+
+  Both p50s are 6.94 ms, the full 144 Hz. Two drawables roughly double the late frames under constant redraw; this wasn't judged by eye. No meeting video run: joining the dev meeting changes account state.
+- **Viewer opened by clicking an inline image:** the image's text view took focus back for its selection when the click ended, so Esc and ‹ › keys didn't reach the viewer. The viewer now takes focus again after the click (`defer_in`). Real for mouse clicks: it is the same gpui input path that scripted clicks use.
+- **Clicks went through the viewer:** a click on the open viewer reached the message under it and could open another image. The viewer now `occlude`s.
+- **Checked:** with scripted clicks, image 1 → Esc → image 2 → Esc, twice over, all open and close.
+
 ## 2026-11-23: memory fix 3: the viewer keeps three images, a smaller inline budget, the second inline image opens again
 - **Second inline image wouldn't open** (Jan's 17:14 message, Grafana screenshot): the HTML view gives every paragraph of one view the same element id (no source spans). `flow_chunks` already split paragraphs with code or text beside an image, but not image-only ones, so both clickable screenshots shared one view and click state, and only the first opened. Not new: 3aeaf7d already did it. Now `is_flow` also counts a clickable image (`href="image:`), so each gets its own view. Test: `each_clickable_image_gets_its_own_view`; checked with scripted clicks (both now open). The "cropped" look is the image itself: 1122×900 drawn at exactly 374×300 pt.
 - **Viewer ring:** the viewer has its own image store, outside the budget. Each frame it keeps only:

@@ -1806,6 +1806,8 @@ impl ConversationView {
     fn open_image(&mut self, msg: String, url: String, window: &mut Window, cx: &mut Context<Self>) {
         self.show_in_viewer(Some(Viewer { msg, url, zoom: 1. }), window, cx);
         window.focus(&self.viewer_focus, cx);
+        // Again after this click: an inline image's text view takes focus for its selection once the click ends.
+        cx.defer_in(window, |view, window, cx| window.focus(&view.viewer_focus, cx));
         cx.notify();
     }
 
@@ -2069,6 +2071,8 @@ impl ConversationView {
                 .id("image-viewer")
                 .absolute()
                 .inset_0()
+                // Clicks on the viewer must not reach the messages under it.
+                .occlude()
                 .flex()
                 .flex_col()
                 .bg(gpui::black().opacity(0.9))
