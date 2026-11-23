@@ -725,7 +725,8 @@ impl Shell {
         // window's top-left, as the content runs under the transparent title bar; steps are 1.5 s apart after sign-in;
         // `press:x,y` clicks without moving the pointer there first; `drag:x1,y1,x2,y2` selects text;
         // `scroll:x,y,dy` scrolls by dy points, positive up; `file:x,y,path[|path…]` drags files in
-        // from Finder and holds them there, `release:x,y` drops them).
+        // from Finder and holds them there, `release:x,y` drops them; `drop:x,y,path[|path…]` drops them 0.2 s
+        // later: a frame must mark the target hovered, and a real pointer move in a longer gap moves it away).
         if let Ok(spec) = std::env::var("PARLEY_DEBUG_CLICKS") {
             let spec: &'static str = spec.leak(); // `Keystroke::parse` wants 'static; read once
             cx.spawn(async move |_, cx| {
@@ -769,12 +770,13 @@ impl Shell {
                             })],
                             _ => Vec::new(),
                         },
-                        ("file", _) => match arg.splitn(3, ',').collect::<Vec<_>>().as_slice() {
+                        ("file" | "drop", _) => match arg.splitn(3, ',').collect::<Vec<_>>().as_slice() {
                             [x, y, paths] => match (x.parse(), y.parse()) {
-                                (Ok(x), Ok(y)) => vec![gpui::PlatformInput::FileDrop(gpui::FileDropEvent::Entered {
-                                    position: gpui::point(px(x), px(y)),
-                                    paths: gpui::ExternalPaths(paths.split('|').map(Into::into).collect()),
-                                })],
+                                (Ok(x), Ok(y)) => {
+                                    let position = gpui::point(px(x), px(y));
+                                    let paths = gpui::ExternalPaths(paths.split('|').map(Into::into).collect());
+                                    vec![gpui::PlatformInput::FileDrop(gpui::FileDropEvent::Entered { position, paths })]
+                                }
                                 _ => Vec::new(),
                             },
                             _ => Vec::new(),
@@ -788,14 +790,23 @@ impl Shell {
                             .unwrap_or_default(),
                         _ => Vec::new(),
                     };
-                    let _ = cx.update(|cx| {
-                        let Some(window) = crate::main_window(cx) else { return };
-                        let _ = window.update(cx, |_, window, cx| {
-                            for input in inputs {
-                                window.dispatch_event(input, cx);
-                            }
+                    let dispatch = |inputs: Vec<gpui::PlatformInput>, cx: &mut gpui::AsyncApp| {
+                        let _ = cx.update(|cx| {
+                            let Some(window) = crate::main_window(cx) else { return };
+                            let _ = window.update(cx, |_, window, cx| {
+                                for input in inputs {
+                                    window.dispatch_event(input, cx);
+                                }
+                            });
                         });
-                    });
+                    };
+                    dispatch(inputs, cx);
+                    let drop_at = arg.splitn(3, ',').map(|v| v.parse().map(px)).take(2).collect::<Result<Vec<_>, _>>();
+                    if let ("drop", Ok(&[x, y])) = (kind, drop_at.as_deref()) {
+                        let position = gpui::point(x, y);
+                        cx.background_executor().timer(Duration::from_millis(200)).await;
+                        dispatch(vec![gpui::PlatformInput::FileDrop(gpui::FileDropEvent::Submit { position })], cx);
+                    }
                 }
             })
             .detach();

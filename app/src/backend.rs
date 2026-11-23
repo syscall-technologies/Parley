@@ -13,7 +13,7 @@ use teams_core::csa::Sidebar;
 use teams_core::presence::{self, Availability, PresenceBatch};
 use teams_core::trouter::{self, Event};
 use teams_core::session::SignOut;
-use teams_core::{Session, ams, calling, funstuff};
+use teams_core::{Session, ams, calling, funstuff, teams};
 use teams_media::audio::{AudioConfig, Sink, Source};
 use teams_media::share::Quality;
 use teams_store::{Store, sync};
@@ -137,6 +137,8 @@ pub struct Draft {
     /// Raw HTML appended after the text (a GIF or a sticker).
     pub html: String,
     pub images: Vec<PastedImage>,
+    /// Uploaded files, `properties.files` entries (`Backend::upload_file`).
+    pub files: Vec<serde_json::Value>,
     /// Channel post to reply to.
     pub reply_to: Option<String>,
     /// Message quoted in a chat reply.
@@ -232,7 +234,7 @@ impl Backend {
     pub fn send(&self, conv: String, draft: Draft) -> JoinHandle<Result<()>> {
         let (session, store) = (self.session.clone(), self.store.clone());
         self.spawn(async move {
-            let mut out = chat::Outgoing { reply_to: draft.reply_to.clone(), quote: draft.quote.clone(), ..Default::default() };
+            let mut out = chat::Outgoing { reply_to: draft.reply_to.clone(), quote: draft.quote.clone(), files: draft.files, ..Default::default() };
             let mut html = teams_core::richtext::compose_html(&draft.text);
             // Picked people whose `@Name` is still in the text become mentions; item ids
             // are numbered by what's actually present so they stay contiguous.
@@ -246,7 +248,7 @@ impl Backend {
             html.push_str(&draft.html);
             // Dev aid for private instances: log what would be posted, post (and upload) nothing.
             if std::env::var_os("PARLEY_DEBUG_SEND_DRY").is_some() {
-                log::info!("send (dry run) to {conv}: {html} ({} images)", draft.images.len());
+                log::info!("send (dry run) to {conv}: {html} ({} images, {} files)", draft.images.len(), out.files.len());
                 return Ok(());
             }
             for img in draft.images {
@@ -262,6 +264,51 @@ impl Backend {
                 log::warn!("sync after send: {e}");
             }
             Ok(())
+        })
+    }
+
+    /// Uploads a file attached in `conv`'s composer like Teams, and returns its `properties.files`
+    /// entry: a channel's goes into its SharePoint folder, a chat's into our OneDrive's "Microsoft
+    /// Teams Chat Files", shared with the chat's members. Errors are in plain words, for the chip.
+    pub fn upload_file(&self, conv: String, name: String, bytes: Vec<u8>) -> JoinHandle<Result<serde_json::Value>> {
+        let (session, store, me) = (self.session.clone(), self.store.clone(), self.me.clone());
+        self.spawn(async move {
+            if std::env::var_os("PARLEY_DEBUG_SEND_DRY").is_some() {
+                log::info!("upload (dry run) of {name} ({} bytes) for {conv}", bytes.len());
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await; // long enough to see the chip upload
+                return Ok(serde_json::json!({"fileName": name}));
+            }
+            let sidebar = store.lock().unwrap().sidebar().ok().flatten().unwrap_or_default();
+            let result = match sidebar.channel(&conv) {
+                Some((team, channel)) => {
+                    async {
+                        let group = team.group_id().ok_or(teams_core::Error::Other("no group id".into()))?;
+                        let folder = teams::files_folder(&session, group, &channel.id).await?;
+                        let drive_id = folder.parent_reference.and_then(|p| p.drive_id).unwrap_or_default();
+                        let file = teams::upload(&session, &teams::UploadTo::Channel { drive_id, folder_id: folder.id }, &name, bytes).await?;
+                        Ok(teams::file_entry(&file, None))
+                    }
+                    .await
+                }
+                None => {
+                    let members: Vec<String> = sidebar
+                        .chats
+                        .iter()
+                        .find(|c| c.id == conv)
+                        .map(|c| c.members.iter().filter_map(|m| m.mri.strip_prefix("8:orgid:")).filter(|oid| *oid != me).map(str::to_string).collect())
+                        .unwrap_or_default();
+                    async {
+                        let file = teams::upload(&session, &teams::UploadTo::Chat, &name, bytes).await?;
+                        let link = teams::share_with(&session, &file, &members).await?;
+                        Ok(teams::file_entry(&file, Some(&link)))
+                    }
+                    .await
+                }
+            };
+            result.map_err(|e: teams_core::Error| {
+                log::warn!("upload {name}: {e}");
+                upload_error(&e)
+            })
         })
     }
 
@@ -1523,6 +1570,17 @@ async fn call_loop(
 
 fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// An upload failure in plain words, for the file's chip.
+fn upload_error(e: &teams_core::Error) -> String {
+    match e {
+        teams_core::Error::Status(_, 401 | 403, _) => "You don't have permission to upload here".into(),
+        teams_core::Error::Status(_, 413, _) => "This file is too large".into(),
+        teams_core::Error::Status(_, 507, _) => "Your OneDrive is full".into(),
+        teams_core::Error::Http(_) => "Couldn't upload: check your connection".into(),
+        _ => "Couldn't upload this file".into(),
+    }
 }
 
 /// Inline images are shown at most 250 px tall (like Teams), keeping the aspect ratio.

@@ -11,6 +11,8 @@
 //!     probe send <conv> <text>  send a plain-text message (use 48:notes to message yourself)
 //!     probe act <conv> <edit|delete|react|unreact|read|typing|quote> <msgid> [text|key]
 //!     probe sendimg <conv> <png>  upload an inline image and send it
+//!     probe sendfile <conv> <path>  upload a file to OneDrive "Microsoft Teams Chat Files", share it, send it
+//!     probe delfile <drive> <item>  delete an uploaded file (test cleanup), then check it's gone
 //!     probe presence [<status>|reset]  show own presence, or set it (Available, Busy, DoNotDisturb, BeRightBack, Away, Offline)
 //!     probe search <query>     search messages and people
 //!     probe manage <conv> <pin|unpin|mute|unmute>   chat management (personal settings)
@@ -105,6 +107,27 @@ fn main() {
             };
             let id = teams_core::chat::send(&session, &args[1], &out).await?;
             println!("uploaded {} and sent, id {id}", img.id);
+            Ok(())
+        }),
+        Some("sendfile") if args.len() == 3 => rt.block_on(async {
+            let session = Session::restore(http_client())?;
+            let bytes = std::fs::read(&args[2]).map_err(|e| Error::Other(e.to_string()))?;
+            let name = std::path::Path::new(&args[2]).file_name().and_then(|n| n.to_str()).unwrap_or("file");
+            let file = teams_core::teams::upload(&session, &teams_core::teams::UploadTo::Chat, name, bytes).await?;
+            let link = teams_core::teams::share_with(&session, &file, &[]).await?;
+            let out = teams_core::chat::Outgoing { files: vec![teams_core::teams::file_entry(&file, Some(&link))], ..Default::default() };
+            let id = teams_core::chat::send(&session, &args[1], &out).await?;
+            let drive = file.parent_reference.and_then(|p| p.drive_id).unwrap_or_default();
+            println!("uploaded {} (drive {drive} item {}) link {} and sent, id {id}", file.name, file.id, link.link.web_url);
+            Ok(())
+        }),
+        Some("delfile") if args.len() == 3 => rt.block_on(async {
+            let session = Session::restore(http_client())?;
+            teams_core::teams::delete_item(&session, &args[1], &args[2]).await?;
+            match teams_core::teams::download(&session, &args[1], &args[2]).await {
+                Err(Error::Status(_, 404, _)) => println!("deleted, now 404"),
+                other => println!("deleted, but a GET gives {:?}", other.map(|b| b.len())),
+            }
             Ok(())
         }),
         Some("presence") => rt.block_on(presence_cmd(args.get(1).map(String::as_str))),

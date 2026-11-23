@@ -155,6 +155,170 @@ pub async fn download(session: &Session, drive_id: &str, item_id: &str) -> Resul
     Ok(resp.bytes().await?.to_vec())
 }
 
+/// Where a composer file goes: our OneDrive's "Microsoft Teams Chat Files" folder (chats, like
+/// Teams), or a channel's SharePoint folder (`files_folder`).
+pub enum UploadTo {
+    Chat,
+    Channel { drive_id: String, folder_id: String },
+}
+
+/// An uploaded file: what a message's `files` entry needs.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Uploaded {
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub id: String,
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub name: String,
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub web_url: String,
+    pub parent_reference: Option<ItemReference>,
+    pub sharepoint_ids: SharepointIds,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SharepointIds {
+    pub list_id: String,
+    pub list_item_unique_id: String,
+    pub site_id: String,
+    pub site_url: String,
+    pub web_id: String,
+}
+
+/// A sharing link (Graph `permission` from `createLink`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Link {
+    pub id: String,
+    pub link: LinkUrl,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LinkUrl {
+    pub web_url: String,
+}
+
+/// Graph's limit for a single-request upload; bigger files go through an upload session.
+const SIMPLE_UPLOAD_MAX: usize = 4 * 1024 * 1024;
+/// Upload session chunks must be multiples of 320 KiB.
+const CHUNK: usize = 320 * 1024 * 10;
+
+fn path_segment(s: &str) -> String {
+    const SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC.remove(b'.').remove(b'-').remove(b'_').remove(b'~');
+    percent_encoding::utf8_percent_encode(s, SET).to_string()
+}
+
+async fn graph_send(req: reqwest::RequestBuilder, what: &'static str) -> Result<String> {
+    let resp = req.send().await?;
+    let status = resp.status();
+    let text = resp.text().await?;
+    if !status.is_success() {
+        return Err(Error::Status(what, status.as_u16(), text));
+    }
+    Ok(text)
+}
+
+/// Uploads a file; a name already taken gets " 1" etc. like Teams (`conflictBehavior=rename`).
+/// shortcut: the whole file is in memory; stream it from disk if very large files matter.
+pub async fn upload(session: &Session, to: &UploadTo, name: &str, bytes: Vec<u8>) -> Result<Uploaded> {
+    let token = session.access_token(auth::scope::GRAPH).await?;
+    let item = match to {
+        UploadTo::Chat => format!("{GRAPH}/me/drive/root:/Microsoft%20Teams%20Chat%20Files/{}:", path_segment(name)),
+        UploadTo::Channel { drive_id, folder_id } => format!("{GRAPH}/drives/{drive_id}/items/{folder_id}:/{}:", path_segment(name)),
+    };
+    let http = session.http();
+    let text = if bytes.len() <= SIMPLE_UPLOAD_MAX {
+        let url = format!("{item}/content?@microsoft.graph.conflictBehavior=rename");
+        graph_send(http.put(url).bearer_auth(&token).body(bytes), "graph upload").await?
+    } else {
+        let body = serde_json::json!({"item": {"@microsoft.graph.conflictBehavior": "rename"}});
+        let session_text = graph_send(http.post(format!("{item}/createUploadSession")).bearer_auth(&token).json(&body), "graph upload session").await?;
+        let upload_url = serde_json::from_str::<serde_json::Value>(&session_text)?["uploadUrl"].as_str().map(str::to_string);
+        let upload_url = upload_url.ok_or(Error::Other("no uploadUrl in the upload session".into()))?;
+        let (total, mut last) = (bytes.len(), String::new());
+        for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
+            let start = i * CHUNK;
+            // The upload URL is pre-authenticated: no bearer (Graph docs: sending one can fail).
+            let req = http.put(&upload_url).header("Content-Range", format!("bytes {start}-{}/{total}", start + chunk.len() - 1)).body(chunk.to_vec());
+            last = graph_send(req, "graph upload chunk").await?;
+        }
+        last
+    };
+    let id = serde_json::from_str::<Uploaded>(&text)?.id;
+    let drive = match to {
+        UploadTo::Chat => "me/drive".to_string(),
+        UploadTo::Channel { drive_id, .. } => format!("drives/{drive_id}"),
+    };
+    graph_get(session, &format!("{GRAPH}/{drive}/items/{id}?$select=id,name,webUrl,parentReference,sharepointIds")).await
+}
+
+/// The body of Teams' chat file sharing: a "specific people" link the chat members can edit with.
+pub fn share_body(member_oids: &[String]) -> serde_json::Value {
+    let recipients: Vec<_> = member_oids.iter().map(|oid| serde_json::json!({"objectId": oid})).collect();
+    serde_json::json!({"type": "edit", "scope": "users", "recipients": recipients})
+}
+
+/// Shares an uploaded chat file with the chat's members (`permissionScope: SpecificPeople`).
+pub async fn share_with(session: &Session, file: &Uploaded, member_oids: &[String]) -> Result<Link> {
+    let drive = file.parent_reference.as_ref().and_then(|p| p.drive_id.as_deref()).unwrap_or_default();
+    let url = format!("{GRAPH}/drives/{drive}/items/{}/createLink", file.id);
+    let req = session.http().post(url).bearer_auth(session.access_token(auth::scope::GRAPH).await?).json(&share_body(member_oids));
+    Ok(serde_json::from_str(&graph_send(req, "graph createLink").await?)?)
+}
+
+/// A message's `properties.files` entry for an uploaded file, in the shape Teams sends: a chat
+/// file carries its sharing link (`link`), a channel file none (the team's site already grants access).
+pub fn file_entry(file: &Uploaded, link: Option<&Link>) -> serde_json::Value {
+    let ids = &file.sharepoint_ids;
+    let kind = file.name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    // Teams writes the OneDrive site with a trailing slash, the channel's without.
+    let site = if link.is_some() { format!("{}/", ids.site_url) } else { ids.site_url.clone() };
+    let mut sharepoint_ids = serde_json::to_value(ids).unwrap_or_default();
+    sharepoint_ids["driveId"] = file.parent_reference.as_ref().and_then(|p| p.drive_id.clone()).into();
+    serde_json::json!({
+        "@type": "http://schema.skype.com/File",
+        "version": 2,
+        "id": ids.list_item_unique_id,
+        "itemid": ids.list_item_unique_id,
+        "fileName": file.name,
+        "fileType": kind,
+        "type": kind,
+        "title": file.name,
+        "state": "active",
+        "baseUrl": site,
+        "objectUrl": file.web_url,
+        "openUrl": null,
+        "altText": null,
+        "chicletBreadcrumbs": null,
+        "providerData": "",
+        "botFileProperties": {},
+        "isUploadError": null,
+        "progressComplete": null,
+        "publication": null,
+        "site": null,
+        "permissionScope": link.map(|_| "SpecificPeople"),
+        "fileChicletState": {"serviceName": if link.is_some() { "p2p" } else { "teams" }, "state": "active"},
+        "fileInfo": {
+            "itemId": file.id,
+            "fileUrl": file.web_url,
+            "siteUrl": site,
+            "serverRelativeUrl": "",
+            "shareUrl": link.map(|l| l.link.web_url.as_str()),
+            "shareId": link.map(|l| l.id.as_str()),
+        },
+        "filePreview": {"previewUrl": "", "previewHeight": 0, "previewWidth": 0},
+        "sharepointIds": sharepoint_ids,
+    })
+}
+
+/// Deletes a file (live-test cleanup only).
+pub async fn delete_item(session: &Session, drive_id: &str, item_id: &str) -> Result<()> {
+    let req = session.http().delete(format!("{GRAPH}/drives/{drive_id}/items/{item_id}")).bearer_auth(session.access_token(auth::scope::GRAPH).await?);
+    graph_send(req, "graph delete").await.map(drop)
+}
+
 /// Members of a channel; for a team, its General channel's.
 pub async fn channel_members(session: &Session, group_id: &str, channel_id: &str) -> Result<Vec<ChannelMember>> {
     let mut members = graph_list(session, format!("{GRAPH}/teams/{group_id}/channels/{}/members", enc(channel_id))).await?;
@@ -252,6 +416,34 @@ mod tests {
         assert_eq!(items[0].modified_by(), "SharePoint App");
         assert_eq!(items[1].modified_by(), "Workflows", "no user: the app");
         assert_eq!(items[2].modified_by(), "Jane Doe");
+    }
+
+    /// Shapes from a live upload (2026-11-23, anonymised), checked against a file Teams sent.
+    #[test]
+    fn file_entry_like_teams() {
+        let file: Uploaded = serde_json::from_str(
+            r#"{"id":"01ABC","name":"notes 1.TXT","webUrl":"https://t-my.sharepoint.com/personal/me/Documents/Microsoft%20Teams%20Chat%20Files/notes%201.TXT",
+                "parentReference":{"driveId":"b!d","driveType":"business"},
+                "sharepointIds":{"listId":"l","listItemId":"7","listItemUniqueId":"u","siteId":"s","siteUrl":"https://t-my.sharepoint.com/personal/me","tenantId":"t","webId":"w"}}"#,
+        )
+        .unwrap();
+        let link: Link = serde_json::from_str(r#"{"id":"k","roles":["write"],"link":{"scope":"users","type":"edit","webUrl":"https://t-my.sharepoint.com/:t:/g/personal/me/X"}}"#).unwrap();
+        let chat = file_entry(&file, Some(&link));
+        assert_eq!((chat["itemid"].as_str(), chat["id"].as_str(), chat["fileType"].as_str()), (Some("u"), Some("u"), Some("txt")));
+        assert_eq!(chat["fileInfo"]["itemId"], "01ABC");
+        assert_eq!(chat["fileInfo"]["shareUrl"], "https://t-my.sharepoint.com/:t:/g/personal/me/X");
+        assert_eq!(chat["fileInfo"]["shareId"], "k");
+        assert_eq!(chat["baseUrl"], "https://t-my.sharepoint.com/personal/me/");
+        assert_eq!(chat["objectUrl"], file.web_url);
+        assert_eq!(chat["permissionScope"], "SpecificPeople");
+        assert_eq!(chat["fileChicletState"]["serviceName"], "p2p");
+        assert_eq!(chat["sharepointIds"]["driveId"], "b!d");
+        assert_eq!(chat["@type"], "http://schema.skype.com/File");
+        let channel = file_entry(&file, None);
+        assert_eq!((channel["permissionScope"].is_null(), channel["fileInfo"]["shareUrl"].is_null()), (true, true));
+        assert_eq!((channel["fileChicletState"]["serviceName"].as_str(), channel["baseUrl"].as_str()), (Some("teams"), Some("https://t-my.sharepoint.com/personal/me")));
+        assert_eq!(share_body(&["o1".into()]), serde_json::json!({"type": "edit", "scope": "users", "recipients": [{"objectId": "o1"}]}));
+        assert_eq!(path_segment("a b+c.pdf"), "a%20b%2Bc.pdf");
     }
 
     #[test]

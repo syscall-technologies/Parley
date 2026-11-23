@@ -179,6 +179,7 @@ fn app_menu(cx: &mut App) {
         KeyBinding::new("cmd-4", ShowCalls, None),
         KeyBinding::new("cmd-f", FocusSearch, None),
         KeyBinding::new("cmd-e", FocusSearch, None),
+        KeyBinding::new("alt-cmd-o", composer::AttachFiles, Some("Composer")),
     ]);
     // Cmd++ arrives as cmd-= on US layouts and as cmd-shift-= or cmd-+ on others (AZERTY).
     cx.bind_keys([

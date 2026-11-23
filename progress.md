@@ -57,7 +57,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - `PARLEY_DEBUG_SIGNED_OUT=1` (the welcome screen; the session isn't read)
   - `RUST_LOG=…`
   - Screenshots: `target/tmp/shot.sh` runs a private instance and closes only its own PID.
-  - `PARLEY_DEBUG_CLICKS="wait:20;move:x,y;left:x,y;right:x,y;key:escape"`: real mouse and key input through gpui (`Window::dispatch_event`), for click tests without Accessibility access. Points are from the window's top-left (the content runs under the transparent title bar; checked 2026-11-23); steps are 1.5 s apart, counted from sign-in. `file:x,y,path[|path…]` drags files in from Finder and holds them; `release:x,y` drops them.
+  - `PARLEY_DEBUG_CLICKS="wait:20;move:x,y;left:x,y;right:x,y;key:escape"`: real mouse and key input through gpui (`Window::dispatch_event`), for click tests without Accessibility access. Points are from the window's top-left (the content runs under the transparent title bar; checked 2026-11-23); steps are 1.5 s apart, counted from sign-in. `file:x,y,path[|path…]` drags files in from Finder and holds them; `release:x,y` drops them; `drop:x,y,path[|path…]` drags and drops in one step (reliable while Boss uses the Mac).
   - `PARLEY_DEBUG_TRAY="<secs>:<menu item title>|close|shot:<png>;…"`: presses menu bar icon items through the real menu (for when a menu bar manager such as Thaw hides the icon), closes the window, or saves the icon as PNG; each step logs the menu.
   - `PARLEY_DEBUG_SHARE_ONLY=<title>`: the share picker lists only that source (e.g. `Parley share test` from `tools/share-test-window.swift`), for scripted share clicks.
 - Requirements:
@@ -123,6 +123,31 @@ These are listed in `plan.md` under "Deferred checks":
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-23: one-click Attach button and real file attachments
+
+- **Paperclip** in the composer's field, before emoji (same ghost `toolbar_button` size and hover). One click opens the macOS open panel directly (`prompt_for_paths`, several files allowed); tooltip "Attach files (⌥⌘O)"; ⌥⌘O does the same while focus is in the composer (`composer::AttachFiles`, key context `Composer`). Parley has one composer for posts, chats and thread replies, so replies get it too.
+- **Picked and dropped files take the same path** (`Composer::drop_files`): images attach inline as before (AMS); any other file becomes a real attachment. "Only images can be attached for now" is gone.
+- **Uploads like Teams** (`teams::upload`, `share_with`, `file_entry`; `Backend::upload_file`): chats go to our OneDrive's "Microsoft Teams Chat Files" (Graph simple PUT up to 4 MB, an upload session above), shared with the chat's members through a "specific people" edit link; channels go to the channel's SharePoint folder (`files_folder`). `conflictBehavior=rename` gives "name 1.txt" like Teams. The message carries `properties.files` in Teams' shape (docs/protocol.md, "Sending file attachments"). Edits now keep a message's files.
+- **Chips** (gpui-component's `Attachment` card): icon, name, size and a remove x. Upload starts at once with a spinner and "Uploading…"; failures show in plain words ("Your OneDrive is full", "You don't have permission to upload here", "Couldn't read this file"…) with a red border. Send waits for uploads in progress (the Send button spins, the message goes when they finish); a failed chip blocks Send with a note until it's removed. Pure parts unit-tested: `file_chips_upload_then_send` (Uploading → Done/Failed, `ready`), `file_entry_like_teams`, and the edit test.
+- Dev aids: `PARLEY_DEBUG_SEND_DRY` now also fakes uploads (4 s, nothing sent). `PARLEY_DEBUG_CLICKS` gains `drop:x,y,paths`: it drops 0.2 s after the drag enters, because gpui checks the drop target against the last painted frame, and in `file:`/`release:`'s 1.5 s gap a real pointer move over the window can take the hover away, which made scripted drops flaky. Probe: `sendfile <conv> <path>` and `delfile <drive> <item>`.
+- **Verified live (private debug instances, `48:notes` only, tiny files; screenshots in `target/tmp/shots-attach/`):**
+  - The probe sent a .txt. Its stored `properties.files` entry has exactly the keys of a file a colleague sent from Teams, and Parley renders it as a file.
+  - Tooltip, two chips and a failed chip (missing file) in light: `1-tooltip-and-chips-light.png`.
+  - The paperclip opens the open panel in one click: `2-open-panel.png`. ⌥⌘O opens it too (the panel window appeared after the key).
+  - Chips uploading: `3-chips-uploading-light.png`.
+  - Send pressed during uploads went out 2 s later, when they finished (dry run, logged).
+  - A real UI send of a .pdf and a .txt dropped together: one message with both files, rendered in Parley (`4-sent-files-light.png`, `5-sent-files-dark-tooltip.png`).
+  - Re-sending a name already taken gave "parley-attach-test 1.txt".
+  - Cleanup: the 3 test messages were deleted (`deletetime` set). The 4 uploaded files, matched by name to their item ids, were deleted through Graph, and a GET on each now returns 404.
+- **Not verified:**
+  - Rendering in official Teams (not opened; only the key-by-key comparison).
+  - Upload sessions over 4 MB (test files stay tiny).
+  - Sharing with real chat members as recipients (only `48:notes`, which has none).
+  - Channel uploads (unit-tested only, by rule).
+  - Upload progress: a spinner only, no percent.
+  - Removing a chip doesn't delete an already uploaded file from OneDrive.
+  - The presence endpoint answered 403 "Endpoint limit exceeded" after about 15 private launches in a row; it is presence only, and those endpoints expire.
 
 ## 2026-11-23: composer: Up edits my last message; drag and drop files into the chat
 
