@@ -100,7 +100,7 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
   - [ ] Spotlight and pin, gallery and speaker layouts.
   - [ ] Present and give or take control.
   - [ ] In-call device controls (Boss, 2026-11-19), as in Teams' Mic and Camera dropdowns: switch speaker and microphone mid-call, speaker volume slider, live mic level meter, noise suppression toggle; switch camera mid-call and camera settings (brightness adjust, soft focus, mirror, background).
-  - [ ] Meeting in its own window (Boss, 2026-11-19): a call can run in a separate window, so you can Cmd-Tab between the call and your chats and keep reading messages during a meeting.
+  - [x] Meeting in its own window (Boss, 2026-11-19; done 2026-11-23, setting on by default): a call can run in a separate window, so you can Cmd-Tab between the call and your chats and keep reading messages during a meeting.
 - [ ] **Calls:**
   - [ ] 1:1 and group VoIP calls.
   - [ ] Call history, voicemail.

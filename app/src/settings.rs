@@ -36,11 +36,15 @@ pub struct Settings {
     pub backdrop: Backdrop,
     /// Decorative motion (messages sliding in, smooth scrolling, floating call reactions); opt-in.
     pub animations: bool,
+    /// Calls open in a window of their own (Teams' default); off keeps them in the main window.
+    pub call_window: bool,
+    /// The call window's last frame (x, y, width, height in points).
+    pub call_window_bounds: Option<[f32; 4]>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { show_hidden_chats: false, theme: ThemePref::default(), show_resource_bar: true, notifications: true, notify_mentions_only: false, message_layout: MessageLayout::default(), mic_device: None, speaker_device: None, camera_device: None, echo_cancellation: false, noise_suppression: false, share_resolution: ShareResolution::default(), share_frame_rate: ShareFrameRate::default(), zoom: 100, accent: Accent::default(), backdrop: Backdrop::default(), animations: false }
+        Self { show_hidden_chats: false, theme: ThemePref::default(), show_resource_bar: true, notifications: true, notify_mentions_only: false, message_layout: MessageLayout::default(), mic_device: None, speaker_device: None, camera_device: None, echo_cancellation: false, noise_suppression: false, share_resolution: ShareResolution::default(), share_frame_rate: ShareFrameRate::default(), zoom: 100, accent: Accent::default(), backdrop: Backdrop::default(), animations: false, call_window: true, call_window_bounds: None }
     }
 }
 
@@ -261,5 +265,15 @@ mod tests {
         s.noise_suppression = true;
         let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.audio_processing(), Processing { echo_cancellation: true, noise_suppression: true });
+    }
+
+    #[test]
+    fn call_window_is_the_default() {
+        assert!(Settings::default().call_window);
+        // Settings saved before the option existed pop calls out too.
+        let old: Settings = serde_json::from_str(r#"{"mic_device":null}"#).unwrap();
+        assert!(old.call_window && old.call_window_bounds.is_none());
+        let off: Settings = serde_json::from_str(r#"{"call_window":false,"call_window_bounds":[10,20,1100,720]}"#).unwrap();
+        assert_eq!((off.call_window, off.call_window_bounds), (false, Some([10., 20., 1100., 720.])));
     }
 }

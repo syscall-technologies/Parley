@@ -124,6 +124,27 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-23: meetings in their own window (pop-out by default)
+
+- **Settings › Devices › Open meetings in a separate window** (`Settings::call_window`, on by default, also for settings saved before it existed; used from the next call). Off keeps the in-window call screen as before. `PARLEY_DEBUG_CALL_WINDOW=on|off` overrides it for private instances.
+- **Call window** (`app/src/call_window.rs`): the same `CallView` entity (stage, toolbar, panels, menus, in-call chat) re-hosted under the dark title strip (`shell::title_strip`, shared with the in-window screen), same unified titlebar and traffic lights as the main window. The title is the meeting name. It's 1100×720 and centred, and its last frame is saved (`Settings::call_window_bounds`). The in-call chat follows this window's activation.
+- **Closing it leaves the call** (red button or ⌘W; no confirm, like Teams desktop). Leave from the toolbar or the bar closes the window. ⌘W now goes through `performClose:` (`platform::perform_close`, deferred one run-loop pass so gpui can run the should-close hook) instead of `remove_window`, for every window.
+- **Main window during a pop-out call:** the call bar shows "name · timer" with Show call (it brings the call window front), Mute/Unmute and Leave. "Back to chats" in the call's More menu brings the main window front. Closing the main window only hides it (`orderOut`); the call goes on, and the Dock, the tray or Window ▸ Show Call Window bring the windows back. ⌘Q still leaves first (the quit hook now registers once).
+- **Pre-join stays in the main window:** it is already there, shares the shell's settings flow, and the call window opens at Join now. That is the smallest consistent option.
+- **Main window lookup:** `main_window()` was "any window but Settings", which could be the call window. It's now the handle saved when the main window opens (`settings_window::Handles::main`), if still open (`still_open`, unit-tested). Dock, tray, About and `PARLEY_DEBUG_CLICKS` use it.
+- **Screen sharing:** display shares already exclude all of our app's windows (`screen::filter`), the call window included. No change was needed.
+- **Verified live** (private debug instance, dev meeting only, `PARLEY_DEBUG_CALL_AUDIO=silence`, each run under 60 s). Shots are in `target/tmp/shots-popout/`:
+  - Pop-out in dark and light: the call window plus the main window with the bar.
+  - Clicking the bar (`PARLEY_DEBUG_CLICKS`) logged `call window to the front`, and the call window ended up front-most in the window list.
+  - `PARLEY_DEBUG_OPEN=call:dev:close` closes the call window through `performClose`. It logged `call window closed, leaving` and then `call: left`.
+  - ⌘Q during a pop-out call logged `call: left` before exit.
+  - Off mode (light): the call is in the main window as before, and ⌘Q leaves.
+- **Not verified:**
+  - The call window becoming key after the click. The private instance wasn't the front app (Boss was working), so key status couldn't change. Only z-order was checked.
+  - Closing the main window during a call (hide), the Window menu entry and screen sharing from the pop-out weren't clicked through.
+  - The saved frame being reused on the next call wasn't checked live.
+  - No settings-row screenshot.
+
 ## 2026-11-23: "Last read" line, New messages / jump-to-latest button, slide-in for live messages, Animations setting
 
 - **Last read line** (`conversation.rs`): when a chat opens, our horizon (`Backend::my_horizon`: `properties.consumptionhorizon` of `GET …/users/ME/conversations/{conv}`, now in protocol.md) and the first sync are awaited. The line then goes above the first newer message that isn't ours (`last_read_line`), drawn like the date divider in the accent, with that message's header forced on. The chat opens anchored at the line (`reveal` plus `anchor`, so the next refresh doesn't snap to the end). The read receipt now waits for this, so it can't move the line. The line stays while the chat is open and goes on reopen or when we send.

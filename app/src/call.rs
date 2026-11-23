@@ -93,12 +93,12 @@ pub fn join_activation(event: &gpui::ClickEvent, pointer_over: bool) -> Option<&
 }
 
 // The meeting stage is dark in both themes (FaceTime, Teams).
-const STAGE: u32 = 0x1c1c1e;
+pub const STAGE: u32 = 0x1c1c1e;
 const TILE: u32 = 0x292929;
 const TEXT: u32 = 0xffffff;
 const MUTED_TEXT: u32 = 0xadadad;
 const TALKING: u32 = 0x7f85f5;
-const LEAVE: u32 = 0xc4314b;
+pub const LEAVE: u32 = 0xc4314b;
 const ERROR_STRIP: u32 = 0x3d1f24;
 /// The Chat and People panels' width.
 const PANEL_W: f32 = 380.;
@@ -405,7 +405,11 @@ impl CallView {
         self.stage.update(cx, |stage, cx| stage.self_view.clear(cx));
     }
 
-    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+    pub fn muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
         self.muted = !self.muted;
         self.handle.set_muted(self.muted);
         cx.notify();
