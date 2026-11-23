@@ -99,7 +99,9 @@ fn show_main_window(cx: &mut App) {
         let _ = window.update(cx, |_, window, _| window.activate_window());
         return;
     }
-    let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
+    // `PARLEY_DEBUG_WINDOW=<w>x<h>` (points) opens it at that size (memory checks at a large window).
+    let (w, h) = std::env::var("PARLEY_DEBUG_WINDOW").ok().and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))).unwrap_or((1280., 840.));
+    let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -112,6 +114,7 @@ fn show_main_window(cx: &mut App) {
             ..Default::default()
         },
         |window, cx| {
+            platform::double_buffer(window);
             let shell = cx.new(shell::Shell::new);
             shell.update(cx, |shell, cx| shell.watch_window(window, cx));
             let handles = cx.default_global::<settings_window::Handles>();

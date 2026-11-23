@@ -46,6 +46,7 @@ pub fn open(call: Entity<CallView>, shell: WeakEntity<Shell>, saved: Option<[f32
             ..Default::default()
         },
         |window, cx| {
+            crate::platform::double_buffer(window);
             // Teams: closing the meeting window leaves the meeting.
             window.on_window_should_close(cx, move |window, cx| {
                 let frame = window.window_bounds().get_bounds();
