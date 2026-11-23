@@ -57,7 +57,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - `PARLEY_DEBUG_SIGNED_OUT=1` (the welcome screen; the session isn't read)
   - `RUST_LOG=…`
   - Screenshots: `target/tmp/shot.sh` runs a private instance and closes only its own PID.
-  - `PARLEY_DEBUG_CLICKS="wait:20;move:x,y;left:x,y;right:x,y;key:escape"`: real mouse and key input through gpui (`Window::dispatch_event`), for click tests without Accessibility access. Points are from the content's top-left, 28 pt under the window's title bar; steps are 1.5 s apart, counted from sign-in.
+  - `PARLEY_DEBUG_CLICKS="wait:20;move:x,y;left:x,y;right:x,y;key:escape"`: real mouse and key input through gpui (`Window::dispatch_event`), for click tests without Accessibility access. Points are from the window's top-left (the content runs under the transparent title bar; checked 2026-11-23); steps are 1.5 s apart, counted from sign-in. `file:x,y,path[|path…]` drags files in from Finder and holds them; `release:x,y` drops them.
   - `PARLEY_DEBUG_TRAY="<secs>:<menu item title>|close|shot:<png>;…"`: presses menu bar icon items through the real menu (for when a menu bar manager such as Thaw hides the icon), closes the window, or saves the icon as PNG; each step logs the menu.
   - `PARLEY_DEBUG_SHARE_ONLY=<title>`: the share picker lists only that source (e.g. `Parley share test` from `tools/share-test-window.swift`), for scripted share clicks.
 - Requirements:
@@ -123,6 +123,15 @@ These are listed in `plan.md` under "Deferred checks":
 - `captures/`: HAR files (gitignored, never committed).
 
 ---
+
+## 2026-11-23: composer: Up edits my last message; drag and drop files into the chat
+
+- **Up to edit (Teams behaviour):** Up in an empty composer (no text, no attached images, not already editing) opens the existing edit flow (the menu's Edit) on our newest editable message: ours, not deleted, `RichText/Html` or `Text` (system and call events skipped). Chats: any of ours. Channels: the newest top-level post, or, while replying in a thread, our newest reply in that thread. The message is scrolled into view (`reveal`). Enter saves, Shift+Enter breaks the line, Esc cancels. Up while editing moves the cursor as usual (no stepping back, as agreed). The textarea binds Up to its own `MoveUp`, which gpui runs before key listeners, so the composer takes it with `capture_action`. The pick is `composer::last_editable` (unit-tested).
+- Edit mode now puts the cursor at the end, like Teams; it was at the start (also for the menu's Edit). Esc pops one level: it leaves edit mode and keeps a thread reply in progress; a second Esc drops the reply or quote.
+- **Drag and drop:** files dragged from Finder over the conversation pane (header, messages and composer; Parley has no separate thread pane, a thread reply goes through the same composer) show an overlay: accent border, faint accent tint, a "Drop to attach" pill. Images (png, jpg/jpeg, gif, webp, heic) attach like a paste, through the shared `Composer::attach_image`, and nothing is sent. HEIC goes through macOS `sips` to JPEG first (nothing in the app decodes it). Other files show "Only images can be attached for now": the composer has no file upload (OneDrive/SharePoint) yet. Files are read off the main thread. The type pick is `dropped_image` (unit-tested).
+- Dev aid: `PARLEY_DEBUG_CLICKS` gains `file:x,y,path[|path…]` and `release:x,y`, real `FileDropEvent`s through gpui (the same path as a Finder drag). Its points are window coordinates; the old "28 pt under the title bar" note was wrong.
+- **Verified live (private debug instances, 48:notes only, screenshots in `target/tmp/shots-composer2/`):** sent "composer2 Up test 2" with the probe; click, Up opened edit mode on it, skipping the two deleted messages below it (`1-up-edit-mode.png`); Up, Backspace ×2, Enter saved "composer2 Up test", confirmed by `probe history` (edited) and the "Edited" label (`2-edit-saved.png`); Up, Esc, Up, Esc left the composer empty, with focus kept (`3-esc-then-up.png`). A synthetic drag shows the overlay (`4-drop-overlay.png`); dropping png + jpg + heic + txt gave three thumbnails and the note, nothing sent (`5-dropped.png`). Test messages deleted afterwards.
+- **Not verified:** a real Finder drag (only the synthetic `FileDropEvent`s above); Up in a channel or thread live (posting there isn't allowed; covered by the unit test); sending a dropped image (it is the paste path from there on).
 
 ## 2026-11-23: "Last read" line, New messages / jump-to-latest button, slide-in for live messages, Animations setting
 

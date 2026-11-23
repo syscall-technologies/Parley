@@ -1,17 +1,19 @@
 //! Message composer: Enter sends, Shift+Enter breaks the line, markdown subset,
 //! `@` mentions (people, and the team, channels, tags or Everyone), pasted images, emoji,
-//! GIF and sticker pickers, edit mode, typing notifications.
+//! GIF and sticker pickers, edit mode (Up in an empty composer edits our last message),
+//! dropped files, typing notifications.
 
 use crate::theme::{SPACE_1, SPACE_2, SPACE_3, SPACE_4};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Anchor, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, FontWeight, Image, SharedString,
+    Anchor, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, FontWeight, Image, ImageFormat, SharedString,
     Subscription, Window, div, img, prelude::*, px, rems,
 };
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use gpui_component::input::{InputEvent, MoveUp, Position, Textarea, TextareaState};
 use gpui_component::popover::Popover;
 use gpui_component::{ActiveTheme, Icon, Sizable};
 use gpui_kit_assets::IconName as Lucide;
@@ -30,6 +32,9 @@ const MAX_MENTION_SUGGESTIONS: usize = 6;
 
 /// Emitted after a message was sent or edited, so the conversation reloads from the cache.
 pub struct Sent;
+
+/// Up in the empty composer: edit our last message (in the thread being replied to, if any).
+pub struct EditLast(pub Option<String>);
 
 pub struct Composer {
     backend: Arc<Backend>,
@@ -56,6 +61,7 @@ pub struct Composer {
 }
 
 impl EventEmitter<Sent> for Composer {}
+impl EventEmitter<EditLast> for Composer {}
 
 /// What was in the composer when Send was pressed.
 struct Kept {
@@ -131,14 +137,16 @@ impl Composer {
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
 
-    /// Switches to editing one of our messages.
+    /// Switches to editing one of our messages (a thread reply in progress resumes afterwards).
     pub fn start_edit(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
         let text = richtext::edit_parts(&message.content).text;
+        // The cursor goes at the end, like Teams.
+        let last = text.rsplit('\n').next().unwrap_or_default().chars().count() as u32;
+        let end = Position::new(text.matches('\n').count() as u32, last);
         self.editing = Some(message);
-        self.reply_to = None;
         self.input.update(cx, |input, cx| {
             input.set_value(text, window, cx);
-            input.focus(window, cx);
+            input.set_cursor_position(end, window, cx);
         });
         cx.notify();
     }
@@ -164,12 +172,13 @@ impl Composer {
         cx.notify();
     }
 
+    /// Esc: leaves edit mode first, then the reply or quote.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let was_editing = self.editing.take().is_some();
-        self.reply_to = None;
-        self.quote = None;
-        if was_editing {
+        if self.editing.take().is_some() {
             self.input.update(cx, |input, cx| input.set_value("", window, cx));
+        } else {
+            self.reply_to = None;
+            self.quote = None;
         }
         cx.notify();
     }
@@ -204,22 +213,49 @@ impl Composer {
         cx.notify();
     }
 
+    /// Attaches an image (pasted or dropped): a thumbnail until it goes with the next message.
+    fn attach_image(&mut self, image: Arc<Image>) -> bool {
+        let bytes = image.bytes().to_vec();
+        let Ok(size) = imagesize::blob_size(&bytes) else { return false };
+        self.images.push((PastedImage { bytes, width: size.width as u32, height: size.height as u32 }, image));
+        true
+    }
+
     /// Paste handler: images are attached (shown as thumbnails until sent).
     pub fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
         let mut handled = false;
         for entry in item.entries() {
             if let ClipboardEntry::Image(image) = entry {
-                let bytes = image.bytes().to_vec();
-                let Ok(size) = imagesize::blob_size(&bytes) else { continue };
-                let pasted = PastedImage { bytes, width: size.width as u32, height: size.height as u32 };
-                self.images.push((pasted, Arc::new(image.clone())));
-                handled = true;
+                handled |= self.attach_image(Arc::new(image.clone()));
             }
         }
         if handled {
             cx.notify();
         }
         handled
+    }
+
+    /// Files dropped on the conversation: images attach like a paste; nothing is sent.
+    pub fn drop_files(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let read = cx.background_spawn(async move {
+            paths.iter().map(|p| dropped_image(p).and_then(|format| Some(Image::from_bytes(format, read_image(p).ok()?)))).collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let images = read.await;
+            this.update_in(cx, |this, window, cx| {
+                let mut skipped = false;
+                for image in images {
+                    skipped |= !image.is_some_and(|i| this.attach_image(Arc::new(i)));
+                }
+                // shortcut: no file upload (OneDrive/SharePoint) in the composer yet; add it with file attachments.
+                if skipped {
+                    this.error = Some("Only images can be attached for now".into());
+                }
+                this.focus(window, cx);
+                cx.notify();
+            })
+        })
+        .detach();
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -422,6 +458,13 @@ impl Render for Composer {
             .flex()
             .flex_col()
             .gap(SPACE_1)
+            // Capture: the textarea's own Up (cursor up) would take it first.
+            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                if this.editing.is_none() && this.images.is_empty() && this.input.read(cx).value().is_empty() {
+                    cx.stop_propagation();
+                    cx.emit(EditLast(this.reply_to.as_ref().map(|(root, _)| root.clone())));
+                }
+            }))
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" && (this.editing.is_some() || this.reply_to.is_some() || this.quote.is_some()) {
                     this.cancel(window, cx);
@@ -529,6 +572,46 @@ impl Render for Composer {
     }
 }
 
+/// The format a dropped file attaches as (HEIC is converted to JPEG); `None`: not an image.
+fn dropped_image(path: &Path) -> Option<ImageFormat> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => ImageFormat::Png,
+        "jpg" | "jpeg" | "heic" => ImageFormat::Jpeg,
+        "gif" => ImageFormat::Gif,
+        "webp" => ImageFormat::Webp,
+        _ => return None,
+    })
+}
+
+/// A dropped image's bytes; HEIC (iPhone photos) goes through macOS `sips`, as nothing here decodes it.
+fn read_image(path: &Path) -> std::io::Result<Vec<u8>> {
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("heic")) {
+        return std::fs::read(path);
+    }
+    let out = std::env::temp_dir().join(format!("parley-drop-{}.jpg", std::process::id()));
+    let status = std::process::Command::new("sips").args(["-s", "format", "jpeg"]).arg(path).arg("--out").arg(&out).output()?.status;
+    let bytes = if status.success() { std::fs::read(&out) } else { Err(std::io::Error::other("sips failed")) };
+    _ = std::fs::remove_file(&out);
+    bytes
+}
+
+/// The message Up edits: our newest editable one, in thread `root` (a channel reply box), among
+/// a channel's posts (`root` None in a channel), or anywhere in a chat.
+pub fn last_editable<'a>(messages: &'a [Message], me: &str, is_channel: bool, root: Option<&str>) -> Option<&'a Message> {
+    messages
+        .iter()
+        .filter(|m| m.sender_mri().ends_with(me) && !m.is_deleted() && matches!(m.message_type.as_str(), "RichText/Html" | "Text"))
+        .filter(|m| {
+            let thread = m.thread_root().filter(|r| *r != m.id);
+            match root {
+                Some(root) => thread == Some(root) && m.id != root,
+                None => !is_channel || thread.is_none(),
+            }
+        })
+        .max_by_key(|m| m.arrival_ms())
+}
+
 /// What a group mention is, next to its name in the suggestions.
 fn group_label(mention_type: &str) -> Option<&'static str> {
     match mention_type {
@@ -581,5 +664,52 @@ mod tests {
         let (groups, team) = group_mentions(&sidebar, "19:g@thread.v2");
         assert_eq!((groups[0].mention_type.as_str(), groups[0].mri.as_str(), team), ("everyone", "19:g@thread.v2", None));
         assert!(group_mentions(&sidebar, "19:x@unq.gbl.spaces").0.is_empty());
+    }
+
+    #[test]
+    fn up_edits_our_newest_editable_message() {
+        let m = |id: &str, from: &str, kind: &str, root: Option<&str>| Message {
+            id: id.into(),
+            from: format!("https://x/contacts/{from}"),
+            message_type: kind.into(),
+            root_message_id: root.map(Into::into),
+            ..Default::default()
+        };
+        let mut deleted = m("6", "8:orgid:me", "RichText/Html", None);
+        deleted.properties = serde_json::json!({"deletetime": 1});
+        let chat = [
+            m("1", "8:orgid:me", "Text", None),
+            m("2", "8:orgid:me", "RichText/Html", None),
+            m("3", "8:orgid:jane", "RichText/Html", None),
+            m("4", "8:orgid:me", "ThreadActivity/AddMember", None),
+            m("5", "8:orgid:me", "Event/Call", None),
+            deleted,
+        ];
+        let pick = |msgs: &[Message], channel, root| last_editable(msgs, "me", channel, root).map(|m| m.id.clone());
+        assert_eq!(pick(&chat, false, None).as_deref(), Some("2"), "skips others', system and deleted");
+        assert_eq!(pick(&chat[2..], false, None), None, "nothing of ours");
+        let channel = [
+            m("10", "8:orgid:me", "RichText/Html", Some("10")),
+            m("11", "8:orgid:me", "RichText/Html", Some("10")),
+            m("20", "8:orgid:jane", "RichText/Html", Some("20")),
+            m("21", "8:orgid:me", "RichText/Html", Some("20")),
+            m("30", "8:orgid:jane", "RichText/Html", None),
+        ];
+        assert_eq!(pick(&channel, true, None).as_deref(), Some("10"), "posts only");
+        assert_eq!(pick(&channel, true, Some("10")).as_deref(), Some("11"), "a reply in that thread, not its post");
+        assert_eq!(pick(&channel, true, Some("20")).as_deref(), Some("21"));
+        assert_eq!(pick(&channel, true, Some("30")), None);
+    }
+
+    #[test]
+    fn dropped_files_attach_only_images() {
+        let kind = |p: &str| dropped_image(Path::new(p));
+        assert_eq!(kind("/a/shot.PNG"), Some(ImageFormat::Png));
+        assert_eq!(kind("photo.jpeg"), Some(ImageFormat::Jpeg));
+        assert_eq!(kind("IMG_1.heic"), Some(ImageFormat::Jpeg), "converted first");
+        assert_eq!(kind("a.gif"), Some(ImageFormat::Gif));
+        assert_eq!(kind("a.webp"), Some(ImageFormat::Webp));
+        assert_eq!(kind("report.pdf"), None);
+        assert_eq!(kind("png"), None, "no extension");
     }
 }
