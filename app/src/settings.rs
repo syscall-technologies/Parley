@@ -34,11 +34,13 @@ pub struct Settings {
     pub accent: Accent,
     /// The window chrome's backdrop: plain, tinted or a gradient of the accent.
     pub backdrop: Backdrop,
+    /// Decorative motion (messages sliding in, smooth scrolling, floating call reactions); opt-in.
+    pub animations: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { show_hidden_chats: false, theme: ThemePref::default(), show_resource_bar: true, notifications: true, notify_mentions_only: false, message_layout: MessageLayout::default(), mic_device: None, speaker_device: None, camera_device: None, echo_cancellation: false, noise_suppression: false, share_resolution: ShareResolution::default(), share_frame_rate: ShareFrameRate::default(), zoom: 100, accent: Accent::default(), backdrop: Backdrop::default() }
+        Self { show_hidden_chats: false, theme: ThemePref::default(), show_resource_bar: true, notifications: true, notify_mentions_only: false, message_layout: MessageLayout::default(), mic_device: None, speaker_device: None, camera_device: None, echo_cancellation: false, noise_suppression: false, share_resolution: ShareResolution::default(), share_frame_rate: ShareFrameRate::default(), zoom: 100, accent: Accent::default(), backdrop: Backdrop::default(), animations: false }
     }
 }
 
@@ -189,6 +191,19 @@ pub enum MessageLayout {
     /// Ours right-aligned, everyone in bubbles (Messages); the Mac look's default.
     #[default]
     Bubbles,
+}
+
+/// Settings › Animations, for views without the settings (`Animations::on`); macOS Reduce Motion
+/// still wins where it applies.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Animations(pub bool);
+
+impl gpui::Global for Animations {}
+
+impl Animations {
+    pub fn on(cx: &gpui::App) -> bool {
+        cx.try_global::<Self>().is_some_and(|a| a.0)
+    }
 }
 
 impl gpui::Global for MessageLayout {}

@@ -66,6 +66,17 @@ pub fn reduce_transparency() -> bool {
     true
 }
 
+/// Accessibility's Reduce Motion: no slides, fades at most.
+#[cfg(target_os = "macos")]
+pub fn reduce_motion() -> bool {
+    objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn reduce_motion() -> bool {
+    false
+}
+
 /// Seconds since the last keyboard/mouse input anywhere on the system.
 #[cfg(target_os = "macos")]
 pub fn idle_seconds() -> f64 {
