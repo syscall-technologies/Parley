@@ -6,10 +6,11 @@ use gpui_component::{ActiveTheme, Root};
 
 use crate::shell::Shell;
 
-/// The main window's shell (set when it opens), and the settings window while it is open.
+/// The main window and its shell (set when it opens), and the settings window while it is open.
 #[derive(Default)]
 pub struct Handles {
     pub shell: Option<WeakEntity<Shell>>,
+    pub main: Option<AnyWindowHandle>,
     window: Option<AnyWindowHandle>,
 }
 

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Context, Div, Entity, FontWeight, Hsla, ListAlignment, ListState,
+    Animation, AnimationExt, AnyElement, App, Bounds, Context, Div, Entity, FontWeight, Hsla, ListAlignment, ListState, Pixels,
     PromptLevel, SharedString, SystemNotification, Window, deferred, div, list, prelude::*, pulsating_between, px, rems, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants};
@@ -250,6 +250,10 @@ pub struct Shell {
     /// The call in progress (M11) and whether its screen is up (else a bar to return).
     call: Option<Entity<CallView>>,
     call_visible: bool,
+    /// The call's own window, when calls open in one (`Settings::call_window`).
+    call_window: Option<gpui::AnyWindowHandle>,
+    /// `watch_window` runs for each main window; the quit hook is added once.
+    quit_hooked: bool,
     /// The pre-join screen and the meeting it joins; it covers the window like the call screen.
     prejoin: Option<(Entity<PreJoinView>, teams_core::calling::MeetingRef)>,
     /// Settings → Devices: (inputs, outputs), listed when the page is first shown.
@@ -343,6 +347,8 @@ impl Shell {
             calls: None,
             call: None,
             call_visible: false,
+            call_window: None,
+            quit_hooked: false,
             prejoin: None,
             audio_devices: None,
             cameras: Vec::new(),
@@ -407,19 +413,40 @@ impl Shell {
     pub fn watch_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window_active = window.is_window_active();
         cx.observe_window_activation(window, |shell, window, cx| shell.set_window_active(window.is_window_active(), cx)).detach();
-        // A call is always left, whatever ends the app: closing the window or quitting.
+        // A call is always left, whatever ends the app: closing the window or quitting. A call
+        // in its own window goes on: the main window only hides (the Dock or menu bar icon brings it back).
         let shell = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
-            if let Some(shell) = shell.upgrade() {
-                shell.read(cx).leave_call_blocking(cx);
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(shell) = shell.upgrade() else { return true };
+            if shell.read(cx).call_window.is_some() {
+                crate::platform::hide_window(window);
+                return false;
             }
+            shell.read(cx).leave_call_blocking(cx);
             true
         });
-        cx.on_app_quit(|shell, cx| {
-            shell.leave_call_blocking(cx);
-            async {}
-        })
-        .detach();
+        if !std::mem::replace(&mut self.quit_hooked, true) {
+            cx.on_app_quit(|shell, cx| {
+                shell.leave_call_blocking(cx);
+                async {}
+            })
+            .detach();
+        }
+    }
+
+    /// The call window was closed: it leaves the call, as in Teams, and its frame is kept for the next one.
+    pub fn call_window_closed(&mut self, frame: Bounds<Pixels>, cx: &mut Context<Self>) {
+        self.call_window = None;
+        log::info!("call: call window closed, leaving");
+        self.update_settings(cx, |s| s.call_window_bounds = Some(crate::call_window::frame(frame)));
+        self.leave_call(cx);
+    }
+
+    /// Brings the call's window to the front (call bar, Window menu); false without one.
+    pub fn show_call_window(&self, cx: &mut App) -> bool {
+        let Some(window) = self.call_window else { return false };
+        log::info!("call: call window to the front");
+        window.update(cx, |_, window, _| window.activate_window()).is_ok()
     }
 
     /// Leaves the running call, if any (menu bar icon).
@@ -449,7 +476,9 @@ impl Shell {
     fn start_call(&mut self, target: CallTarget, title: SharedString, join: JoinOptions, cx: &mut Context<Self>) {
         let Some(backend) = self.backend() else { return };
         if self.call.is_some() {
-            self.call_visible = true;
+            if !self.show_call_window(cx) {
+                self.call_visible = true;
+            }
             cx.notify();
             return;
         }
@@ -486,17 +515,41 @@ impl Shell {
         cx.subscribe(&view, |shell, _, _: &CallClosed, cx| {
             shell.call = None;
             shell.call_visible = false;
+            // Left from the call screen or the bar: the window goes with the call.
+            if let Some(window) = shell.call_window.take() {
+                let frame = window.update(cx, |_, window, _| {
+                    let frame = window.window_bounds().get_bounds();
+                    window.remove_window();
+                    frame
+                });
+                if let Ok(frame) = frame {
+                    shell.update_settings(cx, |s| s.call_window_bounds = Some(crate::call_window::frame(frame)));
+                }
+            }
             cx.notify();
         })
         .detach();
         cx.subscribe(&view, |shell, _, _: &CallMinimized, cx| {
             shell.call_visible = false;
+            // Back to chats from a call window: the main window comes to the front.
+            if shell.call_window.is_some() {
+                cx.defer(crate::show_main_window);
+            }
             cx.notify();
         })
         .detach();
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        // `PARLEY_DEBUG_CALL_WINDOW=off|on` overrides the setting (private instances must not change Boss's).
+        let separate = match std::env::var("PARLEY_DEBUG_CALL_WINDOW").as_deref() {
+            Ok("off") => false,
+            Ok("on") => true,
+            _ => self.settings.call_window,
+        };
+        if separate {
+            self.call_window = crate::call_window::open(view.clone(), cx.entity().downgrade(), self.settings.call_window_bounds, cx);
+        }
         self.call = Some(view);
-        self.call_visible = true;
+        self.call_visible = self.call_window.is_none();
         cx.notify();
     }
 
@@ -554,7 +607,8 @@ impl Shell {
 
     fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
         self.window_active = active;
-        if let Some(call) = self.call.clone() {
+        // A call in its own window follows that window instead.
+        if let Some(call) = self.call.clone().filter(|_| self.call_window.is_none()) {
             call.update(cx, |call, cx| call.set_window_active(active, cx));
         }
         let Some(view) = self.conversation.clone() else { return };
@@ -787,6 +841,8 @@ impl Shell {
                 // `call:echo` (test call) or `call:dev` (the dev meeting); left after 60 s,
                 // so a killed screenshot instance never leaves a call behind. `call:dev:<n>`:
                 // n calls in a row, each after 90 s idle (memory checks across calls in one process).
+                // `call:dev:close`: the call window is closed after 40 s, as with its red button.
+                let close = what.ends_with(":close");
                 let (what, cycles) = what.split_once(':').map_or((what, 1), |(w, n)| (w, n.parse().unwrap_or(1).clamp(1, 5)));
                 let what = what.to_string();
                 cx.spawn(async move |this, cx| {
@@ -803,6 +859,14 @@ impl Shell {
                         });
                         if joined.is_err() {
                             break;
+                        }
+                        if close {
+                            cx.background_executor().timer(Duration::from_secs(40)).await;
+                            let _ = this.update(cx, |shell, cx| {
+                                if let Some(w) = shell.call_window {
+                                    let _ = w.update(cx, |_, window, _| crate::platform::perform_close(window));
+                                }
+                            });
                         }
                         cx.background_executor().timer(Duration::from_secs(60)).await;
                         let _ = this.update(cx, |shell, cx| {
@@ -2148,6 +2212,15 @@ impl Shell {
                     .small()
                     .disabled(self.call.is_some())
                     .on_click(cx.listener(|shell, _, _, cx| shell.start_call(CallTarget::EchoTest, "Test call".into(), JoinOptions::default(), cx)))
+                    .into_any_element(),
+                theme,
+            ))
+            .child(setting(
+                "Open meetings in a separate window",
+                "Calls get a window of their own, next to your chats. Used from the next call on.",
+                Switch::new("call-window")
+                    .checked(self.settings.call_window)
+                    .on_change(cx.listener(|shell, v: &bool, _, cx| shell.update_settings(cx, |s| s.call_window = *v)))
                     .into_any_element(),
                 theme,
             ))
@@ -3817,6 +3890,20 @@ fn chip(label: &'static str, active: bool, selection: Hsla, on_selection: Hsla, 
         .child(label)
 }
 
+/// A full-window page's bare toolbar strip: the traffic lights' row, the title centred, draggable.
+pub fn title_strip(title: SharedString, cx: &App) -> gpui::Stateful<Div> {
+    drag_area()
+        .h(px(crate::TOOLBAR_H))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(cx.theme().muted_foreground)
+        .child(title)
+}
+
 /// Empty toolbar space that moves the window, and zooms it on a double click (the title bar's
 /// job: the window's title bar is transparent, the app draws the toolbar row).
 pub fn drag_area() -> gpui::Stateful<Div> {
@@ -3960,8 +4047,29 @@ impl Render for Shell {
         window.set_window_title(&window_title);
         let prejoin = self.prejoin.as_ref().map(|(p, _)| p.clone());
         let palette = theme::palette(cx);
+        let popped_out = self.call_window.is_some();
         let call_bar = self.call.clone().filter(|_| !self.call_visible).map(|call| {
             let c = call.read(cx);
+            // A call in its own window: Mute and Leave right here too.
+            let actions = popped_out.then(|| {
+                let action = |id: &'static str, label: &'static str| {
+                    div().id(id).px(SPACE_2).rounded(px(4.)).font_weight(FontWeight::SEMIBOLD).cursor_pointer().hover(|d| d.bg(gpui::white().opacity(0.18))).child(label)
+                };
+                let mute = call.clone();
+                let leave = call.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(SPACE_1)
+                    .child(action("call-bar-mute", if c.muted() { "Unmute" } else { "Mute" }).on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        mute.update(cx, |c, cx| c.toggle_mute(cx));
+                    }))
+                    .child(action("call-bar-leave", "Leave").bg(rgb(crate::call::LEAVE)).text_color(gpui::white()).on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        leave.update(cx, |c, cx| c.leave(cx));
+                    }))
+            });
             div()
                 .id("call-return")
                 .flex()
@@ -3974,26 +4082,17 @@ impl Render for Shell {
                 .text_sm()
                 .cursor_pointer()
                 .child(format!("{} · {}", c.title(), c.timer()))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("Return to call"))
+                .child(div().flex().items_center().gap(SPACE_3).child(div().font_weight(FontWeight::SEMIBOLD).child(if popped_out { "Show call" } else { "Return to call" })).children(actions))
                 .on_click(cx.listener(|shell, _, _, cx| {
-                    shell.call_visible = true;
+                    if !shell.show_call_window(cx) {
+                        shell.call_visible = true;
+                    }
                     cx.notify();
                 }))
         });
         // Full-window pages (signed out, pre-join, the call) get a bare toolbar strip: the traffic
         // lights' row, the window's title centred, draggable.
-        let strip = |title: SharedString, cx: &App| {
-            drag_area()
-                .h(px(crate::TOOLBAR_H))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(cx.theme().muted_foreground)
-                .child(title)
-        };
+        let strip = title_strip;
         let full_page = |title: SharedString, page: AnyElement, cx: &App| {
             div().size_full().flex().flex_col().bg(cx.theme().background).child(strip(title, cx)).child(div().flex_1().min_h_0().child(page)).into_any_element()
         };
