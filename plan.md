@@ -75,6 +75,7 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
   - [ ] @mentions, including @team and @channel.
   - [ ] Reactions, edit and delete, reply and forward, pin and save messages.
   - [ ] Read receipts, typing indicators.
+  - [ ] Last-read line, "New messages" jump button, slide-up animation for live messages (Boss, 2026-11-23).
   - [ ] Chat management: mute, hide, pin chats, rename group chats, add or remove people.
   - [ ] Adaptive Cards and bot messages.
   - [ ] Message translation, if your tenant enables it.
