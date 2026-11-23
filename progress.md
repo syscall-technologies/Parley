@@ -57,7 +57,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
   - `PARLEY_DEBUG_SIGNED_OUT=1` (the welcome screen; the session isn't read)
   - `RUST_LOG=…`
   - Screenshots: `target/tmp/shot.sh` runs a private instance and closes only its own PID.
-  - `PARLEY_DEBUG_CLICKS="wait:20;move:x,y;left:x,y;right:x,y;key:escape"`: real mouse and key input through gpui (`Window::dispatch_event`), for click tests without Accessibility access. Points are from the content's top-left, 28 pt under the window's title bar; steps are 1.5 s apart, counted from sign-in.
+  - `PARLEY_DEBUG_CLICKS="wait:20;move:x,y;left:x,y;right:x,y;key:escape"`: real mouse and key input through gpui (`Window::dispatch_event`), for click tests without Accessibility access. Points are from the window's top-left (the content runs under the transparent title bar; checked 2026-11-23); steps are 1.5 s apart, counted from sign-in. `file:x,y,path[|path…]` drags files in from Finder and holds them; `release:x,y` drops them; `drop:x,y,path[|path…]` drags and drops in one step (reliable while Boss uses the Mac).
   - `PARLEY_DEBUG_TRAY="<secs>:<menu item title>|close|shot:<png>;…"`: presses menu bar icon items through the real menu (for when a menu bar manager such as Thaw hides the icon), closes the window, or saves the icon as PNG; each step logs the menu.
   - `PARLEY_DEBUG_SHARE_ONLY=<title>`: the share picker lists only that source (e.g. `Parley share test` from `tools/share-test-window.swift`), for scripted share clicks.
 - Requirements:
@@ -124,6 +124,157 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-23: two Metal drawables per window; the viewer takes Esc after a click and blocks clicks
+- **Drawables (own commit, easy to revert):** gpui sets `maximumDrawableCount` to 3 and doesn't expose it, so `platform::double_buffer` sets 2 on the window's `CAMetalLayer` via objc after the main and call windows open. `PARLEY_DEBUG_DRAWABLES=3` restores gpui's three for A/B checks, and `PARLEY_DEBUG_WINDOW=<w>x<h>` opens the main window at a given size.
+- **Measured:** optimized build with debug assertions (`CARGO_TARGET_DIR=target/memfix-opt CARGO_PROFILE_DEV_OPT_LEVEL=3`; reads the keychain without a prompt). Window 2560×1410 pt on the 144 Hz 5K display. The long group chat was open, Animations on, with 30 scroll steps. A temporary probe redrew the chat every frame and logged frame intervals per 600 frames; it is not committed.
+
+| | 3 drawables | 2 drawables |
+|---|---|---|
+| Footprint | ~320 MB | ~237 MB |
+| IOSurface | 169 MB (3 × 56 MB drawables + small) | 113 MB (2 × 56 MB) |
+| Frames over 10.5 ms (1.5 refreshes), median per 600 | ~5 (0.8 %) | ~12 (2 %) |
+| p99 frame interval | ~10 ms | ~13 ms |
+
+  Both p50s are 6.94 ms, the full 144 Hz. Two drawables roughly double the late frames under constant redraw; this wasn't judged by eye. No meeting video run: joining the dev meeting changes account state.
+- **Viewer opened by clicking an inline image:** the image's text view took focus back for its selection when the click ended, so Esc and ‹ › keys didn't reach the viewer. The viewer now takes focus again after the click (`defer_in`). Real for mouse clicks: it is the same gpui input path that scripted clicks use.
+- **Clicks went through the viewer:** a click on the open viewer reached the message under it and could open another image. The viewer now `occlude`s.
+- **Checked:** with scripted clicks, image 1 → Esc → image 2 → Esc, twice over, all open and close.
+
+## 2026-11-23: memory fix 3: the viewer keeps three images, a smaller inline budget, the second inline image opens again
+- **Second inline image wouldn't open** (Jan's 17:14 message, Grafana screenshot): the HTML view gives every paragraph of one view the same element id (no source spans). `flow_chunks` already split paragraphs with code or text beside an image, but not image-only ones, so both clickable screenshots shared one view and click state, and only the first opened. Not new: 3aeaf7d already did it. Now `is_flow` also counts a clickable image (`href="image:`), so each gets its own view. Test: `each_clickable_image_gets_its_own_view`; checked with scripted clicks (both now open). The "cropped" look is the image itself: 1122×900 drawn at exactly 374×300 pt.
+- **Viewer ring:** the viewer has its own image store, outside the budget. Each frame it keeps only:
+  - the current image and its ‹ › neighbours (decoded ahead, at window × scale × zoom);
+  - the strip's 256 px thumbnails.
+  Everything else it decoded is dropped together with its GPU texture (`keep_viewer` → `App::drop_image`). Closing the viewer frees all of it, and so does leaving the chat (`on_release`). An image still downloading when it's dropped is discarded on arrival. Viewer decodes run one at a time, since each briefly holds the full-size original.
+- **Inline images:** decoded at 800 px (2 × `IMAGE_BOX`, sharp on Retina), budget 48 MB (was 160 MB). Images drawn in the last second are never evicted, so a full screen can't thrash; the budget overshoots instead. Tests: `on_screen_images_are_not_evicted`, `viewer_ring_keeps_only_what_it_is_told`.
+- **IOSurface (Boss: 169 MB):** `vmmap` on PID 95190 shows three 5120×2820 `CAMetalLayer Display Drawable` surfaces at 56.3 MB each. That is gpui's triple buffering (`set_maximum_drawable_count(3)` in gpui-apple), so it follows the window size. Two drawables would save 56 MB at a near-full-screen 5K size but risks dropped frames; not changed (design call).
+- **Dev aid:** `PARLEY_DEBUG_VIEWER=<seconds>` opens the viewer on the newest attachment image that long after the chat shows (a baseline first).
+- **Measured:** debug builds (a release copy can stall on a Keychain prompt). Channel 66dc… (11 attachment images), viewer opened at 40 s, Left ×25 (10 distinct images), Esc; `footprint` every 3 s:
+
+| | 63e9be4 | After |
+|---|---|---|
+| Baseline before opening | 137 MB (Malloc Small 62, Large 2, GPU 10, IOSurface 33) | 132 MB (64, 2, 8.5, 33) |
+| Peak (first decode) | 299 MB (Large 110, Small 81, GPU 45) | 262 MB (Large 107, Small 77, GPU 18) |
+| While stepping | 234-241 MB | 170-180 MB |
+| ~30 s after closing | 231 MB (Small 76, Large 48, GPU 45, IOSurface 33) | 149 MB (Small 62, Large 11, GPU 10, IOSurface 33) |
+
+- **Left:**
+  - **Opening peak:** about 130 MB above baseline for a moment, from decoding a full-size original before downscaling it.
+  - **IOSurface:** the drawables are as above.
+  - **Release build:** not re-measured.
+  - **Esc after a link click:** in scripted runs Esc didn't close a viewer opened from an inline-image click (it does when the viewer is opened otherwise). Not looked into.
+
+## 2026-11-23: memory fix 2: image viewer and image cache free what they no longer show
+- **Cause (Boss, 3aeaf7d build):** stepping through images in the viewer reached 623 MB (IOAccelerator 221 MB, Malloc Large 217 MB). The viewer decoded every original at full size, and gpui's asset cache plus its GPU atlas kept each one for the life of the app; our LRU only held the encoded bytes.
+- **Fix:**
+  - **Our own decoding:** `ImageCache` decodes message and viewer images itself (`backend::decode`: EXIF orientation applied, BGRA like gpui) and hands gpui an `ImageSource::Render`, so gpui never caches them.
+  - **Decoded-size budget:** the cache budget now counts decoded pixels, 160 MB.
+  - **Eviction frees the GPU too:** evicted images are queued and dropped from the GPU atlas on the UI thread (`take_released` → `App::drop_image`, in the image-ready loop in `shell.rs`).
+  - **Viewer:** decodes at most window × scale factor × zoom, rounded up to 512 px (`viewer_px`). Moving to another image or closing the viewer forgets every decoded size of the old one and drops its textures (`show_in_viewer`).
+  - **Attachment thumbnails and the viewer strip:** 800 px (2 × `IMAGE_BOX`), one shared decode.
+  - **Save and Copy:** still fetch the original.
+  - **Tests:** `decode_caps_size_and_keeps_gif_animation`, plus eviction and forget checks in `image_cache_retries_failures_and_drops_least_used`.
+- **Dev aid:** `PARLEY_DEBUG_VIEWER=1` opens the viewer on the conversation's newest attachment image (scripted clicks don't open inline-image links). `RUST_LOG=parley::conversation=debug` logs each image the viewer shows.
+- **Measured:** debug builds, because a renamed release binary stalls on a Keychain prompt. Private instance on the channel with the most attachment images loaded (66dc…, 11 images; no chat had 20 loaded, and none could be added read-only). Viewer opened on the newest image, Left 25× (10 distinct steps), Esc; `footprint` every 3 s for 150 s:
+
+| | Before (3aeaf7d) | After |
+|---|---|---|
+| Peak | 392 MB | 306 MB |
+| After closing the viewer | 330 MB | 228 MB |
+| IOAccelerator (GPU) at end | 105 MB | 45 MB |
+| Malloc Large at end | 94 MB | 39 MB (within the cache budget) |
+
+- **Left:** before, memory grew with every distinct image viewed; now it stays within the 160 MB decoded budget plus as much GPU memory, and drops when the viewer moves on. Avatars and composer thumbnails still go through gpui's cache (small: 96 px and 256 px). Not re-measured as a release build or with 20+ images.
+
+## 2026-11-23: memory fix: images are drawn downscaled (286 MB steady, 732 MB peak before)
+- **Cause:** gpui decodes every image it draws at full resolution and keeps it in its asset cache (and the GPU atlas) for the life of the app; our `ImageCache` LRU drops only the encoded bytes. A 12 MP photo or a Retina screenshot costs ~45-50 MB of RAM plus as much of GPU memory, even shown in a 670 pt bubble or as a 64 pt composer thumbnail. Boss's run (PID 19513, `heap -s`): 5 live blocks of exactly 42,106,880 bytes (a ~4096×2570 screenshot decoded as RGBA), 202 MB of the 286 MB footprint. The upload path was checked too: a 40 MB file adds 40-50 MB only while it uploads, then it is freed.
+- **Not one commit:** inline images have been decoded full size since 2026-11-02. The 90-130 MB measured on 2026-11-05 had no big images on screen. composer2 and attach (2026-11-23) added drag and drop and the paperclip, which made big photos and screenshots common in the composer and in sent messages, so no bisect was run.
+- **Fix:** `ImageCache::resolve` (message images, attachment thumbnails, GIF picker) now downscales anything over `SHOWN_MAX_PX` = 1600 px before gpui sees it, and animated GIFs are left as they are. The image viewer uses the new `resolve_full`, so it keeps full resolution for zoom. Composer thumbnails go through the new `backend::thumbnail` (256 px), and the original bytes are still what gets uploaded. Unit test `thumbnails_are_small_and_keep_small_or_broken_images`.
+- **Measured** (release, private instance, `PARLEY_DEBUG_SEND_DRY=1`, `footprint` every 3-5 s; files in `target/tmp/memfix/`):
+
+| Scenario | Before (cd841f6) peak / end | After peak / end |
+|---|---|---|
+| Idle, no chat open, 3 min | n/a (parser bug) / 93 MB | not re-run |
+| Chat with the most images (124 small), 2.5 min | 164 / 131 MB | not re-run (no image over 1600 px) |
+| Notes (with a Retina screenshot) + drop 40 MB file + drop 12 MP photo, 2 min | 279 / 232 MB (Malloc Large 47 MB, IOAccelerator 60 MB) | 185 / 157 MB (no Malloc Large, IOAccelerator 10 MB) |
+| Boss's session (attach + browsing) | 732 / 286 MB (5 × 42 MB Malloc Large) | not reproducible privately; expected ~120 MB (5 × ≤6.4 MB) |
+
+- **Left:** gpui's asset cache still never evicts, so each distinct image viewed stays decoded (now ≤10 MB each). The image viewer still decodes at full size. A real fix needs `remove_asset`/`drop_image` when our LRU evicts, which is a design change. The peak during a whole-file upload (file size × ~2 for a moment) is unchanged.
+
+## 2026-11-23: one-click Attach button and real file attachments
+
+- **Paperclip** in the composer's field, before emoji (same ghost `toolbar_button` size and hover). One click opens the macOS open panel directly (`prompt_for_paths`, several files allowed); tooltip "Attach files (⌥⌘O)"; ⌥⌘O does the same while focus is in the composer (`composer::AttachFiles`, key context `Composer`). Parley has one composer for posts, chats and thread replies, so replies get it too.
+- **Picked and dropped files take the same path** (`Composer::drop_files`): images attach inline as before (AMS); any other file becomes a real attachment. "Only images can be attached for now" is gone.
+- **Uploads like Teams** (`teams::upload`, `share_with`, `file_entry`; `Backend::upload_file`): chats go to our OneDrive's "Microsoft Teams Chat Files" (Graph simple PUT up to 4 MB, an upload session above), shared with the chat's members through a "specific people" edit link; channels go to the channel's SharePoint folder (`files_folder`). `conflictBehavior=rename` gives "name 1.txt" like Teams. The message carries `properties.files` in Teams' shape (docs/protocol.md, "Sending file attachments"). Edits now keep a message's files.
+- **Chips** (gpui-component's `Attachment` card): icon, name, size and a remove x. Upload starts at once with a spinner and "Uploading…"; failures show in plain words ("Your OneDrive is full", "You don't have permission to upload here", "Couldn't read this file"…) with a red border. Send waits for uploads in progress (the Send button spins, the message goes when they finish); a failed chip blocks Send with a note until it's removed. Pure parts unit-tested: `file_chips_upload_then_send` (Uploading → Done/Failed, `ready`), `file_entry_like_teams`, and the edit test.
+- Dev aids: `PARLEY_DEBUG_SEND_DRY` now also fakes uploads (4 s, nothing sent). `PARLEY_DEBUG_CLICKS` gains `drop:x,y,paths`: it drops 0.2 s after the drag enters, because gpui checks the drop target against the last painted frame, and in `file:`/`release:`'s 1.5 s gap a real pointer move over the window can take the hover away, which made scripted drops flaky. Probe: `sendfile <conv> <path>` and `delfile <drive> <item>`.
+- **Verified live (private debug instances, `48:notes` only, tiny files; screenshots in `target/tmp/shots-attach/`):**
+  - The probe sent a .txt. Its stored `properties.files` entry has exactly the keys of a file a colleague sent from Teams, and Parley renders it as a file.
+  - Tooltip, two chips and a failed chip (missing file) in light: `1-tooltip-and-chips-light.png`.
+  - The paperclip opens the open panel in one click: `2-open-panel.png`. ⌥⌘O opens it too (the panel window appeared after the key).
+  - Chips uploading: `3-chips-uploading-light.png`.
+  - Send pressed during uploads went out 2 s later, when they finished (dry run, logged).
+  - A real UI send of a .pdf and a .txt dropped together: one message with both files, rendered in Parley (`4-sent-files-light.png`, `5-sent-files-dark-tooltip.png`).
+  - Re-sending a name already taken gave "parley-attach-test 1.txt".
+  - Cleanup: the 3 test messages were deleted (`deletetime` set). The 4 uploaded files, matched by name to their item ids, were deleted through Graph, and a GET on each now returns 404.
+- **Not verified:**
+  - Rendering in official Teams (not opened; only the key-by-key comparison).
+  - Upload sessions over 4 MB (test files stay tiny).
+  - Sharing with real chat members as recipients (only `48:notes`, which has none).
+  - Channel uploads (unit-tested only, by rule).
+  - Upload progress: a spinner only, no percent.
+  - Removing a chip doesn't delete an already uploaded file from OneDrive.
+  - The presence endpoint answered 403 "Endpoint limit exceeded" after about 15 private launches in a row; it is presence only, and those endpoints expire.
+
+## 2026-11-23: composer: Up edits my last message; drag and drop files into the chat
+
+- **Up to edit (Teams behaviour):** Up in an empty composer (no text, no attached images, not already editing) opens the existing edit flow (the menu's Edit) on our newest editable message: ours, not deleted, `RichText/Html` or `Text` (system and call events skipped). Chats: any of ours. Channels: the newest top-level post, or, while replying in a thread, our newest reply in that thread. The message is scrolled into view (`reveal`). Enter saves, Shift+Enter breaks the line, Esc cancels. Up while editing moves the cursor as usual (no stepping back, as agreed). The textarea binds Up to its own `MoveUp`, which gpui runs before key listeners, so the composer takes it with `capture_action`. The pick is `composer::last_editable` (unit-tested).
+- Edit mode now puts the cursor at the end, like Teams; it was at the start (also for the menu's Edit). Esc pops one level: it leaves edit mode and keeps a thread reply in progress; a second Esc drops the reply or quote.
+- **Drag and drop:** files dragged from Finder over the conversation pane (header, messages and composer; Parley has no separate thread pane, a thread reply goes through the same composer) show an overlay: accent border, faint accent tint, a "Drop to attach" pill. Images (png, jpg/jpeg, gif, webp, heic) attach like a paste, through the shared `Composer::attach_image`, and nothing is sent. HEIC goes through macOS `sips` to JPEG first (nothing in the app decodes it). Other files show "Only images can be attached for now": the composer has no file upload (OneDrive/SharePoint) yet. Files are read off the main thread. The type pick is `dropped_image` (unit-tested).
+- Dev aid: `PARLEY_DEBUG_CLICKS` gains `file:x,y,path[|path…]` and `release:x,y`, real `FileDropEvent`s through gpui (the same path as a Finder drag). Its points are window coordinates; the old "28 pt under the title bar" note was wrong.
+- **Verified live (private debug instances, 48:notes only, screenshots in `target/tmp/shots-composer2/`):** sent "composer2 Up test 2" with the probe; click, Up opened edit mode on it, skipping the two deleted messages below it (`1-up-edit-mode.png`); Up, Backspace ×2, Enter saved "composer2 Up test", confirmed by `probe history` (edited) and the "Edited" label (`2-edit-saved.png`); Up, Esc, Up, Esc left the composer empty, with focus kept (`3-esc-then-up.png`). A synthetic drag shows the overlay (`4-drop-overlay.png`); dropping png + jpg + heic + txt gave three thumbnails and the note, nothing sent (`5-dropped.png`). Test messages deleted afterwards.
+- **Not verified:** a real Finder drag (only the synthetic `FileDropEvent`s above); Up in a channel or thread live (posting there isn't allowed; covered by the unit test); sending a dropped image (it is the paste path from there on).
+
+## 2026-11-23: meetings in their own window (pop-out by default)
+
+- **Settings › Devices › Open meetings in a separate window** (`Settings::call_window`, on by default, also for settings saved before it existed; used from the next call). Off keeps the in-window call screen as before. `PARLEY_DEBUG_CALL_WINDOW=on|off` overrides it for private instances.
+- **Call window** (`app/src/call_window.rs`): the same `CallView` entity (stage, toolbar, panels, menus, in-call chat) re-hosted under the dark title strip (`shell::title_strip`, shared with the in-window screen), same unified titlebar and traffic lights as the main window. The title is the meeting name. It's 1100×720 and centred, and its last frame is saved (`Settings::call_window_bounds`). The in-call chat follows this window's activation.
+- **Closing it leaves the call** (red button or ⌘W; no confirm, like Teams desktop). Leave from the toolbar or the bar closes the window. ⌘W now goes through `performClose:` (`platform::perform_close`, deferred one run-loop pass so gpui can run the should-close hook) instead of `remove_window`, for every window.
+- **Main window during a pop-out call:** the call bar shows "name · timer" with Show call (it brings the call window front), Mute/Unmute and Leave. "Back to chats" in the call's More menu brings the main window front. Closing the main window only hides it (`orderOut`); the call goes on, and the Dock, the tray or Window ▸ Show Call Window bring the windows back. ⌘Q still leaves first (the quit hook now registers once).
+- **Pre-join stays in the main window:** it is already there, shares the shell's settings flow, and the call window opens at Join now. That is the smallest consistent option.
+- **Main window lookup:** `main_window()` was "any window but Settings", which could be the call window. It's now the handle saved when the main window opens (`settings_window::Handles::main`), if still open (`still_open`, unit-tested). Dock, tray, About and `PARLEY_DEBUG_CLICKS` use it.
+- **Screen sharing:** display shares already exclude all of our app's windows (`screen::filter`), the call window included. No change was needed.
+- **Verified live** (private debug instance, dev meeting only, `PARLEY_DEBUG_CALL_AUDIO=silence`, each run under 60 s). Shots are in `target/tmp/shots-popout/`:
+  - Pop-out in dark and light: the call window plus the main window with the bar.
+  - Clicking the bar (`PARLEY_DEBUG_CLICKS`) logged `call window to the front`, and the call window ended up front-most in the window list.
+  - `PARLEY_DEBUG_OPEN=call:dev:close` closes the call window through `performClose`. It logged `call window closed, leaving` and then `call: left`.
+  - ⌘Q during a pop-out call logged `call: left` before exit.
+  - Off mode (light): the call is in the main window as before, and ⌘Q leaves.
+- **Not verified:**
+  - The call window becoming key after the click. The private instance wasn't the front app (Boss was working), so key status couldn't change. Only z-order was checked.
+  - Closing the main window during a call (hide), the Window menu entry and screen sharing from the pop-out weren't clicked through.
+  - The saved frame being reused on the next call wasn't checked live.
+  - No settings-row screenshot.
+
+## 2026-11-23: fixes1123: own-send pill, notes to self in Chats, dev meeting sort, animated "Seen", Settings first open, quiet sync retries
+
+- **No "New messages" pill for our own sends** (`conversation.rs`): `set_messages` counts as at the bottom within `AT_BOTTOM_SLACK` (32 pt) of the end (`at_bottom`, unit-tested). Before, `is_scrolled_to_end` was exact, so rows that grew after layout (slide-in, the receipt moving, images) left it a few pt short. New messages from us always follow to the bottom and drop the anchor. Sending also clears the anchor: with a "Last read" anchor still set, the reload used to reveal the line again and raise the pill. Verified live in 48:notes: two messages pushed from the probe while at the bottom slid in with no pill (`shots-fixes1123/pill/`). The test messages were deleted.
+- **Notes to self in Chats** (`shell.rs` `set_data`, `csa.rs`): `48:notes` comes in CSA's `privateFeeds` (now parsed, see protocol.md), never in `chats`. It is listed as "<my name> (You)" with my picture and presence (partner = my mri), always read, sorted by its last message and openable. A Favorites pin uses the same row. CSA returned it twice, so only the first entry is used. Verified live (`shots-fixes1123/list6/`).
+- **Dev meeting no longer pinned on top:** the synthetic dev-meeting row was pushed above the sorted chats with no time. Now it and notes are extra `Chat`s that go through the one shared sort (`sort_by_recency`, which parses the time; a missing or unparsable time goes last; unit-tested). The dev meeting's time comes from its newest cached message, because its server `lastMessage` is empty (calls only). Until the thread has been opened once it sorts last.
+- **Animated "Seen"** (`render_receipt`): when the receipt shows under a different message than last time (`receipt_moved`, unit-tested), it slides down 12 pt and fades in, with the same `appear` curve and 220 ms as the message slide-in. It's gated by Settings › Animations and macOS Reduce Motion (either off: it jumps). The first receipt drawn when a chat opens doesn't animate. Log line: `seen: under <id> (moved: true)`. Not captured live (it needs a colleague reading).
+- **Settings opens immediately:** timing logs showed the device lists were built synchronously on the UI thread before the window could draw: audio 0.13–0.33 s, camera discovery (AVCaptureDeviceDiscoverySession) 1.15–2.0 s, so 1.3 s here. On Boss's machine with a cold CoreAudio or Continuity camera it's ~10 s, which fits. They're now listed on a background task, and the Devices section says "Loading…" until they arrive. Window open went from 1.32 s to 31–34 ms here, with lists filling about 2 s later. Devices are only listed, never opened.
+- **Quiet sync retries** (Boss saw "Sync failed: http: error sending request…"): `teams_core::Error::is_transient` covers connect, timeout and request errors plus 5xx/429 (unit-tested), and `backend::SyncError` carries that flag. A transient sidebar sync failure shows "Offline, reconnecting…" (not an error toast) and retries after 2, 5, 15 and 30 s, then every 60 s (`sync_retry_delay`, unit-tested). A success, or a resync that succeeds, ends the chain. Other failures say "Couldn't refresh your chats: …". The conversation refresh no longer shows a red error line for transient failures, and clears it on success. Activity, calls history and presence already only logged. The calendar shows errors only on user navigation (left as is). Retry not exercised live (needs a network drop).
+- Items 7 (Up edits last message) and 8 (drag and drop) moved to the composer2 worker. My finished item-7 patch is in `target/tmp/shots-fixes1123/item7-up-edit.patch`.
+
+## 2026-11-23: "Last read" line, New messages / jump-to-latest button, slide-in for live messages, Animations setting
+
+- **Last read line** (`conversation.rs`): when a chat opens, our horizon (`Backend::my_horizon`: `properties.consumptionhorizon` of `GET …/users/ME/conversations/{conv}`, now in protocol.md) and the first sync are awaited. The line then goes above the first newer message that isn't ours (`last_read_line`), drawn like the date divider in the accent, with that message's header forced on. The chat opens anchored at the line (`reveal` plus `anchor`, so the next refresh doesn't snap to the end). The read receipt now waits for this, so it can't move the line. The line stays while the chat is open and goes on reopen or when we send.
+- **Jump button:** scrolled up when a message arrives → an accent "New messages" pill at the bottom-right, on the trailing keyline. Scrolled more than a screen up → a plain arrow. A click eases down to the end (a fraction of the distance per frame), or jumps straight there with Animations off.
+- **Slide-in:** messages appended live at the bottom (after the opening sync) rise 12 pt and fade in over 220 ms, ease-out (`appear`). Frames are requested only while one is running. With macOS Reduce Motion they only fade. History is never animated.
+- **Settings › Appearance › Animations** (Boss: "make all animations an opt-in settings also"): off by default, saved, and applied live through the `settings::Animations` global. It gates the slide-in, the smooth scroll and the floating call reactions, which show in place when it's off or under Reduce Motion. It doesn't touch the jump/search highlight tint or the splash's loading pulse, which are functional. `PARLEY_DEBUG_ANIMATIONS=on|off` overrides it for screenshots.
+- **Verified live** with a private debug instance (`PARLEY_DEBUG_SEND_DRY`): the line on the Infra Alerts - Dev channel (light and dark), the pill after a message pushed to 48:notes while jumped up (light and dark), the arrow, and the Settings row. Shots are in `target/tmp/shots-lastread/`. The channel's horizon was unchanged afterwards, so the dry flag still skips receipts. The 48:notes test messages were deleted.
+- **Not verified:** no mid-animation frame was captured. gpui doesn't paint a window hidden behind others, so background screenshots freeze. The log shows the entrance starting only for the pushed message (`appear: <id>`). The easing is unit-tested. Clicking the pill or arrow (smooth scroll) wasn't clicked through. A line on a 1:1 or group chat wasn't seen live, because no chat had unread messages, only channels.
+
 ## 2026-11-19: applelook accents and backdrop (Boss: "try different color accents etc and grading")
 - **Accent colour** (Settings › Appearance, now the first section): a row of macOS-style dots: System (macOS's accent, indigo on Multicolor; the default), Parley indigo, Blue, Purple, Pink, Red, Orange, Yellow, Green, Graphite. Saved in `Settings.accent`; `theme::accent_colors` works out the readable variants: text/links/dots/ring/primary buttons ≥ 4.5:1 on the window and own bubbles, selected rows keep bright accents under a dark label and darken the others for white. Primary buttons now use the accent (`button_primary`; gpui-component's default was black/white). Tested for every accent, light and dark (`theme::tests`).
 - **Background** (Plain/Tinted/Gradient, `Settings.backdrop`): a faint accent wash or gradient on the sidebar, toolbar and (Tinted) list pane; messages and composer stay neutral.
@@ -139,7 +290,7 @@ These are listed in `plan.md` under "Deferred checks":
 
 ## 2026-11-19: "applelook" experiment: a Mac-native UI rework (branch `0xSeb/applelook`, not for merge unless Boss likes it)
 - Plan, token table with contrast figures, wireframe, signature and critique: `target/tmp/shots-applelook/plan.md`; before/after shots (light and dark: group chat, channel thread, Activity, Calendar, Settings; meeting dark) in `target/tmp/shots-applelook/{before,after}/`; the design review of the result in `target/tmp/shots-applelook/review.md`.
-- **Window:** transparent title bar, traffic lights inline in a 52 pt toolbar row (`TitlebarOptions { appears_transparent, traffic_light_position }`, `app_owns_titlebar_drag`), empty toolbar space drags the window and double-click zooms (`shell::drag_area`). `WindowBackgroundAppearance::Blurred` behind a translucent sidebar; opaque when Reduce Transparency is on (`platform::reduce_transparency`). Min size 760 × 480. Full-window pages (signed out, pre-join, call) get a bare draggable strip with the title.
+- **Window:** transparent title bar, traffic lights inline in a 52 pt toolbar row (`TitlebarOptions { appears_transparent, traffic_light_position }`; not `app_owns_titlebar_drag`, see 2026-11-23 window dragging), empty toolbar space drags the window and double-click zooms (`shell::drag_area`). `WindowBackgroundAppearance::Blurred` behind a translucent sidebar; opaque when Reduce Transparency is on (`platform::reduce_transparency`). Min size 760 × 480. Full-window pages (signed out, pre-join, call) get a bare draggable strip with the title.
 - **Navigation:** the rail became a Mail-like sidebar (Activity/Chat/Calendar/Calls rows with counts, the signed-in person with status, Settings gear), folding to icons under 1000 pt. The pane title and its actions sit in the toolbar over the list; the global search field moved to the toolbar's trailing edge (⌘E and ⌘F).
 - **Theme** (`theme.rs`): semantic light/dark tokens (label #1D1D1F/#F5F5F7, secondary #636366/#A1A1A6, every pair ≥ 4.5:1), the system accent (`platform::system_accent`: `NSColor.controlAccentColor`, or Parley indigo on "Multicolor"), 15 px rem so gpui's steps land on the macOS styles (11/13/15/17), message text 14 px (uiscale's 15 px was Teams' browser size).
 - **Lists:** accent-filled selection with white text, hover wash, unread = leading accent dot + bold (the row tint is gone), capsule filter toggles ("Meeting chats" → "Meetings" to fit one line), 32 pt sidebar rows.
@@ -1482,3 +1633,13 @@ The official Teams figure is uncontrolled: we don't know what Teams was doing (i
 
 ### Waiting on Boss
 - Resolved: HAR re-captured as `captures/teams2.har`; device is not enrolled.
+
+## 2026-11-23: window dragging works again (main and call window)
+
+- **Never worked since applelook (5e6e2e0):** the main and call windows set `app_owns_titlebar_drag`, so gpui reports the whole view as opaque title-bar content (`_opaqueRectForWindowMoveWhenInTitlebar`). On macOS 27 that makes `performWindowDragWithEvent:` (gpui's `start_window_move`, used by `shell::drag_area`) a no-op everywhere in the window: "Window move completed without beginning". Not the viewer occluder, not the two drawables, not the call window or the search field.
+- **Proof (Boss dragging bare AppKit test windows by hand, `target/tmp/memfix/ctl*.swift`):** a window calling `performDrag` on mouse down moves; the same window plus that override doesn't; turning the override off just for the drag (during the call, or for 0.5 s) doesn't help either.
+- **Fix:** drop `app_owns_titlebar_drag` from both windows. The transparent title bar strip (top ~28 pt) now drags natively (with edge tiling), and the rest of the 52 pt toolbar and the full-window pages' strip drag through `drag_area`'s `start_window_move`. The Settings window already had a normal title bar.
+- **Verified (own debug instance, scripted CGEvents, window frame from CGWindowList):** a drag in the top strip moved the window by 120×60 and back; a double click in the strip and in the lower toolbar each zoom once (no double toggle) and restore; clicking the Search field and the new-section button in the strip still works without moving the window. Scripted events can't drive `performWindowDragWithEvent:` (it needs a real mouse), so the lower toolbar drag is covered by Boss's hand test of the bare window only.
+- **Verified by Boss by hand (optimized build of 3072d96):** dragging the top strip and the lower toolbar, double-click zoom, and clicks in the strip all work.
+- **Not verified:** the call window and pre-join pages (no call joined; same code).
+

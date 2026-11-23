@@ -2,6 +2,7 @@ mod avatar;
 mod backend;
 mod calendar;
 mod call;
+mod call_window;
 mod calls;
 mod cards;
 mod chat_list;
@@ -38,7 +39,7 @@ use teams_core::session::{Session, http_client};
 /// The app's name as macOS shows it (app identity, menu bar, tray).
 const APP_NAME: &str = "Parley";
 
-actions!(parley, [About, Quit, Hide, HideOthers, ShowAll, ZoomIn, ZoomOut, ZoomReset, OpenSettings, CloseWindow, Minimize, ZoomWindow, BringAllToFront]);
+actions!(parley, [About, Quit, Hide, HideOthers, ShowAll, ZoomIn, ZoomOut, ZoomReset, OpenSettings, CloseWindow, Minimize, ZoomWindow, BringAllToFront, ShowCallWindow]);
 // The shell's menu commands (handled on its root, so they reach it from any focus in the main window).
 actions!(parley, [ShowActivity, ShowChat, ShowCalendar, ShowCalls, FocusSearch, NewSection]);
 
@@ -98,22 +99,27 @@ fn show_main_window(cx: &mut App) {
         let _ = window.update(cx, |_, window, _| window.activate_window());
         return;
     }
-    let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
+    // `PARLEY_DEBUG_WINDOW=<w>x<h>` (points) opens it at that size (memory checks at a large window).
+    let (w, h) = std::env::var("PARLEY_DEBUG_WINDOW").ok().and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))).unwrap_or((1280., 840.));
+    let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             // A unified toolbar: no title bar, the traffic lights inline in the app's toolbar row.
             titlebar: Some(TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(point(px(TRAFFIC_LIGHTS.x), px(TRAFFIC_LIGHTS.y))) }),
-            app_owns_titlebar_drag: true,
+            // No `app_owns_titlebar_drag`: on macOS 27 it makes `start_window_move` a no-op, so the window can't be dragged.
             // The sidebar shows the desktop through (unless Reduce Transparency is on).
             window_background: if theme::vibrant() { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Opaque },
             window_min_size: Some(size(px(760.), px(480.))),
             ..Default::default()
         },
         |window, cx| {
+            platform::double_buffer(window);
             let shell = cx.new(shell::Shell::new);
             shell.update(cx, |shell, cx| shell.watch_window(window, cx));
-            cx.default_global::<settings_window::Handles>().shell = Some(shell.downgrade());
+            let handles = cx.default_global::<settings_window::Handles>();
+            handles.shell = Some(shell.downgrade());
+            handles.main = Some(window.window_handle());
             tray::attach(&shell, cx);
             cx.new(|cx| Root::new(shell, window, cx))
         },
@@ -121,10 +127,20 @@ fn show_main_window(cx: &mut App) {
     .expect("open window");
 }
 
-/// The main window: any open window but the settings one.
+/// The main window (not the settings or the call window), while it is open.
 pub fn main_window(cx: &App) -> Option<gpui::AnyWindowHandle> {
-    let settings = settings_window::handle(cx);
-    cx.windows().into_iter().find(|w| Some(*w) != settings)
+    still_open(cx.try_global::<settings_window::Handles>().and_then(|h| h.main), &cx.windows())
+}
+
+/// `window`, if it is among the `open` ones.
+fn still_open<W: PartialEq + std::marker::Copy>(window: Option<W>, open: &[W]) -> Option<W> {
+    window.filter(|w| open.contains(w))
+}
+
+/// Window ▸ Show Call Window.
+fn show_call_window(cx: &mut App) {
+    let Some(shell) = cx.try_global::<settings_window::Handles>().and_then(|h| h.shell.clone()).and_then(|s| s.upgrade()) else { return };
+    shell.update(cx, |shell, cx| shell.show_call_window(cx));
 }
 
 /// The application menu. Quit goes through `cx.quit()`, whose quit hook leaves a running
@@ -148,7 +164,9 @@ fn app_menu(cx: &mut App) {
             }
         })
     };
-    cx.on_action(move |_: &CloseWindow, cx| on_key_window(cx, |w| w.remove_window()));
+    // As the red button: the window's should-close hook decides (a call window leaves the call).
+    cx.on_action(move |_: &CloseWindow, cx| on_key_window(cx, platform::perform_close));
+    cx.on_action(|_: &ShowCallWindow, cx| cx.defer(show_call_window));
     cx.on_action(move |_: &Minimize, cx| on_key_window(cx, |w| w.minimize_window()));
     cx.on_action(move |_: &ZoomWindow, cx| on_key_window(cx, |w| w.zoom_window()));
     cx.bind_keys([
@@ -164,6 +182,7 @@ fn app_menu(cx: &mut App) {
         KeyBinding::new("cmd-4", ShowCalls, None),
         KeyBinding::new("cmd-f", FocusSearch, None),
         KeyBinding::new("cmd-e", FocusSearch, None),
+        KeyBinding::new("alt-cmd-o", composer::AttachFiles, Some("Composer")),
     ]);
     // Cmd++ arrives as cmd-= on US layouts and as cmd-shift-= or cmd-+ on others (AZERTY).
     cx.bind_keys([
@@ -213,6 +232,8 @@ fn app_menu(cx: &mut App) {
             MenuItem::action("Minimize", Minimize),
             MenuItem::action("Zoom", ZoomWindow),
             MenuItem::separator(),
+            MenuItem::action("Show Call Window", ShowCallWindow),
+            MenuItem::separator(),
             MenuItem::action("Bring All to Front", BringAllToFront),
         ]),
     ]);
@@ -251,4 +272,15 @@ fn login() -> teams_core::Result<()> {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let grant = rt.block_on(auth::exchange_code(&http, &code, &pkce))?;
     Session::from_grant(http, grant).map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn main_window_only_while_open() {
+        // The main window is the one opened as such, not the first in the list (the call window can be).
+        assert_eq!(super::still_open(Some(2), &[5, 2]), Some(2));
+        assert_eq!(super::still_open(Some(2), &[5]), None, "closed: show_main_window opens a new one");
+        assert_eq!(super::still_open(None, &[5]), None, "the call window is never taken for it");
+    }
 }

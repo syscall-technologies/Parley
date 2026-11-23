@@ -418,8 +418,9 @@ fn flow_chunks(html: &str) -> Vec<Block> {
     chunks
 }
 
+/// A clickable image counts too: two in one view share their click state, so only the first opens.
 fn is_flow(html: &str) -> bool {
-    html.contains("<code") || (html.contains("<img") && !html_to_plain(html).is_empty())
+    html.contains("<code") || html.contains(r#"href="image:"#) || (html.contains("<img") && !html_to_plain(html).is_empty())
 }
 
 /// Top-level elements of `html`, each with the text before it; the rest goes in a last piece.
@@ -615,6 +616,28 @@ mod tests {
         let b = r#"<p><span itemscope="" itemid="1" itemtype="http://schema.skype.com/Mention">Bob</span></p>"#;
         assert_eq!(to_display_html(a), r#"<p><a href="mention:0">Jane Doe</a> hi</p>"#);
         assert_eq!(to_display_html(b), r#"<p><a href="mention:1">Bob</a></p>"#);
+    }
+
+    /// Jan's two Grafana screenshots with an emoji line between: each clickable image gets its own view.
+    #[test]
+    fn each_clickable_image_gets_its_own_view() {
+        let img = |id: &str, w: u32, h: u32| {
+            format!(r#"<p><img src="https://de-prod.asyncgw.teams.microsoft.com/v1/objects/{id}/views/imgo" itemtype="http://schema.skype.com/AMSImage" itemscope="png" width="{w}" height="{h}" alt="Bild"></p>"#)
+        };
+        let html = to_display_html(&format!(
+            r#"<p>it makes more sense:</p>{}<p>the line is yellow and green</p><p>A stack made sense <img itemtype="http://schema.skype.com/Emoji" src="https://statics.teams.cdn.office.net/e/20_f.png" alt="😄" style="width:20px; height:20px"></p>{}<p>&nbsp;</p>"#,
+            img("0-a", 2547, 893),
+            img("0-b", 1122, 900)
+        ));
+        let with_image: Vec<_> = blocks(&html)
+            .into_iter()
+            .filter_map(|b| match b {
+                Block::Html(h) => Some(h.matches(r#"href="image:"#).count()),
+                _ => None,
+            })
+            .filter(|&n| n > 0)
+            .collect();
+        assert_eq!(with_image, vec![1, 1]);
     }
 
     #[test]

@@ -66,6 +66,17 @@ pub fn reduce_transparency() -> bool {
     true
 }
 
+/// Accessibility's Reduce Motion: no slides, fades at most.
+#[cfg(target_os = "macos")]
+pub fn reduce_motion() -> bool {
+    objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn reduce_motion() -> bool {
+    false
+}
+
 /// Seconds since the last keyboard/mouse input anywhere on the system.
 #[cfg(target_os = "macos")]
 pub fn idle_seconds() -> f64 {
@@ -92,6 +103,72 @@ pub fn alert_sound() {
 
 #[cfg(not(target_os = "macos"))]
 pub fn alert_sound() {}
+
+/// A gpui window's `NSWindow`.
+#[cfg(target_os = "macos")]
+fn ns_window(window: &gpui::Window) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::AppKit(h) = HasWindowHandle::window_handle(window).ok()?.as_raw() else { return None };
+    // SAFETY: gpui's AppKit handle points at its live content view, on the main thread.
+    let view = unsafe { h.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+    view.window()
+}
+
+/// Two drawables instead of gpui's three for the window's `CAMetalLayer`: each is a full-window
+/// BGRA surface (56 MB at 5120×2820). `PARLEY_DEBUG_DRAWABLES=3` keeps gpui's (A/B checks).
+#[cfg(target_os = "macos")]
+pub fn double_buffer(window: &gpui::Window) {
+    use objc2::{msg_send, runtime::AnyObject};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let count: usize = std::env::var("PARLEY_DEBUG_DRAWABLES").ok().and_then(|n| n.parse().ok()).filter(|n| (2..=3).contains(n)).unwrap_or(2);
+    let Some(RawWindowHandle::AppKit(h)) = HasWindowHandle::window_handle(window).ok().map(|h| h.as_raw()) else { return };
+    // SAFETY: gpui's AppKit handle points at its live content view, whose backing layer is the CAMetalLayer it draws into.
+    let view = unsafe { h.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+    let Some(layer) = view.layer() else { return };
+    let layer: &AnyObject = &layer;
+    if layer.class().name().to_str() == Ok("CAMetalLayer") {
+        unsafe {
+            let _: () = msg_send![layer, setMaximumDrawableCount: count];
+            let now: usize = msg_send![layer, maximumDrawableCount];
+            log::debug!("window drawables: {now}");
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn double_buffer(_window: &gpui::Window) {}
+
+/// Closes like the red button (⌘W), so the window's should-close hook runs: the call window
+/// leaves the call, the main window hides during one. On the next run loop pass: called inside
+/// the window's update, gpui could not run the hook (it would close without it).
+#[cfg(target_os = "macos")]
+pub fn perform_close(window: &mut gpui::Window) {
+    use objc2::{msg_send, runtime::AnyObject, sel};
+    match ns_window(window) {
+        Some(w) => unsafe {
+            let _: () = msg_send![&*w, performSelector: sel!(performClose:), withObject: std::ptr::null::<AnyObject>(), afterDelay: 0.0f64];
+        },
+        None => window.remove_window(),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn perform_close(window: &mut gpui::Window) {
+    window.remove_window();
+}
+
+/// Takes the window off screen without closing it (`activate_window` brings it back).
+#[cfg(target_os = "macos")]
+pub fn hide_window(window: &gpui::Window) {
+    if let Some(w) = ns_window(window) {
+        w.orderOut(None);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn hide_window(window: &gpui::Window) {
+    window.minimize_window();
+}
 
 /// The red outline Teams draws around what we share: a borderless, transparent, click-through
 /// window over the display or window. Our own windows are excluded from the capture, so it

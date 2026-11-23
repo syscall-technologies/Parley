@@ -260,17 +260,24 @@ impl CallView {
 
     /// The raised hand and the floating reactions over `person`'s tile of `size`.
     pub fn tile_overlay(&self, person: &Person, size: (f32, f32)) -> AnyElement {
+        // Settings › Animations off, or Reduce Motion: the reaction shows in place, without floating up.
+        let animate = self.settings.animations && !crate::platform::reduce_motion();
         let floats = self.hands.reactions.on(person).map(|f| {
             let rise = size.1 * 0.6;
-            div()
+            let float = div()
                 .absolute()
                 .bottom(px(16.))
                 .left(px(size.0 / 2. - 18. + (f.id % 3) as f32 * 12. - 12.))
                 .text_size(px(32.))
-                .child(f.emoji)
+                .child(f.emoji);
+            if !animate {
+                return float.into_any_element();
+            }
+            float
                 .with_animation(ElementId::Name(format!("call-float-{}", f.id).into()), Animation::new(FLOAT), move |d, t| {
                     d.bottom(px(16. + rise * t)).opacity(if t < 0.7 { 1. } else { (1. - t) / 0.3 })
                 })
+                .into_any_element()
         });
         div()
             .absolute()

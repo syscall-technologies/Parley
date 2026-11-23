@@ -75,6 +75,7 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
   - [ ] @mentions, including @team and @channel.
   - [ ] Reactions, edit and delete, reply and forward, pin and save messages.
   - [ ] Read receipts, typing indicators.
+  - [ ] Last-read line, "New messages" jump button, slide-up animation for live messages (Boss, 2026-11-23); all animations opt-in via a Settings toggle, off by default.
   - [ ] Chat management: mute, hide, pin chats, rename group chats, add or remove people.
   - [ ] Adaptive Cards and bot messages.
   - [ ] Message translation, if your tenant enables it.
@@ -99,7 +100,7 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
   - [ ] Spotlight and pin, gallery and speaker layouts.
   - [ ] Present and give or take control.
   - [ ] In-call device controls (Boss, 2026-11-19), as in Teams' Mic and Camera dropdowns: switch speaker and microphone mid-call, speaker volume slider, live mic level meter, noise suppression toggle; switch camera mid-call and camera settings (brightness adjust, soft focus, mirror, background).
-  - [ ] Meeting in its own window (Boss, 2026-11-19): a call can run in a separate window, so you can Cmd-Tab between the call and your chats and keep reading messages during a meeting.
+  - [x] Meeting in its own window (Boss, 2026-11-19; done 2026-11-23, setting on by default): a call can run in a separate window, so you can Cmd-Tab between the call and your chats and keep reading messages during a meeting.
 - [ ] **Calls:**
   - [ ] 1:1 and group VoIP calls.
   - [ ] Call history, voicemail.

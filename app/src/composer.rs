@@ -1,17 +1,20 @@
 //! Message composer: Enter sends, Shift+Enter breaks the line, markdown subset,
 //! `@` mentions (people, and the team, channels, tags or Everyone), pasted images, emoji,
-//! GIF and sticker pickers, edit mode, typing notifications.
+//! GIF and sticker pickers, edit mode (Up in an empty composer edits our last message),
+//! attached files (paperclip, ⌥⌘O, or dropped), typing notifications.
 
 use crate::theme::{SPACE_1, SPACE_2, SPACE_3, SPACE_4};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Anchor, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, FontWeight, Image, SharedString,
-    Subscription, Window, div, img, prelude::*, px, rems,
+    Anchor, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, FontWeight, Image, ImageFormat, PathPromptOptions,
+    SharedString, Subscription, Window, actions, div, img, prelude::*, px, rems,
 };
+use gpui_component::attachment::{Attachment, AttachmentContent, AttachmentDescription, AttachmentMedia, AttachmentStatus, AttachmentTitle};
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use gpui_component::input::{InputEvent, MoveUp, Position, Textarea, TextareaState};
 use gpui_component::popover::Popover;
 use gpui_component::{ActiveTheme, Icon, Sizable};
 use gpui_kit_assets::IconName as Lucide;
@@ -28,8 +31,13 @@ use crate::theme;
 const TYPING_EVERY: Duration = Duration::from_secs(4);
 const MAX_MENTION_SUGGESTIONS: usize = 6;
 
+actions!(composer, [AttachFiles]);
+
 /// Emitted after a message was sent or edited, so the conversation reloads from the cache.
 pub struct Sent;
+
+/// Up in the empty composer: edit our last message (in the thread being replied to, if any).
+pub struct EditLast(pub Option<String>);
 
 pub struct Composer {
     backend: Arc<Backend>,
@@ -43,6 +51,10 @@ pub struct Composer {
     /// Current `@query` being typed, if any.
     mention_query: Option<String>,
     images: Vec<(PastedImage, Arc<Image>)>,
+    files: Vec<FileChip>,
+    next_file: u64,
+    /// Send was pressed while files were still uploading: it goes when they're done.
+    send_when_uploaded: bool,
     editing: Option<Message>,
     reply_to: Option<(String, SharedString)>,
     quote: Option<Quote>,
@@ -56,15 +68,64 @@ pub struct Composer {
 }
 
 impl EventEmitter<Sent> for Composer {}
+impl EventEmitter<EditLast> for Composer {}
 
 /// What was in the composer when Send was pressed.
 struct Kept {
     text: String,
     mentions: Vec<Mention>,
     images: Vec<(PastedImage, Arc<Image>)>,
+    files: Vec<FileChip>,
     editing: Option<Message>,
     reply_to: Option<(String, SharedString)>,
     quote: Option<Quote>,
+}
+
+/// A file attached in the composer: it uploads right away (like Teams), Send waits for it.
+#[derive(Clone)]
+struct FileChip {
+    key: u64,
+    name: SharedString,
+    size: u64,
+    upload: Upload,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Upload {
+    Uploading,
+    /// The message's `properties.files` entry.
+    Done(serde_json::Value),
+    Failed(SharedString),
+}
+
+impl Upload {
+    /// An upload's result; only an upload in progress takes one.
+    fn finish(&mut self, result: Result<serde_json::Value, String>) {
+        if *self == Upload::Uploading {
+            *self = match result {
+                Ok(entry) => Upload::Done(entry),
+                Err(e) => Upload::Failed(e.into()),
+            };
+        }
+    }
+}
+
+/// Whether a draft with these files can be sent.
+#[derive(Debug, PartialEq)]
+enum Ready {
+    Now,
+    Wait,
+    Failed,
+}
+
+fn ready(files: &[FileChip]) -> Ready {
+    if files.iter().any(|f| matches!(f.upload, Upload::Failed(_))) {
+        Ready::Failed
+    } else if files.iter().any(|f| f.upload == Upload::Uploading) {
+        Ready::Wait
+    } else {
+        Ready::Now
+    }
 }
 
 impl Composer {
@@ -93,6 +154,9 @@ impl Composer {
             mentions: Vec::new(),
             mention_query: None,
             images: Vec::new(),
+            files: Vec::new(),
+            next_file: 0,
+            send_when_uploaded: false,
             editing: None,
             reply_to: None,
             quote: None,
@@ -131,14 +195,16 @@ impl Composer {
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
 
-    /// Switches to editing one of our messages.
+    /// Switches to editing one of our messages (a thread reply in progress resumes afterwards).
     pub fn start_edit(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
         let text = richtext::edit_parts(&message.content).text;
+        // The cursor goes at the end, like Teams.
+        let last = text.rsplit('\n').next().unwrap_or_default().chars().count() as u32;
+        let end = Position::new(text.matches('\n').count() as u32, last);
         self.editing = Some(message);
-        self.reply_to = None;
         self.input.update(cx, |input, cx| {
             input.set_value(text, window, cx);
-            input.focus(window, cx);
+            input.set_cursor_position(end, window, cx);
         });
         cx.notify();
     }
@@ -164,12 +230,13 @@ impl Composer {
         cx.notify();
     }
 
+    /// Esc: leaves edit mode first, then the reply or quote.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let was_editing = self.editing.take().is_some();
-        self.reply_to = None;
-        self.quote = None;
-        if was_editing {
+        if self.editing.take().is_some() {
             self.input.update(cx, |input, cx| input.set_value("", window, cx));
+        } else {
+            self.reply_to = None;
+            self.quote = None;
         }
         cx.notify();
     }
@@ -204,16 +271,22 @@ impl Composer {
         cx.notify();
     }
 
+    /// Attaches an image (pasted or dropped): a thumbnail until it goes with the next message.
+    fn attach_image(&mut self, image: Arc<Image>) -> bool {
+        let bytes = image.bytes().to_vec();
+        let Ok(size) = imagesize::blob_size(&bytes) else { return false };
+        // The original is uploaded; only a small copy is drawn (gpui keeps drawn images decoded).
+        let thumb = crate::backend::thumbnail(image, THUMB_MAX_PX);
+        self.images.push((PastedImage { bytes, width: size.width as u32, height: size.height as u32 }, thumb));
+        true
+    }
+
     /// Paste handler: images are attached (shown as thumbnails until sent).
     pub fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
         let mut handled = false;
         for entry in item.entries() {
             if let ClipboardEntry::Image(image) = entry {
-                let bytes = image.bytes().to_vec();
-                let Ok(size) = imagesize::blob_size(&bytes) else { continue };
-                let pasted = PastedImage { bytes, width: size.width as u32, height: size.height as u32 };
-                self.images.push((pasted, Arc::new(image.clone())));
-                handled = true;
+                handled |= self.attach_image(Arc::new(image.clone()));
             }
         }
         if handled {
@@ -222,10 +295,96 @@ impl Composer {
         handled
     }
 
+    /// Files dropped on the conversation or picked with the paperclip: images attach like a
+    /// paste, other files upload as attachments; nothing is sent.
+    pub fn drop_files(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let read = cx.background_spawn(async move {
+            paths
+                .iter()
+                .map(|p| match dropped_image(p) {
+                    Some(format) => Err(read_image(p).ok().map(|bytes| Image::from_bytes(format, bytes))),
+                    None => Ok((p.file_name().unwrap_or_default().to_string_lossy().into_owned(), std::fs::read(p))),
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let dropped = read.await;
+            this.update_in(cx, |this, window, cx| {
+                let mut skipped = false;
+                for item in dropped {
+                    match item {
+                        Err(image) => skipped |= !image.is_some_and(|i| this.attach_image(Arc::new(i))),
+                        Ok((name, bytes)) => this.attach_file(name, bytes, window, cx),
+                    }
+                }
+                if skipped {
+                    this.error = Some("Couldn't read an image".into());
+                }
+                this.focus(window, cx);
+                cx.notify();
+            })
+        })
+        .detach();
+    }
+
+    /// The paperclip (⌥⌘O): the system's open panel, straight away.
+    fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: None });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await {
+                _ = this.update_in(cx, |this, window, cx| this.drop_files(paths, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Adds a file's chip and starts its upload.
+    fn attach_file(&mut self, name: String, bytes: std::io::Result<Vec<u8>>, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.next_file;
+        self.next_file += 1;
+        let mut chip = FileChip { key, name: name.clone().into(), size: 0, upload: Upload::Uploading };
+        let Ok(bytes) = bytes else {
+            chip.upload = Upload::Failed("Couldn't read this file".into());
+            return self.files.push(chip);
+        };
+        chip.size = bytes.len() as u64;
+        self.files.push(chip);
+        let task = self.backend.upload_file(self.conv.clone(), name, bytes);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update_in(cx, |this, window, cx| {
+                if let Some(chip) = this.files.iter_mut().find(|c| c.key == key) {
+                    chip.upload.finish(result);
+                }
+                this.uploads_changed(window, cx);
+            })
+        })
+        .detach();
+    }
+
+    /// A pending Send goes once no upload is left in progress (a failed one stops it, with a note).
+    fn uploads_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.send_when_uploaded && ready(&self.files) != Ready::Wait {
+            self.send_when_uploaded = false;
+            self.submit(window, cx);
+        }
+        cx.notify();
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_string();
-        if self.sending || (text.is_empty() && self.images.is_empty()) {
+        if self.sending || (text.is_empty() && self.images.is_empty() && self.files.is_empty()) {
             return;
+        }
+        if self.editing.is_none() {
+            match ready(&self.files) {
+                Ready::Now => {}
+                Ready::Wait => return self.send_when_uploaded = true,
+                Ready::Failed => {
+                    self.error = Some("Some files couldn't upload: remove them to send".into());
+                    return cx.notify();
+                }
+            }
         }
         self.sending = true;
         self.error = None;
@@ -234,6 +393,7 @@ impl Composer {
             text: text.clone(),
             mentions: self.mentions.clone(),
             images: self.images.clone(),
+            files: self.files.clone(),
             editing: self.editing.clone(),
             reply_to: self.reply_to.clone(),
             quote: self.quote.clone(),
@@ -246,6 +406,10 @@ impl Composer {
                     text,
                     mentions: std::mem::take(&mut self.mentions),
                     images: self.images.drain(..).map(|(p, _)| p).collect(),
+                    files: self.files.drain(..).filter_map(|f| match f.upload {
+                        Upload::Done(entry) => Some(entry),
+                        _ => None,
+                    }).collect(),
                     reply_to: self.reply_to.take().map(|(root, _)| root),
                     quote: self.quote.take(),
                     html: String::new(),
@@ -274,12 +438,13 @@ impl Composer {
 
     /// Puts a draft that failed to send back, unless something new was started meanwhile.
     fn restore(&mut self, kept: Kept, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.input.read(cx).value().is_empty() || !self.images.is_empty() || self.editing.is_some() {
+        if !self.input.read(cx).value().is_empty() || !self.images.is_empty() || !self.files.is_empty() || self.editing.is_some() {
             return;
         }
         self.input.update(cx, |input, cx| input.set_value(kept.text, window, cx));
         self.mentions = kept.mentions;
         self.images = kept.images;
+        self.files = kept.files;
         self.editing = kept.editing;
         self.reply_to = self.reply_to.take().or(kept.reply_to);
         self.quote = self.quote.take().or(kept.quote);
@@ -422,6 +587,15 @@ impl Render for Composer {
             .flex()
             .flex_col()
             .gap(SPACE_1)
+            .key_context("Composer")
+            .on_action(cx.listener(|this, _: &AttachFiles, window, cx| this.pick_files(window, cx)))
+            // Capture: the textarea's own Up (cursor up) would take it first.
+            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                if this.editing.is_none() && this.images.is_empty() && this.files.is_empty() && this.input.read(cx).value().is_empty() {
+                    cx.stop_propagation();
+                    cx.emit(EditLast(this.reply_to.as_ref().map(|(root, _)| root.clone())));
+                }
+            }))
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" && (this.editing.is_some() || this.reply_to.is_some() || this.quote.is_some()) {
                     this.cancel(window, cx);
@@ -481,6 +655,30 @@ impl Render for Composer {
                         )
                 })))
             })
+            .when(!self.files.is_empty(), |d| {
+                d.child(div().flex().flex_wrap().gap(SPACE_2).children(self.files.iter().map(|f| {
+                    let (status, detail) = match &f.upload {
+                        Upload::Uploading => (AttachmentStatus::Uploading, SharedString::from("Uploading…")),
+                        Upload::Done(_) => (AttachmentStatus::Complete, file_size(f.size).into()),
+                        Upload::Failed(e) => (AttachmentStatus::Failed, e.clone()),
+                    };
+                    let key = f.key;
+                    Attachment::new()
+                        .id(("file-chip", key as usize))
+                        .status(status)
+                        .media(AttachmentMedia::new().child(Icon::new(Lucide::FileText)))
+                        .content(AttachmentContent::new().title(AttachmentTitle::new(f.name.clone())).description(AttachmentDescription::new(detail)))
+                        .on_remove({
+                            let weak = weak.clone();
+                            move |_, window, cx| {
+                                _ = weak.update(cx, |this, cx| {
+                                    this.files.retain(|f| f.key != key);
+                                    this.uploads_changed(window, cx);
+                                });
+                            }
+                        })
+                })))
+            })
             // A rounded field (Messages): the actions sit inside it, at its right, so nothing clips when narrow.
             .child(
                 div()
@@ -502,6 +700,14 @@ impl Render for Composer {
                             .items_center()
                             .gap(SPACE_1)
                             .p(SPACE_1)
+                            .child(
+                                Button::new("compose-attach")
+                                    .ghost()
+                                    .with_size(theme::toolbar_button(cx))
+                                    .icon(Lucide::Paperclip)
+                                    .tooltip("Attach files (⌥⌘O)")
+                                    .on_click(cx.listener(|this, _, window, cx| this.pick_files(window, cx))),
+                            )
                             .child(emoji)
                             .children(gifs)
                             .child(
@@ -512,7 +718,7 @@ impl Render for Composer {
                                     .with_size(theme::toolbar_button(cx))
                                     .icon(Lucide::SendHorizontal)
                                     .tooltip("Send (Enter) · Shift+Enter for a new line")
-                                    .loading(self.sending)
+                                    .loading(self.sending || self.send_when_uploaded)
                                     .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                             ),
                     ),
@@ -527,6 +733,58 @@ impl Render for Composer {
                 }
             })
     }
+}
+
+/// A file's size like Finder: "12 KB", "3.4 MB".
+fn file_size(bytes: u64) -> String {
+    match bytes {
+        0..1_000 => format!("{bytes} bytes"),
+        1_000..1_000_000 => format!("{} KB", bytes / 1_000),
+        _ => format!("{:.1} MB", bytes as f64 / 1e6),
+    }
+}
+
+/// A composer thumbnail is 4 rem tall: 256 px covers Retina at 200 % zoom.
+const THUMB_MAX_PX: u32 = 256;
+
+/// The format a dropped file attaches as (HEIC is converted to JPEG); `None`: not an image.
+fn dropped_image(path: &Path) -> Option<ImageFormat> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => ImageFormat::Png,
+        "jpg" | "jpeg" | "heic" => ImageFormat::Jpeg,
+        "gif" => ImageFormat::Gif,
+        "webp" => ImageFormat::Webp,
+        _ => return None,
+    })
+}
+
+/// A dropped image's bytes; HEIC (iPhone photos) goes through macOS `sips`, as nothing here decodes it.
+fn read_image(path: &Path) -> std::io::Result<Vec<u8>> {
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("heic")) {
+        return std::fs::read(path);
+    }
+    let out = std::env::temp_dir().join(format!("parley-drop-{}.jpg", std::process::id()));
+    let status = std::process::Command::new("sips").args(["-s", "format", "jpeg"]).arg(path).arg("--out").arg(&out).output()?.status;
+    let bytes = if status.success() { std::fs::read(&out) } else { Err(std::io::Error::other("sips failed")) };
+    _ = std::fs::remove_file(&out);
+    bytes
+}
+
+/// The message Up edits: our newest editable one, in thread `root` (a channel reply box), among
+/// a channel's posts (`root` None in a channel), or anywhere in a chat.
+pub fn last_editable<'a>(messages: &'a [Message], me: &str, is_channel: bool, root: Option<&str>) -> Option<&'a Message> {
+    messages
+        .iter()
+        .filter(|m| m.sender_mri().ends_with(me) && !m.is_deleted() && matches!(m.message_type.as_str(), "RichText/Html" | "Text"))
+        .filter(|m| {
+            let thread = m.thread_root().filter(|r| *r != m.id);
+            match root {
+                Some(root) => thread == Some(root) && m.id != root,
+                None => !is_channel || thread.is_none(),
+            }
+        })
+        .max_by_key(|m| m.arrival_ms())
 }
 
 /// What a group mention is, next to its name in the suggestions.
@@ -581,5 +839,70 @@ mod tests {
         let (groups, team) = group_mentions(&sidebar, "19:g@thread.v2");
         assert_eq!((groups[0].mention_type.as_str(), groups[0].mri.as_str(), team), ("everyone", "19:g@thread.v2", None));
         assert!(group_mentions(&sidebar, "19:x@unq.gbl.spaces").0.is_empty());
+    }
+
+    #[test]
+    fn up_edits_our_newest_editable_message() {
+        let m = |id: &str, from: &str, kind: &str, root: Option<&str>| Message {
+            id: id.into(),
+            from: format!("https://x/contacts/{from}"),
+            message_type: kind.into(),
+            root_message_id: root.map(Into::into),
+            ..Default::default()
+        };
+        let mut deleted = m("6", "8:orgid:me", "RichText/Html", None);
+        deleted.properties = serde_json::json!({"deletetime": 1});
+        let chat = [
+            m("1", "8:orgid:me", "Text", None),
+            m("2", "8:orgid:me", "RichText/Html", None),
+            m("3", "8:orgid:jane", "RichText/Html", None),
+            m("4", "8:orgid:me", "ThreadActivity/AddMember", None),
+            m("5", "8:orgid:me", "Event/Call", None),
+            deleted,
+        ];
+        let pick = |msgs: &[Message], channel, root| last_editable(msgs, "me", channel, root).map(|m| m.id.clone());
+        assert_eq!(pick(&chat, false, None).as_deref(), Some("2"), "skips others', system and deleted");
+        assert_eq!(pick(&chat[2..], false, None), None, "nothing of ours");
+        let channel = [
+            m("10", "8:orgid:me", "RichText/Html", Some("10")),
+            m("11", "8:orgid:me", "RichText/Html", Some("10")),
+            m("20", "8:orgid:jane", "RichText/Html", Some("20")),
+            m("21", "8:orgid:me", "RichText/Html", Some("20")),
+            m("30", "8:orgid:jane", "RichText/Html", None),
+        ];
+        assert_eq!(pick(&channel, true, None).as_deref(), Some("10"), "posts only");
+        assert_eq!(pick(&channel, true, Some("10")).as_deref(), Some("11"), "a reply in that thread, not its post");
+        assert_eq!(pick(&channel, true, Some("20")).as_deref(), Some("21"));
+        assert_eq!(pick(&channel, true, Some("30")), None);
+    }
+
+    #[test]
+    fn file_chips_upload_then_send() {
+        let chip = |key, upload| FileChip { key, name: "a.pdf".into(), size: 1, upload };
+        let mut up = Upload::Uploading;
+        up.finish(Ok(serde_json::json!({"fileName": "a.pdf"})));
+        assert_eq!(up, Upload::Done(serde_json::json!({"fileName": "a.pdf"})));
+        up.finish(Err("late".into()));
+        assert!(matches!(up, Upload::Done(_)), "a finished upload keeps its result");
+        let mut failed = Upload::Uploading;
+        failed.finish(Err("Your OneDrive is full".into()));
+        assert_eq!(failed, Upload::Failed("Your OneDrive is full".into()));
+        assert_eq!(ready(&[]), Ready::Now);
+        assert_eq!(ready(&[chip(0, up.clone())]), Ready::Now);
+        assert_eq!(ready(&[chip(0, up.clone()), chip(1, Upload::Uploading)]), Ready::Wait);
+        assert_eq!(ready(&[chip(0, Upload::Uploading), chip(1, failed)]), Ready::Failed, "a failure stops the send at once");
+        assert_eq!((file_size(999), file_size(12_345), file_size(3_400_000)), ("999 bytes".into(), "12 KB".into(), "3.4 MB".into()));
+    }
+
+    #[test]
+    fn dropped_files_attach_only_images() {
+        let kind = |p: &str| dropped_image(Path::new(p));
+        assert_eq!(kind("/a/shot.PNG"), Some(ImageFormat::Png));
+        assert_eq!(kind("photo.jpeg"), Some(ImageFormat::Jpeg));
+        assert_eq!(kind("IMG_1.heic"), Some(ImageFormat::Jpeg), "converted first");
+        assert_eq!(kind("a.gif"), Some(ImageFormat::Gif));
+        assert_eq!(kind("a.webp"), Some(ImageFormat::Webp));
+        assert_eq!(kind("report.pdf"), None);
+        assert_eq!(kind("png"), None, "no extension");
     }
 }
