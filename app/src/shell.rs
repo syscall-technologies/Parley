@@ -595,6 +595,13 @@ impl Shell {
         Zoom(zoom).apply(cx);
         self.apply_look(cx);
         self.settings.message_layout.apply(cx);
+        // `PARLEY_DEBUG_ANIMATIONS=on|off` overrides it (screenshots, without touching saved settings).
+        let animations = match std::env::var("PARLEY_DEBUG_ANIMATIONS").as_deref() {
+            Ok("on") => true,
+            Ok("off") => false,
+            _ => self.settings.animations,
+        };
+        cx.set_global(crate::settings::Animations(animations));
         if !self.settings.show_resource_bar {
             self.stats = None;
         }
@@ -1895,6 +1902,18 @@ impl Shell {
                 Switch::new("show-resources")
                     .checked(self.settings.show_resource_bar)
                     .on_change(cx.listener(|shell, checked: &bool, _, cx| shell.set_show_resource_bar(*checked, cx)))
+                    .into_any_element(),
+                theme,
+            ))
+            .child(setting(
+                "Animations",
+                "Slide new messages in and scroll smoothly. macOS Reduce Motion still applies.",
+                Switch::new("animations")
+                    .checked(self.settings.animations)
+                    .on_change(cx.listener(|shell, checked: &bool, _, cx| {
+                        shell.update_settings(cx, |s| s.animations = *checked);
+                        cx.set_global(crate::settings::Animations(*checked));
+                    }))
                     .into_any_element(),
                 theme,
             ))

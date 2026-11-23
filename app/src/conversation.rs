@@ -11,7 +11,7 @@ use gpui::{
     Anchor, AnyElement, AnyView, App, Context, ElementId, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, ListAlignment,
     ListOffset, ListState, SharedString, Hsla, WeakEntity, Window, div, img, list, prelude::*, px, relative, rems, rgb,
 };
-use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::button::{Button, ButtonRounded, ButtonVariants};
 use gpui_component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_component::popover::Popover;
 use gpui_component::text::{TextView, TextViewStyle};
@@ -29,7 +29,7 @@ use crate::calendar::JoinMeeting;
 use crate::call::MeetingJoin;
 use crate::composer::{Composer, Sent};
 use crate::emoji_picker::{EmojiPicker, Picked};
-use crate::settings::MessageLayout;
+use crate::settings::{Animations, MessageLayout};
 use crate::theme;
 
 /// Consecutive messages from the same sender within this window share one header (like Teams).
@@ -52,6 +52,9 @@ const MAX_JUMP_PAGES: u32 = 60;
 const HIGHLIGHT_HOLD: Duration = Duration::from_millis(1500);
 const HIGHLIGHT_FADE: Duration = Duration::from_millis(1000);
 /// Status notices ("Saved to …") disappear after this long.
+/// A message appended live slides up this far while fading in, over `APPEAR` (ease-out).
+const APPEAR_RISE: f32 = 12.;
+const APPEAR: Duration = Duration::from_millis(220);
 const NOTICE_TIMEOUT: Duration = Duration::from_secs(6);
 /// Image viewer zoom: each click multiplies or divides by this, within the limits.
 const ZOOM_STEP: f32 = 1.25;
@@ -120,6 +123,8 @@ struct Row {
     /// The date divider above this row ("Today", "Yesterday", "9 November") on a new day:
     /// chats, and inside opened (expanded) channel threads.
     day: Option<SharedString>,
+    /// The "Last read" line above this row: the first message we hadn't read when the chat opened.
+    read_line: bool,
 }
 
 /// Where a row sits in its channel thread card.
@@ -218,6 +223,19 @@ pub struct ConversationView {
     expanded: std::collections::HashSet<String>,
     /// Members' read positions, for "Seen" under our latest message (chats only).
     horizons: Vec<Horizon>,
+    /// Our read position when the chat opened (`None` until fetched), and whether the first sync landed.
+    my_horizon: Option<i64>,
+    synced: bool,
+    /// The message under the "Last read" line, placed once both are in (read receipts wait for it,
+    /// so the receipt can't move the line); kept while the chat stays open, cleared when we send.
+    read_line: Option<String>,
+    read_line_placed: bool,
+    /// Messages appended live, sliding in: when their entrance started (on first paint).
+    appearing: HashMap<String, Option<Instant>>,
+    /// A message arrived while scrolled up: the "New messages" pill.
+    new_below: bool,
+    /// The pill or arrow was clicked: easing down to the newest message.
+    scrolling_to_end: bool,
     error: Option<SharedString>,
     jump: Option<Jump>,
     /// Message kept in view across list resets (e.g. the refresh after a jump), until the user scrolls.
@@ -274,6 +292,7 @@ impl ConversationView {
             let Some(view) = weak.upgrade() else { return };
             view.update(cx, |view, cx| {
                 view.anchor = None;
+                view.scrolling_to_end = false;
                 if event.visible_range.start == 0 && event.is_scrolled {
                     view.load_older(cx);
                 }
@@ -310,6 +329,13 @@ impl ConversationView {
             profile_card: None,
             expanded: Default::default(),
             horizons: Vec::new(),
+            my_horizon: None,
+            synced: false,
+            read_line: None,
+            read_line_placed: false,
+            appearing: HashMap::new(),
+            new_below: false,
+            scrolling_to_end: false,
             error: None,
             jump: None,
             anchor: None,
@@ -330,6 +356,20 @@ impl ConversationView {
         view.set_messages(backend.cached_messages(&conv));
         view.refresh(cx);
         view.load_pins(cx);
+        let task = backend.my_horizon(conv.clone());
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |view, cx| {
+                // Unknown: no line, and the read receipt mustn't wait for it.
+                view.my_horizon = Some(result.unwrap_or_else(|e| {
+                    log::warn!("read horizon: {e}");
+                    i64::MAX
+                }));
+                view.place_read_line();
+                cx.notify();
+            })
+        })
+        .detach();
         // Ends when the chat closes (the view is dropped).
         cx.spawn(async move |this, cx| {
             loop {
@@ -363,6 +403,8 @@ impl ConversationView {
                     Ok(messages) => view.set_messages(messages),
                     Err(e) => view.error = Some(e.into()),
                 }
+                view.synced = true;
+                view.place_read_line();
                 cx.notify();
             })
         })
@@ -571,10 +613,24 @@ impl ConversationView {
         let old_messages = std::mem::replace(&mut self.messages, messages);
         let old_rows = std::mem::take(&mut self.rows);
         self.rebuild_rows();
+        // Anchored means held above the end (a jump, the "Last read" line) until the user scrolls.
+        let at_end = self.anchor.is_none() && self.list.is_scrolled_to_end() != Some(false);
+        // Appended live (after the opening sync): at the bottom they slide in; scrolled up,
+        // they raise the "New messages" pill instead (sending scrolls down first).
+        if self.read_line_placed {
+            let newest = old_messages.iter().filter_map(|m| m.id.parse::<i64>().ok()).max().unwrap_or(0);
+            for m in self.messages.iter().filter(|m| m.id.parse::<i64>().is_ok_and(|id| id > newest)) {
+                if at_end {
+                    log::debug!("appear: {}", m.id);
+                    self.appearing.insert(m.id.clone(), None);
+                } else {
+                    self.new_below = true;
+                }
+            }
+        }
         if old_rows.is_empty() || self.anchor.is_some() {
             self.list.reset(self.rows.len());
         } else {
-            let at_end = self.list.is_scrolled_to_end() != Some(false);
             let (new_messages, new_rows) = (&self.messages, &self.rows);
             // The window slides when it's full: rows of messages that left it go first.
             let gone = old_rows.iter().take_while(|r| !new_messages.iter().any(|m| m.id == old_messages[r.msg].id)).count();
@@ -595,6 +651,25 @@ impl ConversationView {
         }
         if let Some(id) = self.anchor.clone() {
             self.reveal(&id);
+        }
+        self.send_read_receipt();
+    }
+
+    /// Once the opening sync and our read horizon are both in: draws the "Last read" line above
+    /// the first unread message and opens the chat there (when the unread don't all fit, the
+    /// line ends up near the top), then lets the read receipt go.
+    fn place_read_line(&mut self) {
+        let Some(horizon) = self.my_horizon.filter(|_| self.synced && !self.read_line_placed) else { return };
+        self.read_line_placed = true;
+        self.read_line = last_read_line(&self.messages, horizon, &self.backend.me).map(str::to_string);
+        log::debug!("last read: horizon {horizon}, line above {:?} of {} messages", self.read_line, self.messages.len());
+        if let Some(id) = self.read_line.clone() {
+            self.rebuild_rows();
+            self.list.reset(self.rows.len());
+            // Anchored, so a refresh right after (heights not measured yet) doesn't snap to the end.
+            if self.jump.is_none() && self.anchor.is_none() && self.reveal(&id) {
+                self.anchor = Some(id);
+            }
         }
         self.send_read_receipt();
     }
@@ -666,12 +741,19 @@ impl ConversationView {
         } else {
             chat_rows(&self.messages, &self.backend.me, &mut self.displays)
         };
+        if let Some(row) = self.read_line.as_ref().and_then(|id| self.rows.iter_mut().find(|r| r.expand.is_none() && self.messages[r.msg].id == *id)) {
+            row.read_line = true;
+            row.show_header = true;
+        }
         self.hovered = None;
     }
 
     /// Read receipt for the newest message from someone else (once per message).
     /// Only while the window is in front: messages that arrive while away stay unread.
     fn send_read_receipt(&mut self) {
+        if !self.read_line_placed {
+            return;
+        }
         let Some(newest) = receipt_due(&self.messages, &self.backend.me, self.last_read.as_deref(), self.window_active) else { return };
         self.last_read = Some(newest.id.clone());
         let mut m = newest;
@@ -972,7 +1054,13 @@ impl ConversationView {
             c.set_groups(groups, team, cx);
             c
         });
-        cx.subscribe(&composer, |view, _, _: &Sent, cx| view.reload(cx)).detach();
+        // Like Teams: sending drops the "Last read" line and goes to the newest message.
+        cx.subscribe(&composer, |view, _, _: &Sent, cx| {
+            view.read_line = None;
+            view.list.scroll_to_end();
+            view.reload(cx);
+        })
+        .detach();
         self.composer = Some(composer.clone());
         composer
     }
@@ -1006,26 +1094,49 @@ impl ConversationView {
     fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // Thread cards draw their dividers inside the card (`card_frame`).
         let day = self.rows.get(ix).filter(|r| r.card.is_none()).and_then(|r| r.day.clone());
+        let read_line = self.rows.get(ix).is_some_and(|r| r.read_line);
+        let id = self.rows.get(ix).map(|r| self.messages[r.msg].id.clone());
         let row = self.render_message_row(ix, window, cx);
-        let Some(day) = day else { return row };
-        let line = cx.theme().border;
-        let rule = || div().flex_1().h(px(1.)).bg(line);
+        let entrance = match id.and_then(|id| self.appearing.get_mut(&id).map(|at| (id, at))) {
+            Some((id, at)) => {
+                let elapsed = at.get_or_insert_with(Instant::now).elapsed();
+                let entrance = appear(elapsed, Animations::on(cx), crate::platform::reduce_motion());
+                if entrance.is_some() {
+                    window.request_animation_frame();
+                } else {
+                    self.appearing.remove(&id);
+                }
+                entrance
+            }
+            None => None,
+        };
+        if day.is_none() && !read_line && entrance.is_none() {
+            return row;
+        }
+        // Date dividers are muted; the "Last read" line is in the accent, like Teams.
+        let divider = |label: SharedString, line: Hsla, text: Hsla, bold: bool| {
+            let rule = || div().flex_1().h(px(1.)).bg(line);
+            div()
+                .px(theme::PANE_KEYLINE)
+                .pt(SPACE_4)
+                .flex()
+                .items_center()
+                .gap(SPACE_4)
+                .text_sm()
+                .text_color(text)
+                .when(bold, |d| d.font_weight(FontWeight::SEMIBOLD))
+                .child(rule())
+                .child(label)
+                .child(rule())
+        };
+        let theme = cx.theme();
+        let (border, muted, accent) = (theme.border, theme.muted_foreground, theme.primary);
         div()
             .w_full()
-            .child(
-                div()
-                    .px(theme::PANE_KEYLINE)
-                    .pt(SPACE_4)
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_4)
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(rule())
-                    .child(day)
-                    .child(rule()),
-            )
+            .children(day.map(|day| divider(day, border, muted, false)))
+            .children(read_line.then(|| divider("Last read".into(), accent, accent, true)))
             .child(row)
+            .when_some(entrance, |d, (rise, opacity)| d.relative().top(px(rise)).opacity(opacity))
             .into_any_element()
     }
 
@@ -2121,12 +2232,36 @@ fn receipt_due(messages: &[Message], me: &str, last_read: Option<&str>, window_a
     due.then(|| newest.clone())
 }
 
+/// The message the "Last read" line goes above: the oldest one newer than our read `horizon`
+/// that someone else sent; `None` when nothing is unread.
+fn last_read_line<'a>(messages: &'a [Message], horizon: i64, me: &str) -> Option<&'a str> {
+    messages
+        .iter()
+        .filter(|m| !m.message_type.starts_with("Control/") && !m.message_type.starts_with("ThreadActivity/"))
+        .filter(|m| !m.sender_mri().ends_with(me))
+        .filter_map(|m| Some((m.id.parse::<i64>().ok().filter(|&id| id > horizon)?, m.id.as_str())))
+        .min()
+        .map(|(_, id)| id)
+}
+
+/// A live message's entrance `elapsed` into it: (px it still sits below its place, opacity),
+/// `None` once done or with Settings › Animations off. Ease-out; Reduce Motion fades in place.
+fn appear(elapsed: Duration, animations: bool, reduce_motion: bool) -> Option<(f32, f32)> {
+    let t = elapsed.as_secs_f32() / APPEAR.as_secs_f32();
+    if !animations || t >= 1. {
+        return None;
+    }
+    let eased = 1. - (1. - t).powi(3);
+    Some((if reduce_motion { 0. } else { APPEAR_RISE * (1. - eased) }, eased))
+}
+
 /// Rows equal except for their index into the message window (which shifts as it slides).
 fn same_row(a: &Row, b: &Row) -> bool {
     (&a.sender, &a.sender_mri, a.mine, &a.time, a.show_header, &a.display, a.edited, &a.reactions, a.thread_reply, a.thread_root, &a.expand, a.card)
         == (&b.sender, &b.sender_mri, b.mine, &b.time, b.show_header, &b.display, b.edited, &b.reactions, b.thread_reply, b.thread_root, &b.expand, b.card)
         && a.images == b.images
         && a.day == b.day
+        && a.read_line == b.read_line
 }
 
 /// The smallest list splice turning `old_len` rows into `new_len`: the old range to
@@ -2161,6 +2296,7 @@ fn row_for(m: &Message, msg: usize, me: &str, show_header: bool, displays: &mut 
         expand: None,
         card: None,
         day: None,
+        read_line: false,
     }
 }
 
@@ -2452,6 +2588,49 @@ impl Render for ConversationView {
             self.layout = layout;
             self.list.reset(self.rows.len());
         }
+        // Scroll position, for the jump buttons; the list notifies us when it scrolls.
+        let below = self.list.max_offset_for_scrollbar().y + self.list.scroll_px_offset_for_scrollbar().y;
+        if self.scrolling_to_end {
+            if below <= px(1.) {
+                self.scrolling_to_end = false;
+                self.list.scroll_to_end();
+            } else {
+                // Ease out: a fraction of what's left each frame.
+                self.list.scroll_by((below * 0.25).max(px(4.)));
+                window.request_animation_frame();
+            }
+        }
+        // Not `below`: right after a reset (an anchored reload) heights are unknown and it reads 0.
+        if self.anchor.is_none() && self.list.is_scrolled_to_end() != Some(false) {
+            self.new_below = false;
+        }
+        // More than a screen up: the "jump to latest" arrow.
+        let far_from_bottom = below > self.list.viewport_bounds().size.height;
+        let jump_button = (self.new_below || far_from_bottom).then(|| {
+            let button = Button::new("jump-latest").rounded(ButtonRounded::Large).icon(Icon::new(IconName::ArrowDown));
+            let button = if self.new_below {
+                button.primary().label("New messages")
+            } else {
+                button.outline().tooltip("Jump to latest")
+            };
+            div()
+                .absolute()
+                .bottom(SPACE_4)
+                .right(theme::PANE_KEYLINE)
+                .rounded(px(10.))
+                .shadow_md()
+                .child(button.on_click(cx.listener(|view, _, _, cx| {
+                    view.new_below = false;
+                    view.anchor = None;
+                    // Smooth with Settings › Animations on; a plain jump otherwise.
+                    if Animations::on(cx) {
+                        view.scrolling_to_end = true;
+                    } else {
+                        view.list.scroll_to_end();
+                    }
+                    cx.notify();
+                })))
+        });
         let profile_card = self.render_profile_card(cx);
         let header_extra = self.header_extra.clone().map(|f| f(window, cx));
         let manage = self.manage.clone();
@@ -2535,7 +2714,18 @@ impl Render for ConversationView {
             .children(seeking)
             .when_some(self.body.clone(), |d, body| d.child(div().flex_1().min_h_0().child(body)))
             .when(self.body.is_none(), |d| {
-                d.children(self.render_pinned_bar(cx)).child(list(self.list.clone(), cx.processor(Self::render_row)).flex_1().pb(SPACE_4)).child(composer)
+                d.children(self.render_pinned_bar(cx))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(list(self.list.clone(), cx.processor(Self::render_row)).flex_1().pb(SPACE_4))
+                            .children(jump_button),
+                    )
+                    .child(composer)
             })
             .children(profile_card)
             .children(people)
@@ -2563,6 +2753,35 @@ mod tests {
         assert_eq!(receipt_due(&messages, "me", None, true).map(|m| m.id), Some("2".into()));
         assert!(receipt_due(&messages, "me", Some("2"), true).is_none(), "sent once");
         assert!(receipt_due(&messages[..1], "me", None, true).is_none(), "our own message");
+    }
+
+    #[test]
+    fn last_read_line_is_the_first_unread_from_someone_else() {
+        let m = |id: &str, from: &str| Message { id: id.into(), from: format!("https://x/contacts/{from}"), ..Default::default() };
+        let messages = [m("10", "8:orgid:jane"), m("20", "8:orgid:me"), m("30", "8:orgid:jane"), m("40", "8:orgid:jane")];
+        assert_eq!(last_read_line(&messages, 40, "me"), None, "all read");
+        assert_eq!(last_read_line(&messages, 10, "me"), Some("30"), "our own message after the horizon is skipped");
+        assert_eq!(last_read_line(&messages, 0, "me"), Some("10"), "all unread");
+        assert_eq!(last_read_line(&messages[..2], 10, "me"), None, "only ours after the horizon");
+        let control = Message { message_type: "Control/Typing".into(), ..m("50", "8:orgid:jane") };
+        assert_eq!(last_read_line(&[control], 40, "me"), None, "signals aren't messages");
+    }
+
+    #[test]
+    fn appear_eases_in_and_clamps() {
+        assert_eq!(appear(Duration::ZERO, true, false), Some((APPEAR_RISE, 0.)));
+        let (rise, opacity) = appear(APPEAR / 2, true, false).unwrap();
+        assert!(rise > 0. && rise < APPEAR_RISE / 2., "ease-out: past halfway at half time");
+        assert!(opacity > 0.5 && opacity < 1.);
+        let (rise, opacity) = appear(APPEAR - Duration::from_millis(1), true, false).unwrap();
+        assert!(rise < 0.01 && opacity > 0.99, "lands in place, opaque");
+        assert_eq!(appear(APPEAR, true, false), None, "done");
+        assert_eq!(appear(APPEAR * 3, true, false), None, "clamped: stays done");
+        assert_eq!(appear(Duration::ZERO, true, true), Some((0., 0.)), "reduce motion: no slide");
+        assert_eq!(appear(APPEAR / 2, true, true).map(|a| a.0), Some(0.));
+        let (_, opacity) = appear(APPEAR - Duration::from_millis(1), true, true).unwrap();
+        assert!(opacity > 0.99, "reduce motion ends fully opaque");
+        assert_eq!(appear(Duration::ZERO, false, false), None, "animations off: complete at once");
     }
 
     #[test]
