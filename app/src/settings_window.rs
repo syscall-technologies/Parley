@@ -27,7 +27,9 @@ struct SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = std::time::Instant::now();
         let content = self.shell.update(cx, |shell, cx| shell.settings_view(cx));
+        log::debug!("settings: drawn in {:?}", t.elapsed());
         div().size_full().bg(cx.theme().background).text_color(cx.theme().foreground).child(content)
     }
 }
@@ -40,6 +42,7 @@ pub fn open(cx: &mut App) {
         }
     }
     let Some(shell) = cx.try_global::<Handles>().and_then(|h| h.shell.clone()).and_then(|s| s.upgrade()) else { return };
+    let t = std::time::Instant::now();
     let bounds = Bounds::centered(None, size(px(620.), px(720.)), cx);
     let opened = cx.open_window(
         WindowOptions {
@@ -62,6 +65,7 @@ pub fn open(cx: &mut App) {
             cx.new(|cx| Root::new(view, window, cx))
         },
     );
+    log::info!("settings: window opened in {:?}", t.elapsed());
     if let Ok(window) = opened {
         cx.default_global::<Handles>().window = Some(window.into());
         cx.activate(true);

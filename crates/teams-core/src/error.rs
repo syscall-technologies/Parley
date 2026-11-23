@@ -27,6 +27,17 @@ impl Error {
             _ => false,
         }
     }
+
+    /// Worth retrying quietly: the network failed (DNS, TLS, reset, timeout, e.g. after sleep
+    /// or a network change) or the service is busy (5xx, 429).
+    pub fn is_transient(&self) -> bool {
+        let busy = |code: u16| code == 429 || (500..600).contains(&code);
+        match self {
+            Error::Http(e) => e.is_connect() || e.is_timeout() || e.is_request() || e.status().is_some_and(|s| busy(s.as_u16())),
+            Error::Status(_, code, _) => busy(*code),
+            _ => false,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -34,6 +45,17 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_errors() {
+        let status = |code| Error::Status("csa sidebar", code, String::new());
+        assert!(status(503).is_transient());
+        assert!(status(429).is_transient());
+        assert!(!status(401).is_transient());
+        assert!(!status(403).is_transient());
+        assert!(!Error::Other("x".into()).is_transient());
+        assert!(!Error::Json(serde_json::from_str::<u8>("x").unwrap_err()).is_transient());
+    }
 
     #[test]
     fn revoked_grant_needs_sign_in() {

@@ -11,6 +11,9 @@ pub struct Sidebar {
     pub teams: Vec<Team>,
     #[serde(deserialize_with = "crate::de::null_default")]
     pub chats: Vec<Chat>,
+    /// `48:` streams: notes to self (`48:notes`), annotations, notifications. Chat-shaped.
+    #[serde(deserialize_with = "crate::de::null_default")]
+    pub private_feeds: Vec<Chat>,
     /// New Teams' chat list layout: a Favorites folder (pinned items, user order)
     /// plus dynamic folders (RecentChats = every chat by recency).
     pub conversation_folders: Option<ConversationFolders>,
@@ -302,6 +305,20 @@ mod tests {
         let url = |i: usize| sb.chats[i].meeting_information.as_ref().and_then(|m| m.meeting_join_url.clone());
         assert_eq!(url(0).as_deref(), Some("https://teams.microsoft.com/l/meetup-join/a"));
         assert_eq!(url(1), None);
+    }
+
+    /// Live shape (2026-11-23): notes to self is a private feed, not a chat.
+    #[test]
+    fn notes_private_feed() {
+        let json = r#"{"chats": [], "privateFeeds": [{"id": "48:notes", "threadType": "streamofnotes",
+            "lastMessage": {"id": "1795442288050", "messageType": "RichText/Html", "content": "",
+                "originalArrivalTime": "2026-11-23T13:58:08.0500000Z"},
+            "members": [{"mri": "8:orgid:me", "role": "Admin"}]}]}"#;
+        let sb: Sidebar = serde_json::from_str(json).unwrap();
+        let notes = &sb.private_feeds[0];
+        assert_eq!(notes.id, "48:notes");
+        assert_eq!(notes.last_message.as_ref().unwrap().original_arrival_time.as_deref(), Some("2026-11-23T13:58:08.0500000Z"));
+        assert_eq!(notes.members[0].mri, "8:orgid:me");
     }
 
     #[test]

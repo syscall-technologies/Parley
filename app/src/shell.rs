@@ -21,7 +21,7 @@ use gpui_kit_assets::IconName;
 use teams_core::Session;
 use teams_core::activity::{self, Activity, Kind};
 use teams_core::chat::Message;
-use teams_core::csa::Chat;
+use teams_core::csa::{Chat, LastMessage};
 use teams_core::richtext::{self, Display};
 use teams_core::cards;
 use teams_core::presence::{self, Availability};
@@ -31,7 +31,7 @@ use crate::search::{Results, SearchTab};
 use teams_core::session::http_client;
 use tokio::sync::mpsc;
 
-use crate::backend::{Backend, CallTarget, ChatOp, FolderOp, SidebarData, UiEvent};
+use crate::backend::{Backend, CallTarget, ChatOp, FolderOp, SidebarData, SyncError, UiEvent};
 use crate::calendar::{CalendarView, JoinMeeting, OpenConversation};
 use crate::call::{CallClosed, CallMinimized, CallSettings, CallView};
 use crate::calls::CallsView;
@@ -214,6 +214,8 @@ pub struct Shell {
     syncing: bool,
     /// A resync was requested while one was running.
     resync_pending: bool,
+    /// Sidebar syncs failed in a row with a network error (see `sync_retry_delay`).
+    sync_retries: u32,
     online: bool,
     status: Option<SharedString>,
     /// Errors stay until dismissed; info messages fade after a few seconds.
@@ -258,6 +260,8 @@ pub struct Shell {
     audio_devices: Option<(Vec<DeviceInfo>, Vec<DeviceInfo>)>,
     /// Cameras for Settings → Devices, listed with the audio devices.
     cameras: Vec<DeviceInfo>,
+    /// The device lists are being listed in the background (first Settings open).
+    devices_loading: bool,
     search_input: Option<Entity<InputState>>,
     /// Top search bar and its suggestions dropdown.
     top_search: Option<Entity<InputState>>,
@@ -319,6 +323,7 @@ impl Shell {
             conversation: None,
             syncing: false,
             resync_pending: false,
+            sync_retries: 0,
             online: false,
             status: None,
             status_is_error: false,
@@ -347,6 +352,7 @@ impl Shell {
             prejoin: None,
             audio_devices: None,
             cameras: Vec::new(),
+            devices_loading: false,
             search_input: None,
             top_search: None,
             suggestions: Vec::new(),
@@ -1923,12 +1929,35 @@ impl Shell {
 
     /// The settings window's content (`settings_window`): the device lists load on first show.
     pub fn settings_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if self.audio_devices.is_none() {
-            self.audio_devices = Some((teams_media::audio::input_devices(), teams_media::audio::output_devices()));
-            #[cfg(target_os = "macos")]
-            {
-                self.cameras = teams_media::webcam::devices().into_iter().map(|d| DeviceInfo { id: d.id, name: d.name, is_default: false }).collect();
-            }
+        // Listing (never opening) the devices can take seconds the first time (CoreAudio's first
+        // use, camera discovery), so it runs off the UI thread; the section says "Loading…" meanwhile.
+        if self.audio_devices.is_none() && !self.devices_loading {
+            self.devices_loading = true;
+            let list = cx.background_spawn(async {
+                let t = std::time::Instant::now();
+                let (inputs, outputs) = (teams_media::audio::input_devices(), teams_media::audio::output_devices());
+                log::info!("settings: audio devices listed in {:?}", t.elapsed());
+                #[cfg(target_os = "macos")]
+                let cameras = {
+                    let t = std::time::Instant::now();
+                    let cameras = teams_media::webcam::devices().into_iter().map(|d| DeviceInfo { id: d.id, name: d.name, is_default: false }).collect();
+                    log::info!("settings: cameras listed in {:?}", t.elapsed());
+                    cameras
+                };
+                #[cfg(not(target_os = "macos"))]
+                let cameras = Vec::new();
+                (inputs, outputs, cameras)
+            });
+            cx.spawn(async move |this, cx| {
+                let (inputs, outputs, cameras) = list.await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.audio_devices = Some((inputs, outputs));
+                    shell.cameras = cameras;
+                    shell.devices_loading = false;
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         self.render_settings(cx).into_any_element()
     }
@@ -2123,6 +2152,7 @@ impl Shell {
                 theme,
             ))
             .child(section("Devices"))
+            .when(self.audio_devices.is_none(), |d| d.child(div().py(SPACE_2).text_sm().text_color(theme.muted_foreground).child("Loading…")))
             .children(self.audio_devices.as_ref().map(|(inputs, outputs)| {
                 let shell = cx.entity().downgrade();
                 // A Teams-style dropdown: the current device, the list on click.
@@ -2389,11 +2419,12 @@ impl Shell {
         let task = backend.sync_sidebar();
         let seq = self.sidebar_results.issue();
         cx.spawn(async move |this, cx| {
-            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let result = task.await.map_err(SyncError::from).and_then(|r| r);
             this.update(cx, |shell, cx| {
                 shell.syncing = false;
                 match result {
                     Ok(data) => {
+                        shell.sync_retries = 0;
                         if shell.sidebar_results.accept(seq) {
                             shell.set_data(data, &backend.me);
                         }
@@ -2407,9 +2438,29 @@ impl Shell {
                             backend.watch_presence(new);
                         }
                     }
+                    // Network blips (after sleep, a network change): retry quietly with backoff
+                    // under "Offline, reconnecting…"; a success or a newer failure ends the chain.
+                    Err(e) if e.transient => {
+                        shell.loaded = true;
+                        let attempt = shell.sync_retries;
+                        shell.sync_retries += 1;
+                        let delay = sync_retry_delay(attempt);
+                        log::warn!("sync failed ({e}), retry {} in {delay:?}", attempt + 1);
+                        shell.status = Some("Offline, reconnecting…".into());
+                        shell.status_is_error = false;
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(delay).await;
+                            let _ = this.update(cx, |shell, cx| {
+                                if shell.sync_retries == attempt + 1 {
+                                    shell.sync(cx);
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                     Err(e) => {
                         shell.loaded = true;
-                        shell.notify_error(format!("Sync failed: {e}"), cx)
+                        shell.notify_error(format!("Couldn't refresh your chats: {e}"), cx)
                     }
                 }
                 if std::mem::take(&mut shell.resync_pending) {
@@ -2424,7 +2475,31 @@ impl Shell {
     fn set_data(&mut self, data: SidebarData, me: &str) {
         self.loaded = true;
         let my_name = self.backend().map(|b| b.my_name.clone()).unwrap_or_default();
-        let by_id: HashMap<&str, &Chat> = data.sidebar.chats.iter().map(|c| (c.id.as_str(), c)).collect();
+        // Listed with the chats but not in CSA's `chats`: notes to self (a private feed) and the
+        // dev meeting (a Meet now, never in CSA; its time comes from the message cache).
+        // CSA lists `48:notes` twice in `privateFeeds` (live, 2026-11-23): the first one is kept.
+        let mut extra: Vec<Chat> = data
+            .sidebar
+            .private_feeds
+            .iter()
+            .find(|f| f.id == "48:notes")
+            .map(|f| Chat { title: Some(format!("{my_name} (You)")), is_read: true, ..f.clone() })
+            .into_iter()
+            .collect();
+        if let Some(b) = self.backend() {
+            if let Some(id) = crate::call::dev_meeting(&b).map(|m| m.thread_id).filter(|id| !data.sidebar.chats.iter().any(|c| &c.id == id)) {
+                let last = b.cached_window(&id, 1).pop().map(|m| LastMessage {
+                    id: m.id,
+                    message_type: m.message_type,
+                    content: m.content,
+                    original_arrival_time: m.arrival_time.or(m.compose_time),
+                    ..Default::default()
+                });
+                let title = Some(crate::call::DEV_MEETING_TITLE.to_string());
+                extra.push(Chat { id, title, chat_type: "meeting".into(), is_read: true, last_message: last, ..Default::default() });
+            }
+        }
+        let by_id: HashMap<&str, &Chat> = data.sidebar.chats.iter().chain(&extra).map(|c| (c.id.as_str(), c)).collect();
         let mut rows = Vec::new();
         let mut pinned = HashSet::new();
         let mut sections = Vec::new();
@@ -2494,29 +2569,14 @@ impl Shell {
             .filter(|c| !pinned.contains(&c.id) && c.last_message.as_ref().is_some_and(|m| !m.id.is_empty()))
             .filter(|c| show_hidden || ((!c.hidden || c.is_one_on_one) && !c.hidden_by_me()))
             .collect();
-        recent.sort_by(|a, b| last_activity(b).cmp(last_activity(a)));
-        // The dev meeting (a Meet now without messages) is not in the CSA sidebar, so it is
-        // added on top of the recent chats while its file exists, to be joined from its chat.
-        let dev = self.backend().and_then(|b| crate::call::dev_meeting(&b)).map(|m| m.thread_id);
-        if let Some(id) = dev.filter(|id| !pinned.contains(id) && !recent.iter().any(|c| &c.id == id)) {
-            let name: SharedString = crate::call::DEV_MEETING_TITLE.into();
-            rows.push(ChatRow {
-                id,
-                title: name.clone(),
-                name,
-                preview: "Dev meeting".into(),
-                time: SharedString::default(),
-                unread: false,
-                muted: false,
-                hidden: false,
-                partner: None,
-                favorite: false,
-                section: None,
-                kind: RowKind::Meeting,
-                picture: RowPicture::Initials,
-            });
-        }
+        // The extra rows have no `id`-carrying message when uncached; they still show, sorted last.
+        recent.extend(extra.iter().filter(|c| !pinned.contains(&c.id)));
+        sort_by_recency(&mut recent);
         rows.extend(recent.into_iter().map(|c| chat_row(c, &data, me, false)));
+        // Notes to self shows my own picture and presence, like Teams.
+        if let Some(row) = rows.iter_mut().find(|r| r.id == "48:notes") {
+            row.partner = extra.first().and_then(|n| n.members.first()).map(|m| m.mri.clone());
+        }
         self.chats = rows;
         self.sections = sections;
         self.team_view = data
@@ -3896,6 +3956,17 @@ fn last_activity(c: &Chat) -> &str {
     c.last_message.as_ref().and_then(|m| m.original_arrival_time.as_deref()).unwrap_or("")
 }
 
+/// Wait before quiet sidebar retry `attempt` (from 0): 2, 5, 15, 30 s, then every minute.
+fn sync_retry_delay(attempt: u32) -> Duration {
+    Duration::from_secs([2, 5, 15, 30].get(attempt as usize).copied().unwrap_or(60))
+}
+
+/// "Chats" order: newest message first; a chat with no (or an unparsable) message time goes last.
+fn sort_by_recency(chats: &mut [&Chat]) {
+    let ms = |c: &Chat| chrono::DateTime::parse_from_rfc3339(last_activity(c)).map(|t| t.timestamp_millis()).unwrap_or(i64::MIN);
+    chats.sort_by_key(|c| std::cmp::Reverse(ms(c)));
+}
+
 /// Members other than me, leaving out apps and bots (`28:`, e.g. Jira) unless only bots are left.
 fn others<'a>(c: &'a Chat, me: &str) -> Vec<&'a str> {
     let others: Vec<&str> = c.members.iter().map(|m| m.mri.as_str()).filter(|m| !m.ends_with(me)).collect();
@@ -4204,6 +4275,32 @@ mod tests {
     }
 
     /// A push-triggered resync started before a drag lands after it: its result is dropped.
+    /// A chat without a message time (the dev meeting before its messages are cached) or with
+    /// another time format must not jump to the top.
+    #[test]
+    fn chats_sort_by_last_message_time() {
+        let at = |id: &str, time: Option<&str>| Chat {
+            id: id.into(),
+            last_message: time.map(|t| LastMessage { id: "1".into(), original_arrival_time: Some(t.into()), ..Default::default() }),
+            ..Default::default()
+        };
+        let (none, old, new, odd) = (
+            at("none", None),
+            at("old", Some("2026-11-19T17:26:31.9030000Z")),
+            at("new", Some("2026-11-23T15:01:00.123Z")),
+            at("odd", Some("lastupdated")),
+        );
+        let mut list = vec![&none, &odd, &old, &new];
+        sort_by_recency(&mut list);
+        assert_eq!(list.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["new", "old", "none", "odd"]);
+    }
+
+    #[test]
+    fn sync_retries_back_off() {
+        let secs: Vec<u64> = (0..7).map(|a| sync_retry_delay(a).as_secs()).collect();
+        assert_eq!(secs, [2, 5, 15, 30, 60, 60, 60]);
+    }
+
     #[test]
     fn late_sidebar_results_are_dropped() {
         let mut latest = Latest::default();
