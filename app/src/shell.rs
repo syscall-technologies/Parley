@@ -633,11 +633,14 @@ impl Shell {
             }
         };
         backend.exit_on_signal();
-        // Re-render the open conversation whenever a downloaded image arrives.
+        // Re-render the open conversation whenever a downloaded image arrives, and free the GPU
+        // textures of images the cache evicted to make room.
+        let images = backend.images();
         cx.spawn(async move |this, cx| {
             while image_rx.recv().await.is_some() {
                 while image_rx.try_recv().is_ok() {}
                 let alive = this.update(cx, |shell, cx| {
+                    images.take_released().into_iter().for_each(|img| cx.drop_image(img, None));
                     if let Some(c) = &shell.conversation {
                         c.update(cx, |view, cx| view.content_resized(cx));
                     }

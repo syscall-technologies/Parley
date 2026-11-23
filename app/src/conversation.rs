@@ -85,6 +85,18 @@ struct Jump {
     pages: u32,
 }
 
+/// Attachment thumbnails are drawn at most `IMAGE_BOX` points: twice that in pixels is sharp on Retina
+/// (the viewer strip shares the same decode).
+const THUMB_PX: u32 = teams_core::richtext::IMAGE_BOX.0 * 2;
+
+/// The most pixels the viewer can show of an image on a side: the window in device pixels times
+/// the zoom, rounded up to 512 so resizing doesn't decode it again for every few pixels.
+fn viewer_px(window: &Window, zoom: f32) -> u32 {
+    let size = window.viewport_size();
+    let px = f32::from(size.width.max(size.height)) * window.scale_factor() * zoom.max(1.);
+    (px as u32).div_ceil(512).max(1) * 512
+}
+
 /// Full-size image viewer: the image (its message and original's URL) and the zoom.
 struct Viewer {
     msg: String,
@@ -1689,7 +1701,7 @@ impl ConversationView {
                 .border_1()
                 .border_color(border)
                 .cursor_pointer()
-                .child(img(cache.resolve(&image.thumb_url)).size_full())
+                .child(img(cache.resolve_max(&image.thumb_url, THUMB_PX)).size_full())
                 .children(overlay)
                 .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                     if *hovered {
@@ -1786,13 +1798,22 @@ impl ConversationView {
     }
 
     fn open_image(&mut self, msg: String, url: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.viewer = Some(Viewer { msg, url, zoom: 1. });
+        self.show_in_viewer(Some(Viewer { msg, url, zoom: 1. }), window, cx);
         window.focus(&self.viewer_focus, cx);
         cx.notify();
     }
 
+    /// Sets the viewer's image; the one it showed (every zoom's decode) leaves memory and the GPU.
+    fn show_in_viewer(&mut self, viewer: Option<Viewer>, window: &mut Window, cx: &mut Context<Self>) {
+        log::debug!("viewer: {:?}", viewer.as_ref().map(|v| &v.url));
+        let old = std::mem::replace(&mut self.viewer, viewer);
+        if let Some(old) = old.filter(|old| self.viewer.as_ref().is_none_or(|v| v.url != old.url)) {
+            self.backend.images().forget(&old.url).into_iter().for_each(|img| cx.drop_image(img, Some(window)));
+        }
+    }
+
     fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.viewer = None;
+        self.show_in_viewer(None, window, cx);
         if let Some(composer) = &self.composer {
             composer.update(cx, |c, cx| c.focus(window, cx));
         }
@@ -1800,12 +1821,13 @@ impl ConversationView {
     }
 
     /// Moves the viewer `delta` images through the conversation's images.
-    fn step_image(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn step_image(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(viewer) = &self.viewer else { return };
         let gallery = self.gallery();
         let current = gallery.iter().position(|(ix, i)| self.messages[self.rows[*ix].msg].id == viewer.msg && i.full_url == viewer.url);
         let Some((ix, image)) = current.and_then(|c| step(c, gallery.len(), delta)).map(|n| gallery[n]) else { return };
-        self.viewer = Some(Viewer { msg: self.messages[self.rows[ix].msg].id.clone(), url: image.full_url.clone(), zoom: 1. });
+        let next = Viewer { msg: self.messages[self.rows[ix].msg].id.clone(), url: image.full_url.clone(), zoom: 1. };
+        self.show_in_viewer(Some(next), window, cx);
         cx.notify();
     }
 
@@ -1863,7 +1885,7 @@ impl ConversationView {
 
     /// The full-size image over the conversation, like Teams: a header (sender, file, time,
     /// Show message, zoom, download), ‹ › through the conversation's images and a strip of them.
-    fn render_viewer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_viewer(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let viewer = self.viewer.as_ref()?;
         let gallery = self.gallery();
         let current = gallery.iter().position(|(ix, i)| self.messages[self.rows[*ix].msg].id == viewer.msg && i.full_url == viewer.url);
@@ -1937,7 +1959,7 @@ impl ConversationView {
                     .m_auto()
                     .w(relative(zoom))
                     .h(relative(zoom))
-                    .child(img(cache.resolve_full(&url)).size_full().object_fit(gpui::ObjectFit::Contain))
+                    .child(img(cache.resolve_max(&url, viewer_px(window, zoom))).size_full().object_fit(gpui::ObjectFit::Contain))
                     .context_menu(move |menu, _window, _cx| {
                         let (v1, v2, u1, u2, name) = (view.clone(), view.clone(), url.clone(), url.clone(), name.clone());
                         menu.item(PopupMenuItem::new("Copy image").on_click(move |_, _, cx| {
@@ -1971,7 +1993,7 @@ impl ConversationView {
                             .hover(|d| d.bg(gpui::white().opacity(0.1)))
                             .child(Icon::new(icon).size_8()),
                     )
-                    .on_click(cx.listener(move |view, _, _, cx| view.step_image(delta, cx)))
+                    .on_click(cx.listener(move |view, _, window, cx| view.step_image(delta, window, cx)))
             })
         };
         let body = div()
@@ -2004,9 +2026,9 @@ impl ConversationView {
                         .border_color(if Some(n) == current { gpui::white() } else { gpui::transparent_black() })
                         .when(Some(n) != current, |d| d.opacity(0.6))
                         .cursor_pointer()
-                        .child(img(cache.resolve(&image.thumb_url)).size_full().object_fit(gpui::ObjectFit::Cover))
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.viewer = Some(Viewer { msg: msg.clone(), url: full.clone(), zoom: 1. });
+                        .child(img(cache.resolve_max(&image.thumb_url, THUMB_PX)).size_full().object_fit(gpui::ObjectFit::Cover))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.show_in_viewer(Some(Viewer { msg: msg.clone(), url: full.clone(), zoom: 1. }), window, cx);
                             cx.notify();
                         }))
                 }),
@@ -2025,8 +2047,8 @@ impl ConversationView {
                 .on_key_down(cx.listener(|view, e: &KeyDownEvent, window, cx| {
                     match e.keystroke.key.as_str() {
                         "escape" => view.close_viewer(window, cx),
-                        "left" => view.step_image(-1, cx),
-                        "right" => view.step_image(1, cx),
+                        "left" => view.step_image(-1, window, cx),
+                        "right" => view.step_image(1, window, cx),
                         _ => return,
                     }
                     cx.stop_propagation();
@@ -2641,6 +2663,15 @@ impl Render for ConversationView {
             self.layout = layout;
             self.list.reset(self.rows.len());
         }
+        // Dev aid (`PARLEY_DEBUG_VIEWER=1`): open the viewer on the newest image once there is one (memory tests).
+        static DEBUG_VIEWER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if std::env::var_os("PARLEY_DEBUG_VIEWER").is_some() && !DEBUG_VIEWER.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some((ix, image)) = self.gallery().last().copied() {
+                DEBUG_VIEWER.store(true, std::sync::atomic::Ordering::Relaxed);
+                let (msg, url) = (self.messages[self.rows[ix].msg].id.clone(), image.full_url.clone());
+                self.open_image(msg, url, window, cx);
+            }
+        }
         // Scroll position, for the jump buttons; the list notifies us when it scrolls.
         let below = self.list.max_offset_for_scrollbar().y + self.list.scroll_px_offset_for_scrollbar().y;
         if self.scrolling_to_end {
@@ -2812,7 +2843,7 @@ impl Render for ConversationView {
             })
             .children(profile_card)
             .children(people)
-            .children(self.render_viewer(cx))
+            .children(self.render_viewer(window, cx))
             .children(drop_overlay)
     }
 }

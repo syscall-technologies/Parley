@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use gpui::{Image, ImageFormat, ImageSource};
+use gpui::{Image, ImageFormat, ImageSource, RenderImage};
 use teams_core::chat::{self, Message};
 use teams_core::csa::Sidebar;
 use teams_core::presence::{self, Availability, PresenceBatch};
@@ -1712,43 +1712,47 @@ pub struct ImageCache {
     session: Arc<Session>,
     rt: tokio::runtime::Handle,
     ready: mpsc::UnboundedSender<()>,
-    images: Mutex<Images>,
+    /// Decoded by us (not gpui's asset cache, which never lets go), so evicted ones can be freed.
+    images: Mutex<Images<Arc<RenderImage>>>,
+    /// Evicted images whose GPU textures the UI thread still has to drop ([`Self::take_released`]).
+    released: Mutex<Vec<Arc<RenderImage>>>,
     placeholder: Arc<Image>,
 }
 
-/// Memory budgets: message images can be large (GIFs, screenshots), avatars are small.
-const IMAGES_BUDGET: usize = 200 * 1024 * 1024;
+/// Memory budgets: decoded pixels for message and viewer images (as much again sits in GPU
+/// memory), encoded bytes for avatars (small).
+const IMAGES_BUDGET: usize = 160 * 1024 * 1024;
 const AVATARS_BUDGET: usize = 50 * 1024 * 1024;
 /// A failed download is tried again after this long (e.g. after a network drop).
 const RETRY_FAILED_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 /// Avatar downloads running at once (scrolling a long chat list asks for hundreds).
 const AVATAR_DOWNLOADS: usize = 6;
 
-enum Slot {
+enum Slot<T> {
     Loading,
     Failed(std::time::Instant),
     /// No picture (avatars), or not a format we can show.
     Missing,
-    Ready(Arc<Image>, usize),
+    Ready(T, usize),
 }
 
 /// In-memory images by key: failed downloads are retried after [`RETRY_FAILED_AFTER`], and
 /// the least recently used images are dropped once their bytes exceed the budget.
-struct Images {
-    slots: HashMap<String, (Slot, u64)>,
+struct Images<T> {
+    slots: HashMap<String, (Slot<T>, u64)>,
     bytes: usize,
     budget: usize,
     clock: u64,
 }
 
-impl Images {
+impl<T: Clone> Images<T> {
     fn new(budget: usize) -> Self {
         Self { slots: HashMap::new(), bytes: 0, budget, clock: 0 }
     }
 
     /// The image for `key` if loaded, and whether the caller should (re)start its download
     /// (the key is then marked loading).
-    fn get(&mut self, key: &str, now: std::time::Instant) -> (Option<Arc<Image>>, bool) {
+    fn get(&mut self, key: &str, now: std::time::Instant) -> (Option<T>, bool) {
         self.clock += 1;
         match self.slots.get_mut(key) {
             Some((Slot::Ready(img, _), used)) => {
@@ -1767,10 +1771,13 @@ impl Images {
         }
     }
 
-    fn ready(&mut self, key: &str, img: Arc<Image>, size: usize) {
+    /// Stores `img`; returns the images dropped to stay within budget (and one it replaced).
+    fn ready(&mut self, key: &str, img: T, size: usize) -> Vec<T> {
         self.clock += 1;
-        if let Some((Slot::Ready(_, old), _)) = self.slots.insert(key.to_string(), (Slot::Ready(img, size), self.clock)) {
-            self.bytes -= old;
+        let mut dropped = Vec::new();
+        if let Some((Slot::Ready(old, old_size), _)) = self.slots.insert(key.to_string(), (Slot::Ready(img, size), self.clock)) {
+            self.bytes -= old_size;
+            dropped.push(old);
         }
         self.bytes += size;
         while self.bytes > self.budget {
@@ -1783,10 +1790,25 @@ impl Images {
             else {
                 break;
             };
-            if let Some((Slot::Ready(_, size), _)) = self.slots.remove(&oldest) {
+            if let Some((Slot::Ready(img, size), _)) = self.slots.remove(&oldest) {
                 self.bytes -= size;
+                dropped.push(img);
             }
         }
+        dropped
+    }
+
+    /// Drops every entry whose key starts with `prefix` (all sizes of one URL); returns the loaded ones.
+    fn forget(&mut self, prefix: &str) -> Vec<T> {
+        let keys: Vec<String> = self.slots.keys().filter(|k| k.starts_with(prefix)).cloned().collect();
+        let mut dropped = Vec::new();
+        for k in keys {
+            if let Some((Slot::Ready(img, size), _)) = self.slots.remove(&k) {
+                self.bytes -= size;
+                dropped.push(img);
+            }
+        }
+        dropped
     }
 
     /// Keeps an image already shown (e.g. a stale avatar whose refresh failed).
@@ -1818,6 +1840,7 @@ impl ImageCache {
             rt,
             ready,
             images: Mutex::new(Images::new(IMAGES_BUDGET)),
+            released: Mutex::new(Vec::new()),
             placeholder: Arc::new(Image::from_bytes(ImageFormat::Png, PLACEHOLDER_PNG.to_vec())),
         }
     }
@@ -1828,32 +1851,35 @@ impl ImageCache {
     /// keeps every image it has drawn decoded for good, so a 12 MP screenshot shown in a
     /// 670 pt bubble would cost ~100 MB of RAM and GPU memory.
     pub fn resolve(self: &Arc<Self>, url: &str) -> ImageSource {
-        self.load(url, Some(SHOWN_MAX_PX))
+        self.load(url, SHOWN_MAX_PX)
     }
 
-    /// Full resolution, for the image viewer (it zooms).
-    pub fn resolve_full(self: &Arc<Self>, url: &str) -> ImageSource {
-        self.load(url, None)
+    /// Images evicted from the cache: the UI thread hands them to `App::drop_image` to free their GPU textures.
+    pub fn take_released(&self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut *self.released.lock().unwrap())
+    }
+
+    /// Drops every loaded size of `url` (the viewer moved on or closed); the caller drops the returned textures.
+    pub fn forget(&self, url: &str) -> Vec<Arc<RenderImage>> {
+        let mut images = self.images.lock().unwrap();
+        images.forget(&format!("{url}#max"))
     }
 
     /// Like [`Self::resolve`] for images shown small (cards): one larger than `max_px` on a
     /// side is downscaled after download. Card images can be huge: Opsgenie's 32 px alert
     /// icon is 10000×10000, 400 MB once decoded.
     pub fn resolve_max(self: &Arc<Self>, url: &str, max_px: u32) -> ImageSource {
-        self.load(url, Some(max_px))
+        self.load(url, max_px)
     }
 
-    fn load(self: &Arc<Self>, url: &str, max_px: Option<u32>) -> ImageSource {
+    fn load(self: &Arc<Self>, url: &str, max_px: u32) -> ImageSource {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return ImageSource::from(url.to_string());
         }
-        let key = match max_px {
-            Some(max) => format!("{url}#max{max}"),
-            None => url.to_string(),
-        };
+        let key = format!("{url}#max{max_px}");
         let (img, download) = self.images.lock().unwrap().get(&key, std::time::Instant::now());
         if let Some(img) = img {
-            return ImageSource::Image(img);
+            return ImageSource::Render(img);
         }
         if download {
             let (this, url) = (self.clone(), url.to_string());
@@ -1863,21 +1889,20 @@ impl ImageCache {
                 } else {
                     ams::fetch_public(&url, MAX_IMAGE_BYTES).await
                 };
-                let bytes = match (bytes, max_px) {
-                    // Animated GIFs in messages stay as they are (MAX_DECODED_PIXELS bounds them).
-                    (Ok(b), Some(SHOWN_MAX_PX)) if sniff_format(&b) == Some(ImageFormat::Gif) => Ok(b),
-                    (Ok(b), Some(max)) => Ok(tokio::task::spawn_blocking(move || downscale(b, max)).await.unwrap_or_default()),
-                    (bytes, _) => bytes,
+                let decoded = match bytes {
+                    Ok(b) => Ok(tokio::task::spawn_blocking(move || decode(&b, max_px)).await.ok().flatten()),
+                    Err(e) => Err(e),
                 };
                 let mut images = this.images.lock().unwrap();
-                match bytes.map(|b| (decodable(&b), b)) {
-                    Ok((Some(format), bytes)) => {
-                        let size = bytes.len();
-                        images.ready(&key, Arc::new(Image::from_bytes(format, bytes)), size);
+                match decoded {
+                    Ok(Some(img)) => {
+                        let size = decoded_size(&img);
+                        let dropped = images.ready(&key, img, size);
+                        this.released.lock().unwrap().extend(dropped);
                         let _ = this.ready.send(());
                     }
                     // Not an image format we can show (or too big once decoded): don't download it again.
-                    Ok((None, _)) => images.missing(&key),
+                    Ok(None) => images.missing(&key),
                     Err(e) => {
                         log::warn!("image download failed: {e}");
                         images.failed(&key, std::time::Instant::now());
@@ -1900,6 +1925,48 @@ pub fn thumbnail(image: Arc<Image>, max: u32) -> Arc<Image> {
     }
 }
 
+/// Decodes `bytes` for drawing, at most `max` px on a side (EXIF orientation applied, BGRA
+/// like gpui's own loader). Animated GIFs at [`SHOWN_MAX_PX`] or more stay animated at full
+/// size (MAX_DECODED_PIXELS bounds them); smaller caps keep the first frame.
+/// `None`: not an image we can show, or over the decode budget.
+fn decode(bytes: &[u8], max: u32) -> Option<Arc<RenderImage>> {
+    use image::AnimationDecoder as _;
+    let format = decodable(bytes)?;
+    let size = imagesize::blob_size(bytes).ok()?;
+    let fits = size.width <= max as usize && size.height <= max as usize;
+    if format == ImageFormat::Gif && (fits || max >= SHOWN_MAX_PX) {
+        let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+        let mut frames = Vec::new();
+        for mut frame in decoder.into_frames().flatten() {
+            frame.buffer_mut().chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+            frames.push(frame);
+        }
+        return (!frames.is_empty()).then(|| Arc::new(RenderImage::new(frames)));
+    }
+    let mut img = decode_oriented(bytes)?;
+    if !fits {
+        img = img.thumbnail(max, max);
+    }
+    let mut data = img.into_rgba8();
+    data.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(data)])))
+}
+
+/// The first frame of `bytes`, turned upright per its EXIF orientation (photos).
+fn decode_oriented(bytes: &[u8]) -> Option<image::DynamicImage> {
+    use image::ImageDecoder as _;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
+    let orientation = decoder.orientation().ok()?;
+    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    img.apply_orientation(orientation);
+    Some(img)
+}
+
+/// Bytes of decoded pixels held by `img` (all frames).
+fn decoded_size(img: &RenderImage) -> usize {
+    (0..img.frame_count()).filter_map(|i| img.as_bytes(i)).map(<[u8]>::len).sum()
+}
+
 /// An image larger than `max` px on a side, as a PNG that fits; others unchanged. One we
 /// can't decode becomes empty (not shown): passing it on would let gpui decode it unbounded.
 /// A downscaled GIF keeps only its first frame.
@@ -1911,7 +1978,7 @@ fn downscale(bytes: Vec<u8>, max: u32) -> Vec<u8> {
     if !within_decode_budget(&bytes) {
         return Vec::new();
     }
-    let Ok(img) = image::load_from_memory(&bytes) else { return Vec::new() };
+    let Some(img) = decode_oriented(&bytes) else { return Vec::new() };
     let mut out = std::io::Cursor::new(Vec::new());
     match img.thumbnail(max, max).write_to(&mut out, image::ImageFormat::Png) {
         Ok(()) => out.into_inner(),
@@ -2042,7 +2109,7 @@ pub struct AvatarCache {
     rt: tokio::runtime::Handle,
     ready: mpsc::UnboundedSender<()>,
     me: String,
-    images: Mutex<Images>,
+    images: Mutex<Images<Arc<Image>>>,
     downloads: Arc<tokio::sync::Semaphore>,
     dir: Option<std::path::PathBuf>,
 }
@@ -2297,10 +2364,40 @@ mod tests {
         images.ready("a", img(), 60);
         images.ready("b", img(), 30);
         assert!(images.get("a", t0).0.is_some()); // "a" used more recently than "b"
-        images.ready("c", img(), 30);
+        let dropped = images.ready("c", img(), 30);
+        assert_eq!(dropped.len(), 1, "the evicted image is handed back to free its texture");
         assert_eq!(images.bytes, 90);
         assert!(images.get("b", t0).0.is_none(), "least recently used dropped");
         assert!(images.get("a", t0).0.is_some() && images.get("c", t0).0.is_some());
+        // Forgetting a URL drops all its sizes, and only those.
+        images.ready("u#max512", img(), 5);
+        images.ready("u#max1024", img(), 5);
+        assert_eq!(images.forget("u#max").len(), 2);
+        assert_eq!(images.bytes, 90);
+        assert!(images.get("a", t0).0.is_some());
+    }
+
+    #[test]
+    fn decode_caps_size_and_keeps_gif_animation() {
+        let png = |w, h| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(w, h).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let big = decode(&png(4032, 3024), 1024).unwrap();
+        assert_eq!((big.size(0).width.0, big.size(0).height.0), (1024, 768));
+        assert_eq!(decoded_size(&big), 1024 * 768 * 4);
+        let small = decode(&png(40, 30), 1024).unwrap();
+        assert_eq!(small.size(0).width.0, 40, "never upscaled");
+        assert!(decode(b"not an image", 1024).is_none());
+        assert!(decode(&bomb_gif(1), 1024).is_none());
+        let mut gif = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
+            let frame = || image::Frame::new(image::RgbaImage::new(48, 27));
+            enc.encode_frames([frame(), frame(), frame()]).unwrap();
+        }
+        assert_eq!(decode(&gif, SHOWN_MAX_PX).unwrap().frame_count(), 3);
     }
 
     /// Official Teams added X to Favorites meanwhile; our drag used the old items.

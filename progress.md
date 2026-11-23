@@ -124,6 +124,28 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-23: memory fix 2: image viewer and image cache free what they no longer show
+- **Cause (Boss, 3aeaf7d build):** stepping through images in the viewer reached 623 MB (IOAccelerator 221 MB, Malloc Large 217 MB). The viewer decoded every original at full size, and gpui's asset cache plus its GPU atlas kept each one for the life of the app; our LRU only held the encoded bytes.
+- **Fix:**
+  - **Our own decoding:** `ImageCache` decodes message and viewer images itself (`backend::decode`: EXIF orientation applied, BGRA like gpui) and hands gpui an `ImageSource::Render`, so gpui never caches them.
+  - **Decoded-size budget:** the cache budget now counts decoded pixels, 160 MB.
+  - **Eviction frees the GPU too:** evicted images are queued and dropped from the GPU atlas on the UI thread (`take_released` → `App::drop_image`, in the image-ready loop in `shell.rs`).
+  - **Viewer:** decodes at most window × scale factor × zoom, rounded up to 512 px (`viewer_px`). Moving to another image or closing the viewer forgets every decoded size of the old one and drops its textures (`show_in_viewer`).
+  - **Attachment thumbnails and the viewer strip:** 800 px (2 × `IMAGE_BOX`), one shared decode.
+  - **Save and Copy:** still fetch the original.
+  - **Tests:** `decode_caps_size_and_keeps_gif_animation`, plus eviction and forget checks in `image_cache_retries_failures_and_drops_least_used`.
+- **Dev aid:** `PARLEY_DEBUG_VIEWER=1` opens the viewer on the conversation's newest attachment image (scripted clicks don't open inline-image links). `RUST_LOG=parley::conversation=debug` logs each image the viewer shows.
+- **Measured:** debug builds, because a renamed release binary stalls on a Keychain prompt. Private instance on the channel with the most attachment images loaded (66dc…, 11 images; no chat had 20 loaded, and none could be added read-only). Viewer opened on the newest image, Left 25× (10 distinct steps), Esc; `footprint` every 3 s for 150 s:
+
+| | Before (3aeaf7d) | After |
+|---|---|---|
+| Peak | 392 MB | 306 MB |
+| After closing the viewer | 330 MB | 228 MB |
+| IOAccelerator (GPU) at end | 105 MB | 45 MB |
+| Malloc Large at end | 94 MB | 39 MB (within the cache budget) |
+
+- **Left:** before, memory grew with every distinct image viewed; now it stays within the 160 MB decoded budget plus as much GPU memory, and drops when the viewer moves on. Avatars and composer thumbnails still go through gpui's cache (small: 96 px and 256 px). Not re-measured as a release build or with 20+ images.
+
 ## 2026-11-23: memory fix: images are drawn downscaled (286 MB steady, 732 MB peak before)
 - **Cause:** gpui decodes every image it draws at full resolution and keeps it in its asset cache (and the GPU atlas) for the life of the app; our `ImageCache` LRU drops only the encoded bytes. A 12 MP photo or a Retina screenshot costs ~45-50 MB of RAM plus as much of GPU memory, even shown in a 670 pt bubble or as a 64 pt composer thumbnail. Boss's run (PID 19513, `heap -s`): 5 live blocks of exactly 42,106,880 bytes (a ~4096×2570 screenshot decoded as RGBA), 202 MB of the 286 MB footprint. The upload path was checked too: a 40 MB file adds 40-50 MB only while it uploads, then it is freed.
 - **Not one commit:** inline images have been decoded full size since 2026-11-02. The 90-130 MB measured on 2026-11-05 had no big images on screen. composer2 and attach (2026-11-23) added drag and drop and the paperclip, which made big photos and screenshots common in the composer and in sent messages, so no bisect was run.
