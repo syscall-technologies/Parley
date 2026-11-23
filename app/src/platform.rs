@@ -104,6 +104,48 @@ pub fn alert_sound() {
 #[cfg(not(target_os = "macos"))]
 pub fn alert_sound() {}
 
+/// A gpui window's `NSWindow`.
+#[cfg(target_os = "macos")]
+fn ns_window(window: &gpui::Window) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::AppKit(h) = HasWindowHandle::window_handle(window).ok()?.as_raw() else { return None };
+    // SAFETY: gpui's AppKit handle points at its live content view, on the main thread.
+    let view = unsafe { h.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+    view.window()
+}
+
+/// Closes like the red button (⌘W), so the window's should-close hook runs: the call window
+/// leaves the call, the main window hides during one. On the next run loop pass: called inside
+/// the window's update, gpui could not run the hook (it would close without it).
+#[cfg(target_os = "macos")]
+pub fn perform_close(window: &mut gpui::Window) {
+    use objc2::{msg_send, runtime::AnyObject, sel};
+    match ns_window(window) {
+        Some(w) => unsafe {
+            let _: () = msg_send![&*w, performSelector: sel!(performClose:), withObject: std::ptr::null::<AnyObject>(), afterDelay: 0.0f64];
+        },
+        None => window.remove_window(),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn perform_close(window: &mut gpui::Window) {
+    window.remove_window();
+}
+
+/// Takes the window off screen without closing it (`activate_window` brings it back).
+#[cfg(target_os = "macos")]
+pub fn hide_window(window: &gpui::Window) {
+    if let Some(w) = ns_window(window) {
+        w.orderOut(None);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn hide_window(window: &gpui::Window) {
+    window.minimize_window();
+}
+
 /// The red outline Teams draws around what we share: a borderless, transparent, click-through
 /// window over the display or window. Our own windows are excluded from the capture, so it
 /// never shows in the shared picture. Main thread only; closes on drop.

@@ -26,6 +26,13 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+impl Error {
+    /// See `teams_core::Error::is_transient`.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Error::Teams(e) if e.is_transient())
+    }
+}
+
 const SCHEMA_VERSION: i32 = 2;
 
 pub struct Store {

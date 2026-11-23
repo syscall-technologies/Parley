@@ -24,7 +24,7 @@ use teams_core::funstuff;
 use teams_core::mt::Profile;
 use teams_core::richtext::{self, Block, Display, ImagePreview};
 
-use crate::backend::{Action, Backend, VISIBLE_MESSAGES};
+use crate::backend::{Action, Backend, SyncError, VISIBLE_MESSAGES};
 use crate::calendar::JoinMeeting;
 use crate::call::MeetingJoin;
 use crate::composer::{self, Composer, EditLast, Sent};
@@ -55,6 +55,9 @@ const HIGHLIGHT_FADE: Duration = Duration::from_millis(1000);
 /// A message appended live slides up this far while fading in, over `APPEAR` (ease-out).
 const APPEAR_RISE: f32 = 12.;
 const APPEAR: Duration = Duration::from_millis(220);
+/// This close to the end still counts as at the bottom: rows that grow after layout (a slide-in,
+/// the receipt moving down, an image) leave the list a few pt short of its exact end.
+const AT_BOTTOM_SLACK: f32 = 32.;
 const NOTICE_TIMEOUT: Duration = Duration::from_secs(6);
 /// Image viewer zoom: each click multiplies or divides by this, within the limits.
 const ZOOM_STEP: f32 = 1.25;
@@ -232,6 +235,8 @@ pub struct ConversationView {
     read_line_placed: bool,
     /// Messages appended live, sliding in: when their entrance started (on first paint).
     appearing: HashMap<String, Option<Instant>>,
+    /// The message "Seen" was last drawn under, and when it moved there (`None`: no animation).
+    receipt_at: Option<(String, Option<Instant>)>,
     /// A message arrived while scrolled up: the "New messages" pill.
     new_below: bool,
     /// The pill or arrow was clicked: easing down to the newest message.
@@ -334,6 +339,7 @@ impl ConversationView {
             read_line: None,
             read_line_placed: false,
             appearing: HashMap::new(),
+            receipt_at: None,
             new_below: false,
             scrolling_to_end: false,
             error: None,
@@ -397,11 +403,16 @@ impl ConversationView {
         self.load_horizons(cx);
         let task = self.backend.sync_messages(self.conv.clone(), self.limit);
         cx.spawn(async move |this, cx| {
-            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let result = task.await.map_err(SyncError::from).and_then(|r| r);
             this.update(cx, |view, cx| {
                 match result {
-                    Ok(messages) => view.set_messages(messages),
-                    Err(e) => view.error = Some(e.into()),
+                    Ok(messages) => {
+                        view.error = None;
+                        view.set_messages(messages);
+                    }
+                    // Network blips: the next resync (on reconnect) fetches them; no red line.
+                    Err(e) if e.transient => log::warn!("refresh {}: {e}", view.conv),
+                    Err(e) => view.error = Some(e.to_string().into()),
                 }
                 view.synced = true;
                 view.place_read_line();
@@ -440,7 +451,7 @@ impl ConversationView {
     }
 
     /// "Seen" / "Seen by N" under our newest message, with who in a tooltip.
-    fn render_receipt(&self, msg: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_receipt(&mut self, msg: usize, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let me = self.backend.me.as_str();
         let newest_mine = self.rows.iter().rev().find(|r| r.mine && matches!(r.display, Display::Html(_)))?;
         if newest_mine.msg != msg {
@@ -459,6 +470,17 @@ impl ConversationView {
             .map(|mri| self.members.iter().find(|(m, _)| m == mri).map_or("Unknown".into(), |(_, n)| n.clone()))
             .collect();
         let tip = format!("Seen by {}", names.join(", "));
+        // Moving down to a newer message slides down and fades in, like a live message appears;
+        // with Animations or Reduce Motion off it just jumps. The first one drawn doesn't move.
+        if let Some(moved) = receipt_moved(self.receipt_at.as_ref().map(|(id, _)| id.as_str()), &message.id) {
+            log::debug!("seen: under {} (moved: {moved})", message.id);
+            self.receipt_at = Some((message.id.clone(), moved.then(Instant::now)));
+        }
+        let elapsed = self.receipt_at.as_ref().and_then(|(_, at)| *at).map(|at| at.elapsed());
+        let entrance = elapsed.and_then(|e| appear(e, Animations::on(cx) && !crate::platform::reduce_motion(), false));
+        if entrance.is_some() {
+            window.request_animation_frame();
+        }
         Some(
             div()
                 .id(SharedString::from(format!("seen-{}", message.id)))
@@ -470,6 +492,7 @@ impl ConversationView {
                 .child(Icon::new(IconName::Eye).size_3())
                 .child(label)
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .when_some(entrance, |d, (rise, opacity)| d.relative().top(px(-rise)).opacity(opacity))
                 .into_any_element(),
         )
     }
@@ -614,12 +637,18 @@ impl ConversationView {
         let old_rows = std::mem::take(&mut self.rows);
         self.rebuild_rows();
         // Anchored means held above the end (a jump, the "Last read" line) until the user scrolls.
-        let at_end = self.anchor.is_none() && self.list.is_scrolled_to_end() != Some(false);
+        let below = (self.list.max_offset_for_scrollbar().y + self.list.scroll_px_offset_for_scrollbar().y).as_f32();
+        let mut at_end = self.anchor.is_none() && at_bottom(below, self.list.is_scrolled_to_end());
         // Appended live (after the opening sync): at the bottom they slide in; scrolled up,
-        // they raise the "New messages" pill instead (sending scrolls down first).
+        // they raise the "New messages" pill instead. Our own always go to the bottom, like Teams.
         if self.read_line_placed {
             let newest = old_messages.iter().filter_map(|m| m.id.parse::<i64>().ok()).max().unwrap_or(0);
-            for m in self.messages.iter().filter(|m| m.id.parse::<i64>().is_ok_and(|id| id > newest)) {
+            let new: Vec<&Message> = self.messages.iter().filter(|m| m.id.parse::<i64>().is_ok_and(|id| id > newest)).collect();
+            if new.iter().any(|m| m.sender_mri().ends_with(&self.backend.me)) {
+                at_end = true;
+                self.anchor = None;
+            }
+            for m in new {
                 if at_end {
                     log::debug!("appear: {}", m.id);
                     self.appearing.insert(m.id.clone(), None);
@@ -1057,6 +1086,7 @@ impl ConversationView {
         // Like Teams: sending drops the "Last read" line and goes to the newest message.
         cx.subscribe(&composer, |view, _, _: &Sent, cx| {
             view.read_line = None;
+            view.anchor = None;
             view.list.scroll_to_end();
             view.reload(cx);
         })
@@ -1175,7 +1205,7 @@ impl ConversationView {
             return self.card_frame(link, card, None, None, cx);
         }
         let deleted = matches!(row.display, Display::Deleted);
-        let receipt = if row.mine { self.render_receipt(row.msg, cx) } else { None };
+        let receipt = if row.mine { self.render_receipt(row.msg, window, cx) } else { None };
         let thumbnails = self
             .rows
             .get(ix)
@@ -2263,6 +2293,21 @@ fn appear(elapsed: Duration, animations: bool, reduce_motion: bool) -> Option<(f
     Some((if reduce_motion { 0. } else { APPEAR_RISE * (1. - eased) }, eased))
 }
 
+/// "Seen" drawn under `now` after `prev`: `None` when it stays put, else whether it moved
+/// (from an older message) rather than appearing for the first time.
+fn receipt_moved(prev: Option<&str>, now: &str) -> Option<bool> {
+    match prev {
+        Some(id) if id == now => None,
+        prev => Some(prev.is_some()),
+    }
+}
+
+/// At (or within `AT_BOTTOM_SLACK` of) the end; `None` (heights not measured yet, or everything
+/// fits) counts as at the end. `below`: how far the end is under the viewport, in pt.
+fn at_bottom(below: f32, scrolled_to_end: Option<bool>) -> bool {
+    scrolled_to_end != Some(false) || below <= AT_BOTTOM_SLACK
+}
+
 /// Rows equal except for their index into the message window (which shifts as it slides).
 fn same_row(a: &Row, b: &Row) -> bool {
     (&a.sender, &a.sender_mri, a.mine, &a.time, a.show_header, &a.display, a.edited, &a.reactions, a.thread_reply, a.thread_root, &a.expand, a.card)
@@ -2609,7 +2654,7 @@ impl Render for ConversationView {
             }
         }
         // Not `below`: right after a reset (an anchored reload) heights are unknown and it reads 0.
-        if self.anchor.is_none() && self.list.is_scrolled_to_end() != Some(false) {
+        if self.anchor.is_none() && at_bottom(below.as_f32(), self.list.is_scrolled_to_end()) {
             self.new_below = false;
         }
         // More than a screen up: the "jump to latest" arrow.
@@ -2804,6 +2849,23 @@ mod tests {
         assert_eq!(last_read_line(&messages[..2], 10, "me"), None, "only ours after the horizon");
         let control = Message { message_type: "Control/Typing".into(), ..m("50", "8:orgid:jane") };
         assert_eq!(last_read_line(&[control], 40, "me"), None, "signals aren't messages");
+    }
+
+    #[test]
+    fn receipt_moves_only_between_messages() {
+        assert_eq!(receipt_moved(None, "2"), Some(false), "first drawn: no animation");
+        assert_eq!(receipt_moved(Some("2"), "2"), None);
+        assert_eq!(receipt_moved(Some("1"), "2"), Some(true));
+    }
+
+    #[test]
+    fn at_bottom_allows_a_few_pt() {
+        assert!(at_bottom(0., Some(true)));
+        assert!(at_bottom(500., None), "heights unknown: treated as at the end");
+        assert!(at_bottom(6., Some(false)), "a slide-in or receipt grew the last row after layout");
+        assert!(at_bottom(AT_BOTTOM_SLACK, Some(false)));
+        assert!(!at_bottom(AT_BOTTOM_SLACK + 1., Some(false)));
+        assert!(!at_bottom(400., Some(false)));
     }
 
     #[test]

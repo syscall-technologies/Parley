@@ -23,6 +23,31 @@ use tokio::task::JoinHandle;
 
 pub type Result<T> = std::result::Result<T, String>;
 
+/// A failed sync, and whether it's worth retrying quietly (`teams_store::Error::is_transient`).
+#[derive(Debug)]
+pub struct SyncError {
+    pub message: String,
+    pub transient: bool,
+}
+
+impl std::fmt::Display for SyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<teams_store::Error> for SyncError {
+    fn from(e: teams_store::Error) -> Self {
+        SyncError { transient: e.is_transient(), message: e.to_string() }
+    }
+}
+
+impl From<tokio::task::JoinError> for SyncError {
+    fn from(e: tokio::task::JoinError) -> Self {
+        SyncError { message: e.to_string(), transient: false }
+    }
+}
+
 /// Messages shown when a conversation is opened; older ones load on scroll.
 pub const VISIBLE_MESSAGES: u32 = 200;
 
@@ -858,10 +883,10 @@ impl Backend {
         Some(with_names(&store, sidebar))
     }
 
-    pub fn sync_sidebar(&self) -> JoinHandle<Result<SidebarData>> {
+    pub fn sync_sidebar(&self) -> JoinHandle<std::result::Result<SidebarData, SyncError>> {
         let (session, store) = (self.session.clone(), self.store.clone());
         self.spawn(async move {
-            let sidebar = sync::sync_sidebar(&session, &store).await.map_err(|e| e.to_string())?;
+            let sidebar = sync::sync_sidebar(&session, &store).await?;
             Ok(with_names(&store.lock().unwrap(), sidebar))
         })
     }
@@ -883,11 +908,11 @@ impl Backend {
     }
 
     /// Fetches new messages, then returns the updated window (oldest first).
-    pub fn sync_messages(&self, conv: String, limit: u32) -> JoinHandle<Result<Vec<Message>>> {
+    pub fn sync_messages(&self, conv: String, limit: u32) -> JoinHandle<std::result::Result<Vec<Message>, SyncError>> {
         let (session, store) = (self.session.clone(), self.store.clone());
         self.spawn(async move {
-            sync::sync_messages(&session, &store, &conv).await.map_err(|e| e.to_string())?;
-            store.lock().unwrap().messages(&conv, limit).map_err(|e| e.to_string())
+            sync::sync_messages(&session, &store, &conv).await?;
+            Ok(store.lock().unwrap().messages(&conv, limit)?)
         })
     }
 
