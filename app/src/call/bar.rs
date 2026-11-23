@@ -5,10 +5,12 @@
 //! underlined. Menus open upward.
 
 use crate::theme::{SPACE_HALF, SPACE_1, SPACE_2, SPACE_3, SPACE_4};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, Entity, FontWeight, SharedString, div, prelude::*, px, rgb};
 use gpui_component::Icon;
+use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::switch::Switch;
 use teams_media::audio::DeviceInfo;
 
@@ -45,6 +47,12 @@ pub struct Menus {
     inputs: Vec<DeviceInfo>,
     outputs: Vec<DeviceInfo>,
     cameras: Vec<DeviceInfo>,
+    /// The Mic menu's speaker volume slider (made when the menu first opens).
+    volume: Option<Entity<SliderState>>,
+    /// The Mic menu's level meter fill (0–1), falling back slowly.
+    level: f32,
+    /// The tallest a menu can be in this window (it scrolls past that).
+    max_h: gpui::Pixels,
 }
 
 fn cameras() -> Vec<DeviceInfo> {
@@ -97,11 +105,52 @@ impl CallView {
         }
         self.menus.open = (self.menus.open != Some(menu)).then_some(menu);
         match self.menus.open {
-            Some(Menu::Mic) => (self.menus.inputs, self.menus.outputs) = (teams_media::audio::input_devices(), teams_media::audio::output_devices()),
+            Some(Menu::Mic) => {
+                (self.menus.inputs, self.menus.outputs) = (teams_media::audio::input_devices(), teams_media::audio::output_devices());
+                self.open_mic_menu(cx);
+            }
             Some(Menu::Camera) => self.menus.cameras = cameras(),
             _ => {}
         }
         cx.notify();
+    }
+
+    /// The volume slider, and the meter's 20 Hz refresh while the menu stays open.
+    fn open_mic_menu(&mut self, cx: &mut Context<Self>) {
+        if self.menus.volume.is_none() {
+            let volume = self.settings.speaker_volume as f32;
+            let state = cx.new(|_| SliderState::new().min(0.).max(100.).step(1.).default_value(volume));
+            cx.subscribe(&state, |view, _, ev: &SliderEvent, cx| match ev {
+                // Live while dragging; saved on release.
+                SliderEvent::Change(v) => {
+                    view.settings.speaker_volume = v.end().round() as u8;
+                    view.handle.audio.volume.store(view.settings.speaker_volume, Ordering::Relaxed);
+                    cx.notify();
+                }
+                SliderEvent::Release(_) => view.change_settings(|_| {}, cx),
+            })
+            .detach();
+            self.menus.volume = Some(state);
+        }
+        self.menus.level = 0.;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                let open = this.update(cx, |view, cx| {
+                    let open = view.menus.open == Some(Menu::Mic);
+                    let level = crate::prejoin::meter_fill(view.handle.audio.mic_level()).max(view.menus.level - 0.05);
+                    if open && (level - view.menus.level).abs() > 0.01 {
+                        view.menus.level = level;
+                        cx.notify();
+                    }
+                    open
+                });
+                if !open.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn close_menu(&mut self, cx: &mut Context<Self>) {
@@ -172,6 +221,8 @@ impl CallView {
                     .occlude()
                     .mb(SPACE_2)
                     .w(px(width))
+                    .max_h(self.menus.max_h)
+                    .overflow_y_scroll()
                     .py(SPACE_2)
                     .rounded(px(12.))
                     .border_1()
@@ -182,7 +233,8 @@ impl CallView {
                     .flex_col()
                     .text_size(px(14.))
                     .text_color(rgb(TEXT))
-                    .children(items)
+                    // In a child, so the rows keep their height when the menu scrolls.
+                    .child(div().flex().flex_col().children(items))
                     .on_mouse_down_out(cx.listener(|view, _, _, cx| view.close_menu(cx))),
             ),
         )
@@ -252,13 +304,33 @@ impl CallView {
             .into_any_element()
     }
 
-    /// Mic's menu: speaker and microphone, then our two opt-in processing switches.
+    /// An icon, then a control filling the row, then an optional trailing label.
+    fn level_row(icon: &'static str, control: impl IntoElement, trailing: Option<String>) -> AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(SPACE_3)
+            .px(SPACE_4)
+            .py(SPACE_2)
+            .child(Icon::empty().path(icon).size(px(16.)).text_color(rgb(MUTED_TEXT)))
+            .child(div().flex_1().min_w_0().flex().items_center().child(control))
+            .children(trailing.map(|t| div().w(px(32.)).text_size(px(12.)).text_color(rgb(MUTED_TEXT)).child(t)))
+            .into_any_element()
+    }
+
+    /// Mic's menu: speaker and its volume, microphone and its level, then our two opt-in
+    /// processing switches.
     fn mic_menu(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut items = vec![Self::heading("Speaker")];
         items.extend(self.radios("call-speaker", &self.menus.outputs, self.settings.speaker_device.as_ref(), |s, d| s.speaker_device = d, cx));
+        if let Some(volume) = &self.menus.volume {
+            let icon = if self.settings.speaker_volume == 0 { "icons/volume-x.svg" } else { "icons/volume-2.svg" };
+            items.push(Self::level_row(icon, Slider::new(volume).w_full().bg(rgb(TALKING)).text_color(gpui::white()).accessibility_label("Speaker volume"), Some(format!("{}%", self.settings.speaker_volume))));
+        }
         items.push(Self::rule());
         items.push(Self::heading("Microphone"));
         items.extend(self.radios("call-mic-device", &self.menus.inputs, self.settings.mic_device.as_ref(), |s, d| s.mic_device = d, cx));
+        items.push(Self::level_row("icons/mic.svg", crate::prejoin::meter(self.menus.level, rgb(TALKING).into(), rgb(SEPARATOR).into()), None));
         items.push(Self::rule());
         items.push(Self::toggle("call-noise", "Noise suppression", self.settings.noise_suppression, |s, v| s.noise_suppression = v, cx));
         items.push(Self::toggle("call-echo", "Echo cancellation", self.settings.echo_cancellation, |s, v| s.echo_cancellation = v, cx));
@@ -315,7 +387,8 @@ impl CallView {
     }
 
     /// The floating capsule (a cached `Part`, laid over the stage's bottom edge).
-    pub(super) fn render_top(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_top(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> AnyElement {
+        self.menus.max_h = window.viewport_size().height - px(BAR_H + BAR_GAP + 40.);
         let separator = || div().flex_none().w(px(1.)).h(px(32.)).mx(SPACE_1).bg(rgb(SEPARATOR));
         let camera = self.camera_button(cx);
         let camera = self.split_button(div().id("call-camera-wrap").child(camera), "call-camera-menu", Menu::Camera, Self::camera_menu, cx);

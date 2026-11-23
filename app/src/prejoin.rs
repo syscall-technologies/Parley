@@ -8,7 +8,7 @@
 use crate::theme::{SPACE_HALF, SPACE_2, SPACE_3, SPACE_4, SPACE_8};
 use std::time::Duration;
 
-use gpui::{AnyElement, Context, EventEmitter, FontWeight, ObjectFit, SharedString, Window, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, EventEmitter, FontWeight, Hsla, ObjectFit, SharedString, Window, div, prelude::*, px, rgb};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::switch::Switch;
@@ -81,6 +81,19 @@ pub fn meter_fill(rms: f32) -> f32 {
         return 0.0;
     }
     ((20.0 * rms.log10() + 60.0) / 60.0).clamp(0.0, 1.0)
+}
+
+/// The mic level meter: `METER_BARS` rising bars, the first `fill` (0–1) of them lit (also the
+/// call's Mic menu).
+pub fn meter(fill: f32, lit: Hsla, unlit: Hsla) -> AnyElement {
+    let lit_bars = (fill * METER_BARS as f32).round() as usize;
+    div()
+        .flex()
+        .items_end()
+        .gap(SPACE_HALF)
+        .h(px(14.))
+        .children((0..METER_BARS).map(|i| div().w(px(4.)).h(px(6. + i as f32 * 0.7)).rounded(px(1.)).bg(if i < lit_bars { lit } else { unlit })))
+        .into_any_element()
 }
 
 /// Join now was pressed.
@@ -344,16 +357,7 @@ impl PreJoinView {
 
     fn render_meter(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let lit = (self.level * METER_BARS as f32).round() as usize;
-        div()
-            .flex()
-            .items_end()
-            .gap(SPACE_HALF)
-            .h(px(14.))
-            .children((0..METER_BARS).map(|i| {
-                div().w(px(4.)).h(px(6. + i as f32 * 0.7)).rounded(px(1.)).bg(if self.choices.mic && i < lit { theme.primary } else { theme.border })
-            }))
-            .into_any_element()
+        meter(if self.choices.mic { self.level } else { 0.0 }, theme.primary, theme.border)
     }
 }
 

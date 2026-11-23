@@ -496,7 +496,10 @@ impl Shell {
             _ => None,
         };
         let (tx, rx) = mpsc::unbounded_channel();
-        let handle = backend.start_call(target, audio, join.muted, self.settings.share_quality(), self.settings.camera_device.clone(), tx);
+        let controls = std::sync::Arc::new(teams_media::audio::Controls::default());
+        controls.volume.store(self.settings.speaker_volume, std::sync::atomic::Ordering::Relaxed);
+        controls.mute_cue.store(self.settings.mute_sound, std::sync::atomic::Ordering::Relaxed);
+        let handle = backend.start_call(target, audio, controls, join.muted, self.settings.share_quality(), self.settings.camera_device.clone(), tx);
         let view = cx.new(|cx| CallView::new(backend, handle, rx, title, join, self.settings.clone(), cx));
         if let Some((thread, members, organizer)) = chat {
             view.update(cx, |call, _| {
@@ -509,6 +512,7 @@ impl Shell {
             shell.update_settings(cx, |s| {
                 (s.mic_device, s.speaker_device, s.camera_device) = (new.mic_device.clone(), new.speaker_device.clone(), new.camera_device.clone());
                 (s.echo_cancellation, s.noise_suppression) = (new.echo_cancellation, new.noise_suppression);
+                s.speaker_volume = new.speaker_volume;
             })
         })
         .detach();
@@ -1915,7 +1919,10 @@ impl Shell {
         // The call's Mic and Camera menus show them too.
         if let Some(call) = &self.call {
             let settings = self.settings.clone();
-            call.update(cx, |call, _| call.settings = settings);
+            call.update(cx, |call, _| {
+                call.handle.audio.mute_cue.store(settings.mute_sound, std::sync::atomic::Ordering::Relaxed);
+                call.settings = settings
+            });
         }
         cx.notify();
     }
@@ -2221,6 +2228,15 @@ impl Shell {
                 Switch::new("echo-cancellation")
                     .checked(self.settings.echo_cancellation)
                     .on_change(cx.listener(|shell, v: &bool, _, cx| shell.set_audio_processing(cx, |s| s.echo_cancellation = *v)))
+                    .into_any_element(),
+                theme,
+            ))
+            .child(setting(
+                "Play sound when muting",
+                "A short sound when you mute or unmute your microphone in a call. Only you hear it.",
+                Switch::new("mute-sound")
+                    .checked(self.settings.mute_sound)
+                    .on_change(cx.listener(|shell, v: &bool, _, cx| shell.update_settings(cx, |s| s.mute_sound = *v)))
                     .into_any_element(),
                 theme,
             ))

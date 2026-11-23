@@ -25,6 +25,10 @@ pub struct Settings {
     /// Call audio processing, both opt-in.
     pub echo_cancellation: bool,
     pub noise_suppression: bool,
+    /// Call speaker volume in percent (the Mic menu's slider).
+    pub speaker_volume: u8,
+    /// A short local sound when the mic is muted or unmuted (Teams' default: on).
+    pub mute_sound: bool,
     /// Screen sharing caps; `Auto` is what Teams sends (1080p, up to 30 fps).
     pub share_resolution: ShareResolution,
     pub share_frame_rate: ShareFrameRate,
@@ -44,7 +48,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { show_hidden_chats: false, theme: ThemePref::default(), show_resource_bar: true, notifications: true, notify_mentions_only: false, message_layout: MessageLayout::default(), mic_device: None, speaker_device: None, camera_device: None, echo_cancellation: false, noise_suppression: false, share_resolution: ShareResolution::default(), share_frame_rate: ShareFrameRate::default(), zoom: 100, accent: Accent::default(), backdrop: Backdrop::default(), animations: false, call_window: true, call_window_bounds: None }
+        Self { show_hidden_chats: false, theme: ThemePref::default(), show_resource_bar: true, notifications: true, notify_mentions_only: false, message_layout: MessageLayout::default(), mic_device: None, speaker_device: None, camera_device: None, echo_cancellation: false, noise_suppression: false, speaker_volume: 100, mute_sound: true, share_resolution: ShareResolution::default(), share_frame_rate: ShareFrameRate::default(), zoom: 100, accent: Accent::default(), backdrop: Backdrop::default(), animations: false, call_window: true, call_window_bounds: None }
     }
 }
 

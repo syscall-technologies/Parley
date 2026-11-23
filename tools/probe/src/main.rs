@@ -940,7 +940,7 @@ async fn in_call(
                                 video.frames = Some(frames);
                                 video.stream_ids = answer.media.iter().filter_map(|l| Some((l.mid.clone(), l.stream_id?))).collect();
                             }
-                            *running = Some(m.start(&answer, audio.clone(), move |ev| {
+                            *running = Some(m.start(&answer, audio.clone(), Default::default(), move |ev| {
                                 let _ = tx.send(ev);
                             }).map_err(teams_core::Error::Other)?);
                             log(format!("media: started, {} MP candidates, setup {}", answer.candidates.len(), answer.setup));

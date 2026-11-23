@@ -233,11 +233,13 @@ impl Media {
 
     /// Applies the MP's answer and runs the engine on its own thread until [`Running::stop`].
     /// We are ICE-controlling (the offerer) and the DTLS client (the MP answers `passive`).
-    /// The audio devices are opened on that thread.
+    /// The audio devices are opened on that thread; `controls` are shared with the caller
+    /// (volume, mute cue and mic level live).
     pub fn start(
         mut self,
         answer: &msdp::Answer,
         audio: audio::AudioConfig,
+        controls: Arc<audio::Controls>,
         on_event: impl FnMut(MediaEvent) + Send + 'static,
     ) -> Result<Running, String> {
         let candidates: Vec<Candidate> = answer
@@ -307,7 +309,6 @@ impl Media {
         self.socket.set_nonblocking(true).map_err(|e| e.to_string())?;
         let wake = self.wake.clone();
         let stop = Arc::new(AtomicBool::new(false));
-        let controls = Arc::new(audio::Controls::default());
         let (share_tx, share_rx) = std::sync::mpsc::channel();
         let (camera_tx, camera_rx) = std::sync::mpsc::channel();
         let (mcp_tx, mcp_rx) = std::sync::mpsc::channel();

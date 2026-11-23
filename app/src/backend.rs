@@ -842,8 +842,9 @@ impl Backend {
     /// `quality`: the screen sharing caps (Settings → Screen sharing); `camera`: the saved
     /// camera (`None` = the system default). The camera starts off; `muted`: join muted (the
     /// pre-join screen's mic off), so no mic audio is ever sent before an unmute.
+    /// `controls`: the live audio controls (volume, mute cue), kept in `CallHandle::audio`.
     #[allow(clippy::too_many_arguments)]
-    pub fn start_call(&self, target: CallTarget, audio: AudioConfig, muted: bool, quality: Quality, camera: Option<String>, updates: mpsc::UnboundedSender<CallUpdate>) -> CallHandle {
+    pub fn start_call(&self, target: CallTarget, audio: AudioConfig, controls: Arc<teams_media::audio::Controls>, muted: bool, quality: Quality, camera: Option<String>, updates: mpsc::UnboundedSender<CallUpdate>) -> CallHandle {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let me = calling::Me {
@@ -864,16 +865,17 @@ impl Backend {
         });
         let endpoint_id = me.endpoint_id.clone();
         let frames = video.clone();
+        let live = controls.clone();
         self.spawn(async move {
             let _done = done_tx;
-            let r = run_call(session, me, target, audio, muted, quality, frames, webcam, cmd_rx, &updates).await;
+            let r = run_call(session, me, target, audio, live, muted, quality, frames, webcam, cmd_rx, &updates).await;
             *active.lock().unwrap() = None;
             if let Err(e) = &r {
                 log::info!("call: ended: {e}");
             }
             let _ = updates.send(CallUpdate::Ended(r.err()));
         });
-        CallHandle { cmd: cmd_tx, done: done_rx, video, endpoint_id, preview }
+        CallHandle { cmd: cmd_tx, done: done_rx, video, endpoint_id, preview, audio: controls }
     }
 
     pub fn settings(&self) -> crate::settings::Settings {
@@ -1094,6 +1096,8 @@ pub struct CallHandle {
     pub video: Arc<teams_media::video::VideoFrames>,
     /// Ours in the roster (our other devices are other endpoints of the same MRI).
     pub endpoint_id: String,
+    /// Speaker volume, mute cue and the mic level, shared with the media thread.
+    pub audio: Arc<teams_media::audio::Controls>,
 }
 
 impl CallHandle {
@@ -1196,6 +1200,7 @@ async fn run_call(
     me: calling::Me,
     target: CallTarget,
     audio: AudioConfig,
+    controls: Arc<teams_media::audio::Controls>,
     muted: bool,
     quality: Quality,
     video: Arc<teams_media::video::VideoFrames>,
@@ -1208,7 +1213,7 @@ async fn run_call(
     let trouter_task = tokio::spawn(trouter::run_as(session.clone(), epid.clone(), &calling::TROUTER, tr_tx));
     let mut call = None;
     let mut running = None;
-    let r = call_loop(&session, me, target, audio, muted, quality, video, &mut webcam, &mut cmds, &mut tr_rx, &mut call, &mut running, updates).await;
+    let r = call_loop(&session, me, target, audio, controls, muted, quality, video, &mut webcam, &mut cmds, &mut tr_rx, &mut call, &mut running, updates).await;
     if let Some(c) = call.as_ref().filter(|c: &&calling::Call| c.conversation.is_some()) {
         match c.leave(&session).await {
             Ok(()) => log::info!("call: left"),
@@ -1231,6 +1236,7 @@ async fn call_loop(
     me: calling::Me,
     target: CallTarget,
     audio: AudioConfig,
+    controls: Arc<teams_media::audio::Controls>,
     mut muted: bool,
     #[allow(unused_variables)] quality: Quality,
     video: Arc<teams_media::video::VideoFrames>,
@@ -1460,7 +1466,7 @@ async fn call_loop(
                         if let Some(m) = media.take() {
                             let answer = teams_media::msdp::parse_answer(&a.answer_sdp)?;
                             let tx = media_tx.clone();
-                            let m = running.insert(m.start(&answer, audio.take().unwrap_or_default(), move |ev| {
+                            let m = running.insert(m.start(&answer, audio.take().unwrap_or_default(), controls.clone(), move |ev| {
                                 let _ = tx.send(ev);
                             })?);
                             // Joining muted: silence from the first frame.
@@ -2341,7 +2347,7 @@ mod tests {
             drop(done_tx);
         });
         let start = std::time::Instant::now();
-        CallHandle { cmd, done, video: teams_media::video::VideoFrames::new(|| {}), endpoint_id: String::new(), preview: Default::default() }.leave_blocking();
+        CallHandle { cmd, done, video: teams_media::video::VideoFrames::new(|| {}), endpoint_id: String::new(), preview: Default::default(), audio: Default::default() }.leave_blocking();
         assert!(start.elapsed() < LEAVE_TIMEOUT);
         task.join().unwrap();
     }
@@ -2352,7 +2358,7 @@ mod tests {
         let (cmd, _cmds) = mpsc::unbounded_channel();
         let (_done_tx, done) = std::sync::mpsc::channel::<()>();
         let start = std::time::Instant::now();
-        CallHandle { cmd, done, video: teams_media::video::VideoFrames::new(|| {}), endpoint_id: String::new(), preview: Default::default() }.leave_blocking();
+        CallHandle { cmd, done, video: teams_media::video::VideoFrames::new(|| {}), endpoint_id: String::new(), preview: Default::default(), audio: Default::default() }.leave_blocking();
         let waited = start.elapsed();
         assert!(waited >= LEAVE_TIMEOUT && waited < LEAVE_TIMEOUT + std::time::Duration::from_secs(1));
     }
