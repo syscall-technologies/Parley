@@ -107,7 +107,7 @@ fn show_main_window(cx: &mut App) {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             // A unified toolbar: no title bar, the traffic lights inline in the app's toolbar row.
             titlebar: Some(TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(point(px(TRAFFIC_LIGHTS.x), px(TRAFFIC_LIGHTS.y))) }),
-            app_owns_titlebar_drag: true,
+            // No `app_owns_titlebar_drag`: on macOS 27 it makes `start_window_move` a no-op, so the window can't be dragged.
             // The sidebar shows the desktop through (unless Reduce Transparency is on).
             window_background: if theme::vibrant() { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Opaque },
             window_min_size: Some(size(px(760.), px(480.))),
