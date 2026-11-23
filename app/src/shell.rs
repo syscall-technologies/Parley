@@ -3970,10 +3970,11 @@ impl Render for Shell {
                         d.child(div().flex_1().min_w_0().h_full().children(self.join_page.clone()))
                     })
                     .when(list_visible && !search_page && saved_page.is_none() && self.join_page.is_none(), |d| {
-                        d.child(div().flex_1().min_w_0().h_full().flex().child(div().flex_1().min_w_0().h_full().children(self.conversation.clone())).children(self.info_panel.clone()).when(
+                        d.child(div().flex_1().min_w_0().h_full().flex().child(div().flex_1().min_w_0().h_full().children(self.conversation.clone()).when(
                             self.conversation.is_none(),
+                            // Inside the flex_1 child: as its sibling, the empty child took the width and pushed the text right.
                             |d| d.flex().items_center().justify_center().text_color(muted).child("Select a chat to start reading."),
-                        ))
+                        )).children(self.info_panel.clone()))
                     });
                 div()
                     .relative()
