@@ -1714,14 +1714,22 @@ pub struct ImageCache {
     ready: mpsc::UnboundedSender<()>,
     /// Decoded by us (not gpui's asset cache, which never lets go), so evicted ones can be freed.
     images: Mutex<Images<Arc<RenderImage>>>,
+    /// The image viewer's current image and its neighbours, outside the budget: the viewer
+    /// says what to keep every frame ([`Self::keep_viewer`]), so closing it frees them all.
+    viewer: Mutex<Images<Arc<RenderImage>>>,
+    /// Viewer decodes run one at a time: each briefly holds the full-size original's pixels.
+    viewer_decode: Mutex<()>,
     /// Evicted images whose GPU textures the UI thread still has to drop ([`Self::take_released`]).
     released: Mutex<Vec<Arc<RenderImage>>>,
     placeholder: Arc<Image>,
 }
 
-/// Memory budgets: decoded pixels for message and viewer images (as much again sits in GPU
-/// memory), encoded bytes for avatars (small).
-const IMAGES_BUDGET: usize = 160 * 1024 * 1024;
+/// Memory budgets: decoded pixels for message images (as much again sits in GPU memory), about
+/// a screenful at display size plus a margin; encoded bytes for avatars (small).
+const IMAGES_BUDGET: usize = 48 * 1024 * 1024;
+/// An image drawn this recently is on screen: it is never evicted (the budget may overshoot),
+/// as dropping it would only download it again on the next frame.
+const ON_SCREEN: std::time::Duration = std::time::Duration::from_secs(1);
 const AVATARS_BUDGET: usize = 50 * 1024 * 1024;
 /// A failed download is tried again after this long (e.g. after a network drop).
 const RETRY_FAILED_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
@@ -1743,11 +1751,19 @@ struct Images<T> {
     bytes: usize,
     budget: usize,
     clock: u64,
+    /// When each loaded image was last asked for, and how long that keeps it from eviction.
+    seen: HashMap<String, std::time::Instant>,
+    on_screen: std::time::Duration,
 }
 
 impl<T: Clone> Images<T> {
     fn new(budget: usize) -> Self {
-        Self { slots: HashMap::new(), bytes: 0, budget, clock: 0 }
+        Self { slots: HashMap::new(), bytes: 0, budget, clock: 0, seen: HashMap::new(), on_screen: std::time::Duration::ZERO }
+    }
+
+    fn with_on_screen(mut self, on_screen: std::time::Duration) -> Self {
+        self.on_screen = on_screen;
+        self
     }
 
     /// The image for `key` if loaded, and whether the caller should (re)start its download
@@ -1757,6 +1773,9 @@ impl<T: Clone> Images<T> {
         match self.slots.get_mut(key) {
             Some((Slot::Ready(img, _), used)) => {
                 *used = self.clock;
+                if !self.on_screen.is_zero() {
+                    self.seen.insert(key.to_string(), now);
+                }
                 (Some(img.clone()), false)
             }
             Some((Slot::Failed(at), _)) if now.duration_since(*at) >= RETRY_FAILED_AFTER => {
@@ -1772,7 +1791,11 @@ impl<T: Clone> Images<T> {
     }
 
     /// Stores `img`; returns the images dropped to stay within budget (and one it replaced).
+    /// A key no longer wanted (forgotten while it loaded) isn't stored: `img` comes straight back.
     fn ready(&mut self, key: &str, img: T, size: usize) -> Vec<T> {
+        if !self.slots.contains_key(key) {
+            return vec![img];
+        }
         self.clock += 1;
         let mut dropped = Vec::new();
         if let Some((Slot::Ready(old, old_size), _)) = self.slots.insert(key.to_string(), (Slot::Ready(img, size), self.clock)) {
@@ -1785,11 +1808,13 @@ impl<T: Clone> Images<T> {
                 .slots
                 .iter()
                 .filter(|(k, (slot, _))| matches!(slot, Slot::Ready(..)) && k.as_str() != key)
+                .filter(|(k, _)| !self.seen.get(k.as_str()).is_some_and(|t| t.elapsed() < self.on_screen))
                 .min_by_key(|(_, (_, used))| *used)
                 .map(|(k, _)| k.clone())
             else {
                 break;
             };
+            self.seen.remove(&oldest);
             if let Some((Slot::Ready(img, size), _)) = self.slots.remove(&oldest) {
                 self.bytes -= size;
                 dropped.push(img);
@@ -1798,11 +1823,12 @@ impl<T: Clone> Images<T> {
         dropped
     }
 
-    /// Drops every entry whose key starts with `prefix` (all sizes of one URL); returns the loaded ones.
-    fn forget(&mut self, prefix: &str) -> Vec<T> {
-        let keys: Vec<String> = self.slots.keys().filter(|k| k.starts_with(prefix)).cloned().collect();
+    /// Drops every entry (loaded or loading) whose key isn't in `keep`; returns the loaded ones.
+    fn retain(&mut self, keep: &[String]) -> Vec<T> {
+        let gone: Vec<String> = self.slots.keys().filter(|k| !keep.contains(k)).cloned().collect();
         let mut dropped = Vec::new();
-        for k in keys {
+        for k in gone {
+            self.seen.remove(&k);
             if let Some((Slot::Ready(img, size), _)) = self.slots.remove(&k) {
                 self.bytes -= size;
                 dropped.push(img);
@@ -1839,7 +1865,9 @@ impl ImageCache {
             session,
             rt,
             ready,
-            images: Mutex::new(Images::new(IMAGES_BUDGET)),
+            images: Mutex::new(Images::new(IMAGES_BUDGET).with_on_screen(ON_SCREEN)),
+            viewer: Mutex::new(Images::new(usize::MAX)),
+            viewer_decode: Mutex::new(()),
             released: Mutex::new(Vec::new()),
             placeholder: Arc::new(Image::from_bytes(ImageFormat::Png, PLACEHOLDER_PNG.to_vec())),
         }
@@ -1851,7 +1879,19 @@ impl ImageCache {
     /// keeps every image it has drawn decoded for good, so a 12 MP screenshot shown in a
     /// 670 pt bubble would cost ~100 MB of RAM and GPU memory.
     pub fn resolve(self: &Arc<Self>, url: &str) -> ImageSource {
-        self.load(url, SHOWN_MAX_PX)
+        self.load(url, SHOWN_MAX_PX, false)
+    }
+
+    /// An image for the viewer at most `max_px` on a side, kept until [`Self::keep_viewer`] lets it go.
+    pub fn resolve_view(self: &Arc<Self>, url: &str, max_px: u32) -> ImageSource {
+        self.load(url, max_px, true)
+    }
+
+    /// Keeps only these (url, max px) viewer images, decoded or loading; returns the dropped
+    /// ones for the caller to free their GPU textures. An empty `keep` (viewer closed) frees all.
+    pub fn keep_viewer(&self, keep: &[(&str, u32)]) -> Vec<Arc<RenderImage>> {
+        let keep: Vec<String> = keep.iter().map(|(url, max)| format!("{url}#max{max}")).collect();
+        self.viewer.lock().unwrap().retain(&keep)
     }
 
     /// Images evicted from the cache: the UI thread hands them to `App::drop_image` to free their GPU textures.
@@ -1859,25 +1899,20 @@ impl ImageCache {
         std::mem::take(&mut *self.released.lock().unwrap())
     }
 
-    /// Drops every loaded size of `url` (the viewer moved on or closed); the caller drops the returned textures.
-    pub fn forget(&self, url: &str) -> Vec<Arc<RenderImage>> {
-        let mut images = self.images.lock().unwrap();
-        images.forget(&format!("{url}#max"))
-    }
-
     /// Like [`Self::resolve`] for images shown small (cards): one larger than `max_px` on a
     /// side is downscaled after download. Card images can be huge: Opsgenie's 32 px alert
     /// icon is 10000×10000, 400 MB once decoded.
     pub fn resolve_max(self: &Arc<Self>, url: &str, max_px: u32) -> ImageSource {
-        self.load(url, max_px)
+        self.load(url, max_px, false)
     }
 
-    fn load(self: &Arc<Self>, url: &str, max_px: u32) -> ImageSource {
+    fn load(self: &Arc<Self>, url: &str, max_px: u32, viewer: bool) -> ImageSource {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return ImageSource::from(url.to_string());
         }
         let key = format!("{url}#max{max_px}");
-        let (img, download) = self.images.lock().unwrap().get(&key, std::time::Instant::now());
+        let images = if viewer { &self.viewer } else { &self.images };
+        let (img, download) = images.lock().unwrap().get(&key, std::time::Instant::now());
         if let Some(img) = img {
             return ImageSource::Render(img);
         }
@@ -1889,11 +1924,18 @@ impl ImageCache {
                 } else {
                     ams::fetch_public(&url, MAX_IMAGE_BYTES).await
                 };
+                let gate = this.clone();
                 let decoded = match bytes {
-                    Ok(b) => Ok(tokio::task::spawn_blocking(move || decode(&b, max_px)).await.ok().flatten()),
+                    Ok(b) => Ok(tokio::task::spawn_blocking(move || {
+                        let _one_at_a_time = viewer.then(|| gate.viewer_decode.lock().unwrap());
+                        decode(&b, max_px)
+                    })
+                    .await
+                    .ok()
+                    .flatten()),
                     Err(e) => Err(e),
                 };
-                let mut images = this.images.lock().unwrap();
+                let mut images = if viewer { this.viewer.lock().unwrap() } else { this.images.lock().unwrap() };
                 match decoded {
                     Ok(Some(img)) => {
                         let size = decoded_size(&img);
@@ -1914,8 +1956,9 @@ impl ImageCache {
     }
 }
 
-/// Longest side of a message image or a composer thumbnail as handed to gpui: a 670 pt bubble on Retina at 120 % zoom.
-pub const SHOWN_MAX_PX: u32 = 1600;
+/// Longest side of a message image as handed to gpui: inline images are drawn at most
+/// `IMAGE_BOX` points (px, not zoomed), so twice that is sharp on Retina.
+pub const SHOWN_MAX_PX: u32 = teams_core::richtext::IMAGE_BOX.0 * 2;
 
 /// `image` downscaled to fit `max` px (see [`downscale`]); one that fits or can't be decoded stays as it is.
 pub fn thumbnail(image: Arc<Image>, max: u32) -> Arc<Image> {
@@ -2362,19 +2405,50 @@ mod tests {
         assert!(!images.get("a", t0 + std::time::Duration::from_secs(5)).1);
         assert!(images.get("a", t0 + RETRY_FAILED_AFTER).1, "retried after a while");
         images.ready("a", img(), 60);
+        images.get("b", t0);
         images.ready("b", img(), 30);
         assert!(images.get("a", t0).0.is_some()); // "a" used more recently than "b"
+        images.get("c", t0);
         let dropped = images.ready("c", img(), 30);
         assert_eq!(dropped.len(), 1, "the evicted image is handed back to free its texture");
         assert_eq!(images.bytes, 90);
         assert!(images.get("b", t0).0.is_none(), "least recently used dropped");
         assert!(images.get("a", t0).0.is_some() && images.get("c", t0).0.is_some());
-        // Forgetting a URL drops all its sizes, and only those.
-        images.ready("u#max512", img(), 5);
-        images.ready("u#max1024", img(), 5);
-        assert_eq!(images.forget("u#max").len(), 2);
+        // An image forgotten while it loaded isn't stored.
+        assert_eq!(images.ready("never-asked", img(), 5).len(), 1);
         assert_eq!(images.bytes, 90);
-        assert!(images.get("a", t0).0.is_some());
+    }
+
+    #[test]
+    fn on_screen_images_are_not_evicted() {
+        let img = || Arc::new(Image::from_bytes(ImageFormat::Png, PLACEHOLDER_PNG.to_vec()));
+        let now = std::time::Instant::now();
+        let mut images = Images::new(100).with_on_screen(ON_SCREEN);
+        for k in ["a", "b"] {
+            images.get(k, now);
+            images.ready(k, img(), 60);
+            images.get(k, now); // drawn
+        }
+        assert_eq!(images.bytes, 120, "both on screen: over budget rather than evicting one");
+    }
+
+    /// The viewer's ring: only what it still shows (or will step to) stays, loaded or loading.
+    #[test]
+    fn viewer_ring_keeps_only_what_it_is_told() {
+        let img = || Arc::new(Image::from_bytes(ImageFormat::Png, PLACEHOLDER_PNG.to_vec()));
+        let now = std::time::Instant::now();
+        let mut images = Images::new(usize::MAX);
+        for k in ["1#max512", "2#max512", "3#max512", "4#max512"] {
+            images.get(k, now);
+        }
+        for k in ["1#max512", "2#max512", "3#max512"] {
+            images.ready(k, img(), 10);
+        }
+        let dropped = images.retain(&["2#max512".into(), "3#max512".into(), "4#max512".into()]);
+        assert_eq!((dropped.len(), images.bytes), (1, 20));
+        assert_eq!(images.retain(&[]).len(), 2, "closing frees everything loaded");
+        assert_eq!(images.bytes, 0);
+        assert_eq!(images.ready("4#max512", img(), 10).len(), 1, "a step-ahead still loading at close is dropped on arrival");
     }
 
     #[test]

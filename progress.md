@@ -124,6 +124,30 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-23: memory fix 3: the viewer keeps three images, a smaller inline budget, the second inline image opens again
+- **Second inline image wouldn't open** (Jan's 17:14 message, Grafana screenshot): the HTML view gives every paragraph of one view the same element id (no source spans). `flow_chunks` already split paragraphs with code or text beside an image, but not image-only ones, so both clickable screenshots shared one view and click state, and only the first opened. Not new: 3aeaf7d already did it. Now `is_flow` also counts a clickable image (`href="image:`), so each gets its own view. Test: `each_clickable_image_gets_its_own_view`; checked with scripted clicks (both now open). The "cropped" look is the image itself: 1122×900 drawn at exactly 374×300 pt.
+- **Viewer ring:** the viewer has its own image store, outside the budget. Each frame it keeps only:
+  - the current image and its ‹ › neighbours (decoded ahead, at window × scale × zoom);
+  - the strip's 256 px thumbnails.
+  Everything else it decoded is dropped together with its GPU texture (`keep_viewer` → `App::drop_image`). Closing the viewer frees all of it, and so does leaving the chat (`on_release`). An image still downloading when it's dropped is discarded on arrival. Viewer decodes run one at a time, since each briefly holds the full-size original.
+- **Inline images:** decoded at 800 px (2 × `IMAGE_BOX`, sharp on Retina), budget 48 MB (was 160 MB). Images drawn in the last second are never evicted, so a full screen can't thrash; the budget overshoots instead. Tests: `on_screen_images_are_not_evicted`, `viewer_ring_keeps_only_what_it_is_told`.
+- **IOSurface (Boss: 169 MB):** `vmmap` on PID 95190 shows three 5120×2820 `CAMetalLayer Display Drawable` surfaces at 56.3 MB each. That is gpui's triple buffering (`set_maximum_drawable_count(3)` in gpui-apple), so it follows the window size. Two drawables would save 56 MB at a near-full-screen 5K size but risks dropped frames; not changed (design call).
+- **Dev aid:** `PARLEY_DEBUG_VIEWER=<seconds>` opens the viewer on the newest attachment image that long after the chat shows (a baseline first).
+- **Measured:** debug builds (a release copy can stall on a Keychain prompt). Channel 66dc… (11 attachment images), viewer opened at 40 s, Left ×25 (10 distinct images), Esc; `footprint` every 3 s:
+
+| | 63e9be4 | After |
+|---|---|---|
+| Baseline before opening | 137 MB (Malloc Small 62, Large 2, GPU 10, IOSurface 33) | 132 MB (64, 2, 8.5, 33) |
+| Peak (first decode) | 299 MB (Large 110, Small 81, GPU 45) | 262 MB (Large 107, Small 77, GPU 18) |
+| While stepping | 234-241 MB | 170-180 MB |
+| ~30 s after closing | 231 MB (Small 76, Large 48, GPU 45, IOSurface 33) | 149 MB (Small 62, Large 11, GPU 10, IOSurface 33) |
+
+- **Left:**
+  - **Opening peak:** about 130 MB above baseline for a moment, from decoding a full-size original before downscaling it.
+  - **IOSurface:** the drawables are as above.
+  - **Release build:** not re-measured.
+  - **Esc after a link click:** in scripted runs Esc didn't close a viewer opened from an inline-image click (it does when the viewer is opened otherwise). Not looked into.
+
 ## 2026-11-23: memory fix 2: image viewer and image cache free what they no longer show
 - **Cause (Boss, 3aeaf7d build):** stepping through images in the viewer reached 623 MB (IOAccelerator 221 MB, Malloc Large 217 MB). The viewer decoded every original at full size, and gpui's asset cache plus its GPU atlas kept each one for the life of the app; our LRU only held the encoded bytes.
 - **Fix:**
