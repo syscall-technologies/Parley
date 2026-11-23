@@ -148,6 +148,8 @@ Call history, `48:calllogs` (checked live 2026-11-03, read-only; the HARs have n
   - `chats[]` carries `title` (null for 1:1 and untitled chats), `chatType` (`chat`/`meeting`), `isOneOnOne`, `isRead`, `hidden`, `members[{mri, role}]`, `lastMessage` and `consumptionHorizon`.
   - Meeting chats (`chatType: meeting`) also carry `meetingInformation{meetingJoinUrl, endTime, location, isCancelled, iCalUid, exchangeId, …}` (verified 2026-11-04, 124 meeting chats); the app's meeting chat Join opens `meetingJoinUrl`. No field says whether the meeting is in progress.
 - Many fields can be explicit `null`: `isMuted`, and every field of an empty `lastMessage`.
+- `privateFeeds[]` holds the `48:` streams (`48:notes`, `48:annotations`, `48:notifications`, `48:calllogs`, `48:mentions`, `48:threads`, `48:saved`, …) in the same shape as a chat: `id`, `threadType` (`streamofnotes` for notes to self), `members` (just us), `lastMessage` and `properties`. Notes to self is listed here, never in `chats[]`, and Teams shows it under Chats as "<name> (You)". It was listed **twice** in one live response (2026-11-23, identical entries). Read-only, verified live.
+- A Meet now thread (e.g. the dev meeting) is in neither list. Its `GET {chatService}/v1/users/ME/conversations/{id}` has an empty `lastMessage` when only call events (`Event/Call`) were posted, so its time is the newest message in the thread itself (verified live 2026-11-23).
 
 ## History (chatsvc)
 - Request: `GET {chatService}/v1/users/ME/conversations/{urlencoded conv}/messages?view=msnp24Equivalent|supportsMessageProperties&pageSize=N&startTime=<ms>`
