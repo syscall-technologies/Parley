@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Local};
 use gpui::{
-    Anchor, AnyElement, AnyView, App, Context, ElementId, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, ListAlignment,
+    Anchor, AnyElement, AnyView, App, Context, ElementId, Entity, EventEmitter, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, ListAlignment,
     ListOffset, ListState, SharedString, Hsla, WeakEntity, Window, div, img, list, prelude::*, px, relative, rems, rgb,
 };
 use gpui_component::button::{Button, ButtonRounded, ButtonVariants};
@@ -27,7 +27,7 @@ use teams_core::richtext::{self, Block, Display, ImagePreview};
 use crate::backend::{Action, Backend, SyncError, VISIBLE_MESSAGES};
 use crate::calendar::JoinMeeting;
 use crate::call::MeetingJoin;
-use crate::composer::{Composer, Sent};
+use crate::composer::{self, Composer, EditLast, Sent};
 use crate::emoji_picker::{EmojiPicker, Picked};
 use crate::settings::{Animations, MessageLayout};
 use crate::theme;
@@ -1089,6 +1089,14 @@ impl ConversationView {
             view.anchor = None;
             view.list.scroll_to_end();
             view.reload(cx);
+        })
+        .detach();
+        cx.subscribe_in(&composer, window, |view, _, EditLast(root), window, cx| {
+            let me = view.backend.me.clone();
+            let Some(id) = composer::last_editable(&view.messages, &me, view.is_channel, root.as_deref()).map(|m| m.id.clone()) else { return };
+            view.edit(&id, window, cx);
+            view.reveal(&id);
+            cx.notify();
         })
         .detach();
         self.composer = Some(composer.clone());
@@ -2747,6 +2755,36 @@ impl Render for ConversationView {
         let seeking = self.jump.as_ref().filter(|j| j.pages > 0).map(|_| {
             div().px(theme::PANE_KEYLINE).py(SPACE_1).text_xs().text_color(theme.muted_foreground).child("Finding the message in older history…")
         });
+        // Files dragged in from Finder: over the whole pane, attached like a paste.
+        let drop_target = composer.downgrade();
+        let drop_overlay = cx.has_active_drag().then(|| {
+            div()
+                .id("conv-drop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_2()
+                .border_color(theme.primary)
+                .bg(theme.primary.opacity(0.08))
+                .child(
+                    div()
+                        .px(SPACE_4)
+                        .py(SPACE_2)
+                        .rounded(px(10.))
+                        .shadow_md()
+                        .bg(theme.background)
+                        .text_color(theme.primary)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Drop to attach"),
+                )
+                .opacity(0.)
+                .drag_over::<ExternalPaths>(|s, _, _, _| s.opacity(1.))
+                .on_drop(move |paths: &ExternalPaths, window, cx| {
+                    _ = drop_target.update(cx, |c, cx| c.drop_files(paths.paths().to_vec(), window, cx));
+                })
+        });
         div()
             .relative()
             .flex()
@@ -2775,6 +2813,7 @@ impl Render for ConversationView {
             .children(profile_card)
             .children(people)
             .children(self.render_viewer(cx))
+            .children(drop_overlay)
     }
 }
 

@@ -722,9 +722,10 @@ impl Shell {
         self.state = State::Ready(backend);
         // Dev aid for screenshots without Accessibility access: real input events through gpui,
         // e.g. `PARLEY_DEBUG_CLICKS="wait:12;move:400,300;right:400,300;key:escape"` (points from the
-        // top-left of the content, under the 28 pt title bar; steps are 1.5 s apart after sign-in;
+        // window's top-left, as the content runs under the transparent title bar; steps are 1.5 s apart after sign-in;
         // `press:x,y` clicks without moving the pointer there first; `drag:x1,y1,x2,y2` selects text;
-        // `scroll:x,y,dy` scrolls by dy points, positive up).
+        // `scroll:x,y,dy` scrolls by dy points, positive up; `file:x,y,path[|path…]` drags files in
+        // from Finder and holds them there, `release:x,y` drops them).
         if let Ok(spec) = std::env::var("PARLEY_DEBUG_CLICKS") {
             let spec: &'static str = spec.leak(); // `Keystroke::parse` wants 'static; read once
             cx.spawn(async move |_, cx| {
@@ -768,6 +769,20 @@ impl Shell {
                             })],
                             _ => Vec::new(),
                         },
+                        ("file", _) => match arg.splitn(3, ',').collect::<Vec<_>>().as_slice() {
+                            [x, y, paths] => match (x.parse(), y.parse()) {
+                                (Ok(x), Ok(y)) => vec![gpui::PlatformInput::FileDrop(gpui::FileDropEvent::Entered {
+                                    position: gpui::point(px(x), px(y)),
+                                    paths: gpui::ExternalPaths(paths.split('|').map(Into::into).collect()),
+                                })],
+                                _ => Vec::new(),
+                            },
+                            _ => Vec::new(),
+                        },
+                        ("release", Some(position)) => vec![
+                            gpui::PlatformInput::FileDrop(gpui::FileDropEvent::Pending { position }),
+                            gpui::PlatformInput::FileDrop(gpui::FileDropEvent::Submit { position }),
+                        ],
                         ("key", _) => gpui::Keystroke::parse(arg)
                             .map(|keystroke| vec![gpui::PlatformInput::KeyDown(gpui::KeyDownEvent { keystroke, is_held: false, prefer_character_input: false })])
                             .unwrap_or_default(),
