@@ -7,13 +7,13 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use gpui::{Image, ImageFormat, ImageSource};
+use gpui::{Image, ImageFormat, ImageSource, RenderImage};
 use teams_core::chat::{self, Message};
 use teams_core::csa::Sidebar;
 use teams_core::presence::{self, Availability, PresenceBatch};
 use teams_core::trouter::{self, Event};
 use teams_core::session::SignOut;
-use teams_core::{Session, ams, calling, funstuff};
+use teams_core::{Session, ams, calling, funstuff, teams};
 use teams_media::audio::{AudioConfig, Sink, Source};
 use teams_media::share::Quality;
 use teams_store::{Store, sync};
@@ -137,6 +137,8 @@ pub struct Draft {
     /// Raw HTML appended after the text (a GIF or a sticker).
     pub html: String,
     pub images: Vec<PastedImage>,
+    /// Uploaded files, `properties.files` entries (`Backend::upload_file`).
+    pub files: Vec<serde_json::Value>,
     /// Channel post to reply to.
     pub reply_to: Option<String>,
     /// Message quoted in a chat reply.
@@ -232,7 +234,7 @@ impl Backend {
     pub fn send(&self, conv: String, draft: Draft) -> JoinHandle<Result<()>> {
         let (session, store) = (self.session.clone(), self.store.clone());
         self.spawn(async move {
-            let mut out = chat::Outgoing { reply_to: draft.reply_to.clone(), quote: draft.quote.clone(), ..Default::default() };
+            let mut out = chat::Outgoing { reply_to: draft.reply_to.clone(), quote: draft.quote.clone(), files: draft.files, ..Default::default() };
             let mut html = teams_core::richtext::compose_html(&draft.text);
             // Picked people whose `@Name` is still in the text become mentions; item ids
             // are numbered by what's actually present so they stay contiguous.
@@ -246,7 +248,7 @@ impl Backend {
             html.push_str(&draft.html);
             // Dev aid for private instances: log what would be posted, post (and upload) nothing.
             if std::env::var_os("PARLEY_DEBUG_SEND_DRY").is_some() {
-                log::info!("send (dry run) to {conv}: {html} ({} images)", draft.images.len());
+                log::info!("send (dry run) to {conv}: {html} ({} images, {} files)", draft.images.len(), out.files.len());
                 return Ok(());
             }
             for img in draft.images {
@@ -262,6 +264,51 @@ impl Backend {
                 log::warn!("sync after send: {e}");
             }
             Ok(())
+        })
+    }
+
+    /// Uploads a file attached in `conv`'s composer like Teams, and returns its `properties.files`
+    /// entry: a channel's goes into its SharePoint folder, a chat's into our OneDrive's "Microsoft
+    /// Teams Chat Files", shared with the chat's members. Errors are in plain words, for the chip.
+    pub fn upload_file(&self, conv: String, name: String, bytes: Vec<u8>) -> JoinHandle<Result<serde_json::Value>> {
+        let (session, store, me) = (self.session.clone(), self.store.clone(), self.me.clone());
+        self.spawn(async move {
+            if std::env::var_os("PARLEY_DEBUG_SEND_DRY").is_some() {
+                log::info!("upload (dry run) of {name} ({} bytes) for {conv}", bytes.len());
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await; // long enough to see the chip upload
+                return Ok(serde_json::json!({"fileName": name}));
+            }
+            let sidebar = store.lock().unwrap().sidebar().ok().flatten().unwrap_or_default();
+            let result = match sidebar.channel(&conv) {
+                Some((team, channel)) => {
+                    async {
+                        let group = team.group_id().ok_or(teams_core::Error::Other("no group id".into()))?;
+                        let folder = teams::files_folder(&session, group, &channel.id).await?;
+                        let drive_id = folder.parent_reference.and_then(|p| p.drive_id).unwrap_or_default();
+                        let file = teams::upload(&session, &teams::UploadTo::Channel { drive_id, folder_id: folder.id }, &name, bytes).await?;
+                        Ok(teams::file_entry(&file, None))
+                    }
+                    .await
+                }
+                None => {
+                    let members: Vec<String> = sidebar
+                        .chats
+                        .iter()
+                        .find(|c| c.id == conv)
+                        .map(|c| c.members.iter().filter_map(|m| m.mri.strip_prefix("8:orgid:")).filter(|oid| *oid != me).map(str::to_string).collect())
+                        .unwrap_or_default();
+                    async {
+                        let file = teams::upload(&session, &teams::UploadTo::Chat, &name, bytes).await?;
+                        let link = teams::share_with(&session, &file, &members).await?;
+                        Ok(teams::file_entry(&file, Some(&link)))
+                    }
+                    .await
+                }
+            };
+            result.map_err(|e: teams_core::Error| {
+                log::warn!("upload {name}: {e}");
+                upload_error(&e)
+            })
         })
     }
 
@@ -1525,6 +1572,17 @@ fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// An upload failure in plain words, for the file's chip.
+fn upload_error(e: &teams_core::Error) -> String {
+    match e {
+        teams_core::Error::Status(_, 401 | 403, _) => "You don't have permission to upload here".into(),
+        teams_core::Error::Status(_, 413, _) => "This file is too large".into(),
+        teams_core::Error::Status(_, 507, _) => "Your OneDrive is full".into(),
+        teams_core::Error::Http(_) => "Couldn't upload: check your connection".into(),
+        _ => "Couldn't upload this file".into(),
+    }
+}
+
 /// Inline images are shown at most 250 px tall (like Teams), keeping the aspect ratio.
 fn display_size(w: u32, h: u32) -> (u32, u32) {
     const MAX_H: u32 = 250;
@@ -1654,47 +1712,70 @@ pub struct ImageCache {
     session: Arc<Session>,
     rt: tokio::runtime::Handle,
     ready: mpsc::UnboundedSender<()>,
-    images: Mutex<Images>,
+    /// Decoded by us (not gpui's asset cache, which never lets go), so evicted ones can be freed.
+    images: Mutex<Images<Arc<RenderImage>>>,
+    /// The image viewer's current image and its neighbours, outside the budget: the viewer
+    /// says what to keep every frame ([`Self::keep_viewer`]), so closing it frees them all.
+    viewer: Mutex<Images<Arc<RenderImage>>>,
+    /// Viewer decodes run one at a time: each briefly holds the full-size original's pixels.
+    viewer_decode: Mutex<()>,
+    /// Evicted images whose GPU textures the UI thread still has to drop ([`Self::take_released`]).
+    released: Mutex<Vec<Arc<RenderImage>>>,
     placeholder: Arc<Image>,
 }
 
-/// Memory budgets: message images can be large (GIFs, screenshots), avatars are small.
-const IMAGES_BUDGET: usize = 200 * 1024 * 1024;
+/// Memory budgets: decoded pixels for message images (as much again sits in GPU memory), about
+/// a screenful at display size plus a margin; encoded bytes for avatars (small).
+const IMAGES_BUDGET: usize = 48 * 1024 * 1024;
+/// An image drawn this recently is on screen: it is never evicted (the budget may overshoot),
+/// as dropping it would only download it again on the next frame.
+const ON_SCREEN: std::time::Duration = std::time::Duration::from_secs(1);
 const AVATARS_BUDGET: usize = 50 * 1024 * 1024;
 /// A failed download is tried again after this long (e.g. after a network drop).
 const RETRY_FAILED_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 /// Avatar downloads running at once (scrolling a long chat list asks for hundreds).
 const AVATAR_DOWNLOADS: usize = 6;
 
-enum Slot {
+enum Slot<T> {
     Loading,
     Failed(std::time::Instant),
     /// No picture (avatars), or not a format we can show.
     Missing,
-    Ready(Arc<Image>, usize),
+    Ready(T, usize),
 }
 
 /// In-memory images by key: failed downloads are retried after [`RETRY_FAILED_AFTER`], and
 /// the least recently used images are dropped once their bytes exceed the budget.
-struct Images {
-    slots: HashMap<String, (Slot, u64)>,
+struct Images<T> {
+    slots: HashMap<String, (Slot<T>, u64)>,
     bytes: usize,
     budget: usize,
     clock: u64,
+    /// When each loaded image was last asked for, and how long that keeps it from eviction.
+    seen: HashMap<String, std::time::Instant>,
+    on_screen: std::time::Duration,
 }
 
-impl Images {
+impl<T: Clone> Images<T> {
     fn new(budget: usize) -> Self {
-        Self { slots: HashMap::new(), bytes: 0, budget, clock: 0 }
+        Self { slots: HashMap::new(), bytes: 0, budget, clock: 0, seen: HashMap::new(), on_screen: std::time::Duration::ZERO }
+    }
+
+    fn with_on_screen(mut self, on_screen: std::time::Duration) -> Self {
+        self.on_screen = on_screen;
+        self
     }
 
     /// The image for `key` if loaded, and whether the caller should (re)start its download
     /// (the key is then marked loading).
-    fn get(&mut self, key: &str, now: std::time::Instant) -> (Option<Arc<Image>>, bool) {
+    fn get(&mut self, key: &str, now: std::time::Instant) -> (Option<T>, bool) {
         self.clock += 1;
         match self.slots.get_mut(key) {
             Some((Slot::Ready(img, _), used)) => {
                 *used = self.clock;
+                if !self.on_screen.is_zero() {
+                    self.seen.insert(key.to_string(), now);
+                }
                 (Some(img.clone()), false)
             }
             Some((Slot::Failed(at), _)) if now.duration_since(*at) >= RETRY_FAILED_AFTER => {
@@ -1709,10 +1790,17 @@ impl Images {
         }
     }
 
-    fn ready(&mut self, key: &str, img: Arc<Image>, size: usize) {
+    /// Stores `img`; returns the images dropped to stay within budget (and one it replaced).
+    /// A key no longer wanted (forgotten while it loaded) isn't stored: `img` comes straight back.
+    fn ready(&mut self, key: &str, img: T, size: usize) -> Vec<T> {
+        if !self.slots.contains_key(key) {
+            return vec![img];
+        }
         self.clock += 1;
-        if let Some((Slot::Ready(_, old), _)) = self.slots.insert(key.to_string(), (Slot::Ready(img, size), self.clock)) {
-            self.bytes -= old;
+        let mut dropped = Vec::new();
+        if let Some((Slot::Ready(old, old_size), _)) = self.slots.insert(key.to_string(), (Slot::Ready(img, size), self.clock)) {
+            self.bytes -= old_size;
+            dropped.push(old);
         }
         self.bytes += size;
         while self.bytes > self.budget {
@@ -1720,15 +1808,33 @@ impl Images {
                 .slots
                 .iter()
                 .filter(|(k, (slot, _))| matches!(slot, Slot::Ready(..)) && k.as_str() != key)
+                .filter(|(k, _)| !self.seen.get(k.as_str()).is_some_and(|t| t.elapsed() < self.on_screen))
                 .min_by_key(|(_, (_, used))| *used)
                 .map(|(k, _)| k.clone())
             else {
                 break;
             };
-            if let Some((Slot::Ready(_, size), _)) = self.slots.remove(&oldest) {
+            self.seen.remove(&oldest);
+            if let Some((Slot::Ready(img, size), _)) = self.slots.remove(&oldest) {
                 self.bytes -= size;
+                dropped.push(img);
             }
         }
+        dropped
+    }
+
+    /// Drops every entry (loaded or loading) whose key isn't in `keep`; returns the loaded ones.
+    fn retain(&mut self, keep: &[String]) -> Vec<T> {
+        let gone: Vec<String> = self.slots.keys().filter(|k| !keep.contains(k)).cloned().collect();
+        let mut dropped = Vec::new();
+        for k in gone {
+            self.seen.remove(&k);
+            if let Some((Slot::Ready(img, size), _)) = self.slots.remove(&k) {
+                self.bytes -= size;
+                dropped.push(img);
+            }
+        }
+        dropped
     }
 
     /// Keeps an image already shown (e.g. a stale avatar whose refresh failed).
@@ -1759,35 +1865,56 @@ impl ImageCache {
             session,
             rt,
             ready,
-            images: Mutex::new(Images::new(IMAGES_BUDGET)),
+            images: Mutex::new(Images::new(IMAGES_BUDGET).with_on_screen(ON_SCREEN)),
+            viewer: Mutex::new(Images::new(usize::MAX)),
+            viewer_decode: Mutex::new(()),
+            released: Mutex::new(Vec::new()),
             placeholder: Arc::new(Image::from_bytes(ImageFormat::Png, PLACEHOLDER_PNG.to_vec())),
         }
     }
 
     /// Image source for a URL in message HTML. Remote images download in the
     /// background; the view is re-rendered once they arrive.
+    /// One larger than [`SHOWN_MAX_PX`] on a side is downscaled first (GIFs stay animated): gpui
+    /// keeps every image it has drawn decoded for good, so a 12 MP screenshot shown in a
+    /// 670 pt bubble would cost ~100 MB of RAM and GPU memory.
     pub fn resolve(self: &Arc<Self>, url: &str) -> ImageSource {
-        self.load(url, None)
+        self.load(url, SHOWN_MAX_PX, false)
+    }
+
+    /// An image for the viewer at most `max_px` on a side, kept until [`Self::keep_viewer`] lets it go.
+    pub fn resolve_view(self: &Arc<Self>, url: &str, max_px: u32) -> ImageSource {
+        self.load(url, max_px, true)
+    }
+
+    /// Keeps only these (url, max px) viewer images, decoded or loading; returns the dropped
+    /// ones for the caller to free their GPU textures. An empty `keep` (viewer closed) frees all.
+    pub fn keep_viewer(&self, keep: &[(&str, u32)]) -> Vec<Arc<RenderImage>> {
+        let keep: Vec<String> = keep.iter().map(|(url, max)| format!("{url}#max{max}")).collect();
+        self.viewer.lock().unwrap().retain(&keep)
+    }
+
+    /// Images evicted from the cache: the UI thread hands them to `App::drop_image` to free their GPU textures.
+    pub fn take_released(&self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut *self.released.lock().unwrap())
     }
 
     /// Like [`Self::resolve`] for images shown small (cards): one larger than `max_px` on a
     /// side is downscaled after download. Card images can be huge: Opsgenie's 32 px alert
     /// icon is 10000×10000, 400 MB once decoded.
     pub fn resolve_max(self: &Arc<Self>, url: &str, max_px: u32) -> ImageSource {
-        self.load(url, Some(max_px))
+        self.load(url, max_px, false)
     }
 
-    fn load(self: &Arc<Self>, url: &str, max_px: Option<u32>) -> ImageSource {
+    fn load(self: &Arc<Self>, url: &str, max_px: u32, viewer: bool) -> ImageSource {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return ImageSource::from(url.to_string());
         }
-        let key = match max_px {
-            Some(max) => format!("{url}#max{max}"),
-            None => url.to_string(),
-        };
-        let (img, download) = self.images.lock().unwrap().get(&key, std::time::Instant::now());
+        let key = format!("{url}#max{max_px}");
+        let images = if viewer { &self.viewer } else { &self.images };
+        let (img, download) = images.lock().unwrap().get(&key, std::time::Instant::now());
         if let Some(img) = img {
-            return ImageSource::Image(img);
+            return ImageSource::Render(img);
         }
         if download {
             let (this, url) = (self.clone(), url.to_string());
@@ -1797,19 +1924,27 @@ impl ImageCache {
                 } else {
                     ams::fetch_public(&url, MAX_IMAGE_BYTES).await
                 };
-                let bytes = match (bytes, max_px) {
-                    (Ok(b), Some(max)) => Ok(tokio::task::spawn_blocking(move || downscale(b, max)).await.unwrap_or_default()),
-                    (bytes, _) => bytes,
+                let gate = this.clone();
+                let decoded = match bytes {
+                    Ok(b) => Ok(tokio::task::spawn_blocking(move || {
+                        let _one_at_a_time = viewer.then(|| gate.viewer_decode.lock().unwrap());
+                        decode(&b, max_px)
+                    })
+                    .await
+                    .ok()
+                    .flatten()),
+                    Err(e) => Err(e),
                 };
-                let mut images = this.images.lock().unwrap();
-                match bytes.map(|b| (decodable(&b), b)) {
-                    Ok((Some(format), bytes)) => {
-                        let size = bytes.len();
-                        images.ready(&key, Arc::new(Image::from_bytes(format, bytes)), size);
+                let mut images = if viewer { this.viewer.lock().unwrap() } else { this.images.lock().unwrap() };
+                match decoded {
+                    Ok(Some(img)) => {
+                        let size = decoded_size(&img);
+                        let dropped = images.ready(&key, img, size);
+                        this.released.lock().unwrap().extend(dropped);
                         let _ = this.ready.send(());
                     }
                     // Not an image format we can show (or too big once decoded): don't download it again.
-                    Ok((None, _)) => images.missing(&key),
+                    Ok(None) => images.missing(&key),
                     Err(e) => {
                         log::warn!("image download failed: {e}");
                         images.failed(&key, std::time::Instant::now());
@@ -1821,6 +1956,60 @@ impl ImageCache {
     }
 }
 
+/// Longest side of a message image as handed to gpui: inline images are drawn at most
+/// `IMAGE_BOX` points (px, not zoomed), so twice that is sharp on Retina.
+pub const SHOWN_MAX_PX: u32 = teams_core::richtext::IMAGE_BOX.0 * 2;
+
+/// `image` downscaled to fit `max` px (see [`downscale`]); one that fits or can't be decoded stays as it is.
+pub fn thumbnail(image: Arc<Image>, max: u32) -> Arc<Image> {
+    match downscale(image.bytes().to_vec(), max) {
+        b if b.is_empty() || b == image.bytes() => image,
+        b => Arc::new(Image::from_bytes(ImageFormat::Png, b)),
+    }
+}
+
+/// Decodes `bytes` for drawing, at most `max` px on a side (EXIF orientation applied, BGRA
+/// like gpui's own loader). Animated GIFs at [`SHOWN_MAX_PX`] or more stay animated at full
+/// size (MAX_DECODED_PIXELS bounds them); smaller caps keep the first frame.
+/// `None`: not an image we can show, or over the decode budget.
+fn decode(bytes: &[u8], max: u32) -> Option<Arc<RenderImage>> {
+    use image::AnimationDecoder as _;
+    let format = decodable(bytes)?;
+    let size = imagesize::blob_size(bytes).ok()?;
+    let fits = size.width <= max as usize && size.height <= max as usize;
+    if format == ImageFormat::Gif && (fits || max >= SHOWN_MAX_PX) {
+        let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+        let mut frames = Vec::new();
+        for mut frame in decoder.into_frames().flatten() {
+            frame.buffer_mut().chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+            frames.push(frame);
+        }
+        return (!frames.is_empty()).then(|| Arc::new(RenderImage::new(frames)));
+    }
+    let mut img = decode_oriented(bytes)?;
+    if !fits {
+        img = img.thumbnail(max, max);
+    }
+    let mut data = img.into_rgba8();
+    data.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(data)])))
+}
+
+/// The first frame of `bytes`, turned upright per its EXIF orientation (photos).
+fn decode_oriented(bytes: &[u8]) -> Option<image::DynamicImage> {
+    use image::ImageDecoder as _;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
+    let orientation = decoder.orientation().ok()?;
+    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    img.apply_orientation(orientation);
+    Some(img)
+}
+
+/// Bytes of decoded pixels held by `img` (all frames).
+fn decoded_size(img: &RenderImage) -> usize {
+    (0..img.frame_count()).filter_map(|i| img.as_bytes(i)).map(<[u8]>::len).sum()
+}
+
 /// An image larger than `max` px on a side, as a PNG that fits; others unchanged. One we
 /// can't decode becomes empty (not shown): passing it on would let gpui decode it unbounded.
 /// A downscaled GIF keeps only its first frame.
@@ -1829,7 +2018,10 @@ fn downscale(bytes: Vec<u8>, max: u32) -> Vec<u8> {
     if fits {
         return bytes;
     }
-    let Ok(img) = image::load_from_memory(&bytes) else { return Vec::new() };
+    if !within_decode_budget(&bytes) {
+        return Vec::new();
+    }
+    let Some(img) = decode_oriented(&bytes) else { return Vec::new() };
     let mut out = std::io::Cursor::new(Vec::new());
     match img.thumbnail(max, max).write_to(&mut out, image::ImageFormat::Png) {
         Ok(()) => out.into_inner(),
@@ -1960,7 +2152,7 @@ pub struct AvatarCache {
     rt: tokio::runtime::Handle,
     ready: mpsc::UnboundedSender<()>,
     me: String,
-    images: Mutex<Images>,
+    images: Mutex<Images<Arc<Image>>>,
     downloads: Arc<tokio::sync::Semaphore>,
     dir: Option<std::path::PathBuf>,
 }
@@ -2053,6 +2245,22 @@ mod tests {
         assert!(downscale(b"not an image".to_vec(), 100).is_empty());
     }
 
+    #[test]
+    fn thumbnails_are_small_and_keep_small_or_broken_images() {
+        let png = |w, h| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(w, h).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            Arc::new(Image::from_bytes(ImageFormat::Png, out.into_inner()))
+        };
+        let big = thumbnail(png(4032, 3024), 256);
+        let size = imagesize::blob_size(big.bytes()).unwrap();
+        assert_eq!((size.width, size.height), (256, 192));
+        let small = png(100, 50);
+        assert!(Arc::ptr_eq(&thumbnail(small.clone(), 256), &small));
+        let broken = Arc::new(Image::from_bytes(ImageFormat::Jpeg, vec![0xff, 0xd8, 0xff, 0]));
+        assert!(Arc::ptr_eq(&thumbnail(broken.clone(), 256), &broken));
+    }
+
     /// GIF89a with an 8000×8000 logical screen and `frames` 1×1 frames (see audit #2).
     fn bomb_gif(frames: usize) -> Vec<u8> {
         let mut g = b"GIF89a".to_vec();
@@ -2083,6 +2291,11 @@ mod tests {
         assert_eq!(gif_frame_pixels(&gif, 480 * 270), 3 * 480 * 270);
         assert!(within_decode_budget(&gif));
         assert!(!within_decode_budget(b"not an image"));
+    }
+
+    #[test]
+    fn downscale_rejects_bombs() {
+        assert!(downscale(bomb_gif(1), 1600).is_empty());
     }
 
     #[test]
@@ -2192,12 +2405,73 @@ mod tests {
         assert!(!images.get("a", t0 + std::time::Duration::from_secs(5)).1);
         assert!(images.get("a", t0 + RETRY_FAILED_AFTER).1, "retried after a while");
         images.ready("a", img(), 60);
+        images.get("b", t0);
         images.ready("b", img(), 30);
         assert!(images.get("a", t0).0.is_some()); // "a" used more recently than "b"
-        images.ready("c", img(), 30);
+        images.get("c", t0);
+        let dropped = images.ready("c", img(), 30);
+        assert_eq!(dropped.len(), 1, "the evicted image is handed back to free its texture");
         assert_eq!(images.bytes, 90);
         assert!(images.get("b", t0).0.is_none(), "least recently used dropped");
         assert!(images.get("a", t0).0.is_some() && images.get("c", t0).0.is_some());
+        // An image forgotten while it loaded isn't stored.
+        assert_eq!(images.ready("never-asked", img(), 5).len(), 1);
+        assert_eq!(images.bytes, 90);
+    }
+
+    #[test]
+    fn on_screen_images_are_not_evicted() {
+        let img = || Arc::new(Image::from_bytes(ImageFormat::Png, PLACEHOLDER_PNG.to_vec()));
+        let now = std::time::Instant::now();
+        let mut images = Images::new(100).with_on_screen(ON_SCREEN);
+        for k in ["a", "b"] {
+            images.get(k, now);
+            images.ready(k, img(), 60);
+            images.get(k, now); // drawn
+        }
+        assert_eq!(images.bytes, 120, "both on screen: over budget rather than evicting one");
+    }
+
+    /// The viewer's ring: only what it still shows (or will step to) stays, loaded or loading.
+    #[test]
+    fn viewer_ring_keeps_only_what_it_is_told() {
+        let img = || Arc::new(Image::from_bytes(ImageFormat::Png, PLACEHOLDER_PNG.to_vec()));
+        let now = std::time::Instant::now();
+        let mut images = Images::new(usize::MAX);
+        for k in ["1#max512", "2#max512", "3#max512", "4#max512"] {
+            images.get(k, now);
+        }
+        for k in ["1#max512", "2#max512", "3#max512"] {
+            images.ready(k, img(), 10);
+        }
+        let dropped = images.retain(&["2#max512".into(), "3#max512".into(), "4#max512".into()]);
+        assert_eq!((dropped.len(), images.bytes), (1, 20));
+        assert_eq!(images.retain(&[]).len(), 2, "closing frees everything loaded");
+        assert_eq!(images.bytes, 0);
+        assert_eq!(images.ready("4#max512", img(), 10).len(), 1, "a step-ahead still loading at close is dropped on arrival");
+    }
+
+    #[test]
+    fn decode_caps_size_and_keeps_gif_animation() {
+        let png = |w, h| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(w, h).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let big = decode(&png(4032, 3024), 1024).unwrap();
+        assert_eq!((big.size(0).width.0, big.size(0).height.0), (1024, 768));
+        assert_eq!(decoded_size(&big), 1024 * 768 * 4);
+        let small = decode(&png(40, 30), 1024).unwrap();
+        assert_eq!(small.size(0).width.0, 40, "never upscaled");
+        assert!(decode(b"not an image", 1024).is_none());
+        assert!(decode(&bomb_gif(1), 1024).is_none());
+        let mut gif = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
+            let frame = || image::Frame::new(image::RgbaImage::new(48, 27));
+            enc.encode_frames([frame(), frame(), frame()]).unwrap();
+        }
+        assert_eq!(decode(&gif, SHOWN_MAX_PX).unwrap().frame_count(), 3);
     }
 
     /// Official Teams added X to Favorites meanwhile; our drag used the old items.

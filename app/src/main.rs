@@ -99,19 +99,22 @@ fn show_main_window(cx: &mut App) {
         let _ = window.update(cx, |_, window, _| window.activate_window());
         return;
     }
-    let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
+    // `PARLEY_DEBUG_WINDOW=<w>x<h>` (points) opens it at that size (memory checks at a large window).
+    let (w, h) = std::env::var("PARLEY_DEBUG_WINDOW").ok().and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))).unwrap_or((1280., 840.));
+    let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             // A unified toolbar: no title bar, the traffic lights inline in the app's toolbar row.
             titlebar: Some(TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(point(px(TRAFFIC_LIGHTS.x), px(TRAFFIC_LIGHTS.y))) }),
-            app_owns_titlebar_drag: true,
+            // No `app_owns_titlebar_drag`: on macOS 27 it makes `start_window_move` a no-op, so the window can't be dragged.
             // The sidebar shows the desktop through (unless Reduce Transparency is on).
             window_background: if theme::vibrant() { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Opaque },
             window_min_size: Some(size(px(760.), px(480.))),
             ..Default::default()
         },
         |window, cx| {
+            platform::double_buffer(window);
             let shell = cx.new(shell::Shell::new);
             shell.update(cx, |shell, cx| shell.watch_window(window, cx));
             let handles = cx.default_global::<settings_window::Handles>();
@@ -179,6 +182,7 @@ fn app_menu(cx: &mut App) {
         KeyBinding::new("cmd-4", ShowCalls, None),
         KeyBinding::new("cmd-f", FocusSearch, None),
         KeyBinding::new("cmd-e", FocusSearch, None),
+        KeyBinding::new("alt-cmd-o", composer::AttachFiles, Some("Composer")),
     ]);
     // Cmd++ arrives as cmd-= on US layouts and as cmd-shift-= or cmd-+ on others (AZERTY).
     cx.bind_keys([

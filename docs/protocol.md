@@ -87,6 +87,31 @@ The response is `201 {"OriginalArrivalTime":<ms>}`. **That timestamp is the mess
 - "Open in browser" and "Copy link" use `fileInfo.shareUrl` (a OneDrive sharing link, `https://{tenant}-my.sharepoint.com/:i:/g/personal/…`), falling back to `objectUrl`.
 - **Not captured yet:** sharing a file ("Share"), and "Favorite" on a file. `teams2`–`teams5.har` only have chat-list favorites (`conversationFolders` `AddItem`/`RemoveItem` on the `~Favorites` folder), no OneDrive/SharePoint favorite or follow call. Both menu items are disabled. Forwarding a message is under "Save, forward and pin messages".
 
+## Sending file attachments (verified 2026-11-23 in `48:notes`)
+No capture has the official client's upload (`teams2`–`teams5.har`); the message shape comes from a file a colleague sent from Teams (Boss's cache), and our sends were compared against it key by key (all 25 keys of the entry match).
+- **Chats:** upload to the sender's OneDrive with Graph (FOCI Graph token):
+  - Up to 4 MB: `PUT https://graph.microsoft.com/v1.0/me/drive/root:/Microsoft%20Teams%20Chat%20Files/{name}:/content?@microsoft.graph.conflictBehavior=rename`, raw bytes. Returns the `driveItem` (201). A name that's already taken comes back renamed like Teams does it: `parley-attach-test 1.txt` (verified).
+  - Over 4 MB: `POST …/root:/Microsoft%20Teams%20Chat%20Files/{name}:/createUploadSession` with `{"item":{"@microsoft.graph.conflictBehavior":"rename"}}`, then `PUT {uploadUrl}` (no bearer) with `Content-Range: bytes a-b/total` chunks of 3.2 MB (a multiple of 320 KiB); the last one returns the `driveItem`. **Not run live** (the test files were kept tiny).
+  - `GET /v1.0/me/drive/items/{id}?$select=id,name,webUrl,parentReference,sharepointIds` for the SharePoint ids the message needs.
+  - Sharing, as Teams does it (`permissionScope: "SpecificPeople"`, a `/:t:/g/personal/…` link): `POST /v1.0/drives/{driveId}/items/{id}/createLink` with `{"type":"edit","scope":"users","recipients":[{"objectId":"<member oid>"}…]}` (the chat's members except us). Returns `{"id":<shareId>,"roles":["write"],"link":{"webUrl":<shareUrl>,…}}`. Verified with no recipients (`48:notes`); with colleagues as recipients **not run live**.
+- **Channels:** the same simple/session upload under the channel folder: `PUT /v1.0/drives/{driveId}/items/{filesFolder id}:/{name}:/content?@microsoft.graph.conflictBehavior=rename` (`filesFolder` above). No link: the team's site already grants its members access, and Teams' channel files carry none. **Not run live** (no posting in channels).
+- **Message:** a normal send whose `properties.files` (a JSON string) lists one entry per file. `content` is `""` for files alone, like Teams. Entry (`teams::file_entry`):
+```json
+{"@type":"http://schema.skype.com/File","version":2,"id":"<listItemUniqueId>","itemid":"<listItemUniqueId>",
+ "fileName":"a.txt","fileType":"txt","type":"txt","title":"a.txt","state":"active",
+ "baseUrl":"https://{t}-my.sharepoint.com/personal/{me}/","objectUrl":"<driveItem webUrl>","openUrl":null,
+ "altText":null,"chicletBreadcrumbs":null,"providerData":"","botFileProperties":{},"isUploadError":null,
+ "progressComplete":null,"publication":null,"site":null,"permissionScope":"SpecificPeople",
+ "fileChicletState":{"serviceName":"p2p","state":"active"},
+ "fileInfo":{"itemId":"<driveItem id>","fileUrl":"<webUrl>","siteUrl":"<baseUrl>","serverRelativeUrl":"",
+             "shareUrl":"<link webUrl>","shareId":"<link id>"},
+ "filePreview":{"previewUrl":"","previewHeight":0,"previewWidth":0},
+ "sharepointIds":{"driveId":…,"listId":…,"listItemUniqueId":…,"siteId":…,"siteUrl":"https://{t}-my.sharepoint.com/personal/{me}","webId":…}}
+```
+  A channel file has `fileChicletState.serviceName: "teams"`, `permissionScope`, `shareUrl` and `shareId` null, and the site URL without the trailing slash. The server adds `atp` (Safe Links) to others' copies on its own.
+- An edit sends the whole body again, so `chat::edited` keeps the original `files` (before 2026-11-23 an edit dropped them).
+- Cleanup used for tests: `DELETE /v1.0/drives/{driveId}/items/{id}` (204), then a GET of the content is 404.
+
 ## Short videos in messages (AMSVideo, verified 2026-11-19, read-only)
 - A recorded or pasted clip arrives as `<p><video src="https://{region}-prod.asyncgw.teams.microsoft.com/v1/objects/0-wcde-d3-{hex}/views/video" itemscope="" itemtype="http://schema.skype.com/AMSVideo" width="720" height="1280" data-duration="PT9S" alt="Media"></video></p>`; `properties` has no `files`.
 - `GET …/v1/objects/{id}` (skype token) lists its views: `original`, `video` (~2.1 MB MP4 for 9 s), `video_360p_…`/`video_480p_…`, `audio_…`, `thumbnail` / `thumbnail_fullsize` (~230 KB JPEG), `thumbnail_resized` (~14 KB), `transcript`. `GET …/views/thumbnail` returns the JPEG; `imgo` is 400 for a video.

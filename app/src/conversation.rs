@@ -85,6 +85,17 @@ struct Jump {
     pages: u32,
 }
 
+/// The viewer strip's thumbnails are 4 rem tall: 256 px covers Retina at 200 % zoom.
+const STRIP_PX: u32 = 256;
+
+/// The most pixels the viewer can show of an image on a side: the window in device pixels times
+/// the zoom, rounded up to 512 so resizing doesn't decode it again for every few pixels.
+fn viewer_px(window: &Window, zoom: f32) -> u32 {
+    let size = window.viewport_size();
+    let px = f32::from(size.width.max(size.height)) * window.scale_factor() * zoom.max(1.);
+    (px as u32).div_ceil(512).max(1) * 512
+}
+
 /// Full-size image viewer: the image (its message and original's URL) and the zoom.
 struct Viewer {
     msg: String,
@@ -359,6 +370,13 @@ impl ConversationView {
             layout: MessageLayout::default(),
             pinned: Vec::new(),
         };
+        // Leaving the chat with the viewer open frees its images too.
+        cx.on_release(|view, cx| {
+            if view.viewer.is_some() {
+                view.backend.images().keep_viewer(&[]).into_iter().for_each(|img| cx.drop_image(img, None));
+            }
+        })
+        .detach();
         view.set_messages(backend.cached_messages(&conv));
         view.refresh(cx);
         view.load_pins(cx);
@@ -1786,13 +1804,48 @@ impl ConversationView {
     }
 
     fn open_image(&mut self, msg: String, url: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.viewer = Some(Viewer { msg, url, zoom: 1. });
+        self.show_in_viewer(Some(Viewer { msg, url, zoom: 1. }), window, cx);
         window.focus(&self.viewer_focus, cx);
+        // Again after this click: an inline image's text view takes focus for its selection once the click ends.
+        cx.defer_in(window, |view, window, cx| window.focus(&view.viewer_focus, cx));
         cx.notify();
     }
 
+    /// Sets the viewer's image; the one it showed (every zoom's decode) leaves memory and the GPU.
+    fn show_in_viewer(&mut self, viewer: Option<Viewer>, window: &mut Window, cx: &mut Context<Self>) {
+        log::debug!("viewer: {:?}", viewer.as_ref().map(|v| &v.url));
+        self.viewer = viewer;
+        self.keep_viewer_images(window, cx);
+    }
+
+    /// The viewer keeps only its image and the ones ‹ › step to (decoded ahead, for instant steps);
+    /// everything else it decoded leaves memory and the GPU, all of it once it closes.
+    fn keep_viewer_images(&self, window: &mut Window, cx: &mut App) {
+        let cache = self.backend.images();
+        let keep = self.viewer_ring(window);
+        for (url, max) in keep.iter().skip(1).take_while(|(_, max)| *max != STRIP_PX) {
+            cache.resolve_view(url, *max); // starts the neighbour's download and decode
+        }
+        let keep: Vec<(&str, u32)> = keep.iter().map(|(url, max)| (url.as_str(), *max)).collect();
+        cache.keep_viewer(&keep).into_iter().for_each(|img| cx.drop_image(img, Some(window)));
+    }
+
+    /// The viewer's image, then its gallery neighbours, each with the size to decode it at, then
+    /// the strip's thumbnails.
+    fn viewer_ring(&self, window: &Window) -> Vec<(String, u32)> {
+        let Some(viewer) = &self.viewer else { return Vec::new() };
+        let strip = self.gallery().into_iter().map(|(_, i)| (i.thumb_url.clone(), STRIP_PX));
+        let max = viewer_px(window, viewer.zoom);
+        let gallery = self.gallery();
+        let current = gallery.iter().position(|(ix, i)| self.messages[self.rows[*ix].msg].id == viewer.msg && i.full_url == viewer.url);
+        let len = gallery.len();
+        let neighbours = current.into_iter().flat_map(|c| [-1, 1].into_iter().filter_map(move |d| step(c, len, d)));
+        let ring = std::iter::once(viewer.url.clone()).chain(neighbours.map(|n| gallery[n].1.full_url.clone())).map(|url| (url, max));
+        ring.chain(strip).collect()
+    }
+
     fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.viewer = None;
+        self.show_in_viewer(None, window, cx);
         if let Some(composer) = &self.composer {
             composer.update(cx, |c, cx| c.focus(window, cx));
         }
@@ -1800,12 +1853,13 @@ impl ConversationView {
     }
 
     /// Moves the viewer `delta` images through the conversation's images.
-    fn step_image(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn step_image(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(viewer) = &self.viewer else { return };
         let gallery = self.gallery();
         let current = gallery.iter().position(|(ix, i)| self.messages[self.rows[*ix].msg].id == viewer.msg && i.full_url == viewer.url);
         let Some((ix, image)) = current.and_then(|c| step(c, gallery.len(), delta)).map(|n| gallery[n]) else { return };
-        self.viewer = Some(Viewer { msg: self.messages[self.rows[ix].msg].id.clone(), url: image.full_url.clone(), zoom: 1. });
+        let next = Viewer { msg: self.messages[self.rows[ix].msg].id.clone(), url: image.full_url.clone(), zoom: 1. };
+        self.show_in_viewer(Some(next), window, cx);
         cx.notify();
     }
 
@@ -1863,7 +1917,7 @@ impl ConversationView {
 
     /// The full-size image over the conversation, like Teams: a header (sender, file, time,
     /// Show message, zoom, download), ‹ › through the conversation's images and a strip of them.
-    fn render_viewer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_viewer(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let viewer = self.viewer.as_ref()?;
         let gallery = self.gallery();
         let current = gallery.iter().position(|(ix, i)| self.messages[self.rows[*ix].msg].id == viewer.msg && i.full_url == viewer.url);
@@ -1937,7 +1991,7 @@ impl ConversationView {
                     .m_auto()
                     .w(relative(zoom))
                     .h(relative(zoom))
-                    .child(img(cache.resolve(&url)).size_full().object_fit(gpui::ObjectFit::Contain))
+                    .child(img(cache.resolve_view(&url, viewer_px(window, zoom))).size_full().object_fit(gpui::ObjectFit::Contain))
                     .context_menu(move |menu, _window, _cx| {
                         let (v1, v2, u1, u2, name) = (view.clone(), view.clone(), url.clone(), url.clone(), name.clone());
                         menu.item(PopupMenuItem::new("Copy image").on_click(move |_, _, cx| {
@@ -1971,7 +2025,7 @@ impl ConversationView {
                             .hover(|d| d.bg(gpui::white().opacity(0.1)))
                             .child(Icon::new(icon).size_8()),
                     )
-                    .on_click(cx.listener(move |view, _, _, cx| view.step_image(delta, cx)))
+                    .on_click(cx.listener(move |view, _, window, cx| view.step_image(delta, window, cx)))
             })
         };
         let body = div()
@@ -2004,9 +2058,9 @@ impl ConversationView {
                         .border_color(if Some(n) == current { gpui::white() } else { gpui::transparent_black() })
                         .when(Some(n) != current, |d| d.opacity(0.6))
                         .cursor_pointer()
-                        .child(img(cache.resolve(&image.thumb_url)).size_full().object_fit(gpui::ObjectFit::Cover))
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.viewer = Some(Viewer { msg: msg.clone(), url: full.clone(), zoom: 1. });
+                        .child(img(cache.resolve_view(&image.thumb_url, STRIP_PX)).size_full().object_fit(gpui::ObjectFit::Cover))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.show_in_viewer(Some(Viewer { msg: msg.clone(), url: full.clone(), zoom: 1. }), window, cx);
                             cx.notify();
                         }))
                 }),
@@ -2017,6 +2071,8 @@ impl ConversationView {
                 .id("image-viewer")
                 .absolute()
                 .inset_0()
+                // Clicks on the viewer must not reach the messages under it.
+                .occlude()
                 .flex()
                 .flex_col()
                 .bg(gpui::black().opacity(0.9))
@@ -2025,8 +2081,8 @@ impl ConversationView {
                 .on_key_down(cx.listener(|view, e: &KeyDownEvent, window, cx| {
                     match e.keystroke.key.as_str() {
                         "escape" => view.close_viewer(window, cx),
-                        "left" => view.step_image(-1, cx),
-                        "right" => view.step_image(1, cx),
+                        "left" => view.step_image(-1, window, cx),
+                        "right" => view.step_image(1, window, cx),
                         _ => return,
                     }
                     cx.stop_propagation();
@@ -2641,6 +2697,28 @@ impl Render for ConversationView {
             self.layout = layout;
             self.list.reset(self.rows.len());
         }
+        // A zoom or a window resize changes the viewer's decode size: keep only the current ones.
+        if self.viewer.is_some() {
+            self.keep_viewer_images(window, cx);
+        }
+        // Dev aid (`PARLEY_DEBUG_VIEWER=<seconds>`): open the viewer on the newest image that long
+        // after the chat is shown (memory tests: a baseline first).
+        static DEBUG_VIEWER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if let Ok(secs) = std::env::var("PARLEY_DEBUG_VIEWER")
+            && !DEBUG_VIEWER.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            let delay = Duration::from_secs(secs.parse().unwrap_or(0));
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(delay).await;
+                this.update_in(cx, |view, window, cx| {
+                    if let Some((ix, image)) = view.gallery().last().copied() {
+                        let (msg, url) = (view.messages[view.rows[ix].msg].id.clone(), image.full_url.clone());
+                        view.open_image(msg, url, window, cx);
+                    }
+                })
+            })
+            .detach();
+        }
         // Scroll position, for the jump buttons; the list notifies us when it scrolls.
         let below = self.list.max_offset_for_scrollbar().y + self.list.scroll_px_offset_for_scrollbar().y;
         if self.scrolling_to_end {
@@ -2812,7 +2890,7 @@ impl Render for ConversationView {
             })
             .children(profile_card)
             .children(people)
-            .children(self.render_viewer(cx))
+            .children(self.render_viewer(window, cx))
             .children(drop_overlay)
     }
 }

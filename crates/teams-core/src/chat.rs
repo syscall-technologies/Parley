@@ -257,6 +257,8 @@ pub struct Outgoing {
     pub reply_to: Option<String>,
     /// Message being quoted ("Reply" in chats): shown above the text, like Teams.
     pub quote: Option<Quote>,
+    /// Attached files, `properties.files` entries (`teams::file_entry`).
+    pub files: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -352,7 +354,7 @@ fn message_body(conversation_id: &str, out: &Outgoing, me: &str, name: &str, cli
         "version": "0",
         "amsreferences": out.ams_refs,
         "properties": {"importance": "", "subject": "", "title": "", "cards": "[]", "links": "[]",
-                       "mentions": serde_json::to_string(&mentions).unwrap(), "onbehalfof": null, "files": "[]",
+                       "mentions": serde_json::to_string(&mentions).unwrap(), "onbehalfof": null, "files": serde_json::to_string(&out.files).unwrap(),
                        "policyViolation": null, "formatVariant": "TEAMS"},
         "crossPostChannels": [],
     });
@@ -457,7 +459,9 @@ pub fn edited(original: &Message, text: &str) -> Outgoing {
         html.insert_str(0, &quote);
     }
     let ams_refs = original.extra.get("amsreferences").and_then(|r| serde_json::from_value(r.clone()).ok()).unwrap_or_default();
-    Outgoing { html, mentions, ams_refs, ..Default::default() }
+    // The edit replaces the whole message: keep its attached files.
+    let files = original.properties.get("files").and_then(|f| f.as_str()).and_then(|f| serde_json::from_str(f).ok()).unwrap_or_default();
+    Outgoing { html, mentions, ams_refs, files, ..Default::default() }
 }
 
 /// Replaces the content of one of our messages.
@@ -963,6 +967,7 @@ mod tests {
             .into(),
             properties: serde_json::json!({
                 "mentions": r#"[{"itemid":0,"mri":"8:orgid:j","mentionType":"person","displayName":"Jane"},{"itemid":"1","mri":"19:g@thread.tacv2","mentionType":"channel","displayName":"General"}]"#,
+                "files": r#"[{"fileName":"a.pdf"}]"#,
             }),
             extra: serde_json::from_str(r#"{"amsreferences":["0-x"]}"#).unwrap(),
             ..Default::default()
@@ -974,6 +979,7 @@ mod tests {
         assert!(out.html.contains(&format!("Hi {} and {}, fixed typo", mention_html(0, "Jane"), mention_html(1, "General"))), "{}", out.html);
         assert!(out.html.contains("AMSImage"));
         assert_eq!(out.ams_refs, vec!["0-x".to_string()]);
+        assert_eq!(out.files, vec![serde_json::json!({"fileName": "a.pdf"})], "attached files are kept");
         assert_eq!((out.mentions[0].mri.as_str(), out.mentions[1].mention_type.as_str()), ("8:orgid:j", "channel"));
         // A mention removed from the text is dropped.
         assert_eq!(edited(&original, "Hi all").mentions.len(), 0);

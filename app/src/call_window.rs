@@ -41,11 +41,11 @@ pub fn open(call: Entity<CallView>, shell: WeakEntity<Shell>, saved: Option<[f32
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             // The main window's unified toolbar; the title names the window in the Window menu and Mission Control.
             titlebar: Some(TitlebarOptions { title: Some(title), appears_transparent: true, traffic_light_position: Some(point(px(crate::TRAFFIC_LIGHTS.x), px(crate::TRAFFIC_LIGHTS.y))) }),
-            app_owns_titlebar_drag: true,
             window_min_size: Some(size(px(640.), px(420.))),
             ..Default::default()
         },
         |window, cx| {
+            crate::platform::double_buffer(window);
             // Teams: closing the meeting window leaves the meeting.
             window.on_window_should_close(cx, move |window, cx| {
                 let frame = window.window_bounds().get_bounds();
