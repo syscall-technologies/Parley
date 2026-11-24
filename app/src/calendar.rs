@@ -60,8 +60,9 @@ pub struct CalendarView {
     loading: bool,
     error: Option<SharedString>,
     scroll: ScrollHandle,
-    /// The pointer is over the in-app Join (see `ConversationView::join_hovered`).
+    /// The pointer is over the in-app Join, and was when it went down (see `ConversationView::join_armed`).
     join_hovered: bool,
+    join_armed: bool,
 }
 
 impl EventEmitter<OpenConversation> for CalendarView {}
@@ -81,6 +82,7 @@ impl CalendarView {
             error: None,
             scroll,
             join_hovered: false,
+            join_armed: false,
         };
         view.load(cx);
         view
@@ -372,8 +374,9 @@ impl CalendarView {
                         .children(join_here.map(|meeting| {
                             let title = SharedString::from(e.subject.clone());
                             let hover = cx.listener(|view, h: &bool, _, _| view.join_hovered = *h);
-                            button("cal-join-here", "Join", true).on_hover(hover).on_click(cx.listener(
-                                move |view, event, _, cx| match crate::call::join_activation(event, view.join_hovered) {
+                            let arm = cx.listener(|view, _: &gpui::MouseDownEvent, _, _| view.join_armed = view.join_hovered);
+                            button("cal-join-here", "Join", true).on_hover(hover).on_mouse_down(gpui::MouseButton::Left, arm).on_click(cx.listener(
+                                move |view, event, _, cx| match crate::call::join_activation(event, view.join_armed) {
                                     Some(how) => cx.emit(JoinMeeting {
                                         meeting: meeting.clone(),
                                         title: title.clone(),

@@ -76,6 +76,8 @@ pub(crate) fn surface_attributes(extra: &[(&CFString, &CFType)]) -> CFRetained<C
         (unsafe { kCVPixelBufferIOSurfacePropertiesKey }, &iosurface),
         (unsafe { kCVPixelBufferMetalCompatibilityKey }, CFBoolean::new(true)),
     ];
+    // A pixel format in `extra` replaces the full-range default.
+    pairs.retain(|(k, _)| !extra.iter().any(|(e, _)| e == k));
     pairs.extend_from_slice(extra);
     dictionary(&pairs)
 }

@@ -6,7 +6,7 @@
 //! Processing IO unit instead (`vpio`); noise suppression is RNNoise on the mic frames.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -139,9 +139,14 @@ pub struct AudioStats {
 }
 
 /// What outside code can change or read while the call runs.
-#[derive(Default)]
 pub struct Controls {
     pub muted: AtomicBool,
+    /// Speaker volume in percent (0–100), applied to what we play.
+    pub volume: AtomicU8,
+    /// A short local cue on the speaker when the mute state changes (never sent).
+    pub mute_cue: AtomicBool,
+    /// The mic's newest 20 ms RMS (`f32` bits), also while muted, for the level meter.
+    pub mic_level: AtomicU32,
     /// Reopens the devices (Voice Processing IO or plain) on the next frame.
     pub echo_cancellation: AtomicBool,
     pub noise_suppression: AtomicBool,
@@ -150,7 +155,25 @@ pub struct Controls {
     pub devices: Mutex<Option<(Option<String>, Option<String>)>>,
 }
 
+impl Default for Controls {
+    fn default() -> Self {
+        Self {
+            muted: AtomicBool::new(false),
+            volume: AtomicU8::new(100),
+            mute_cue: AtomicBool::new(false),
+            mic_level: AtomicU32::new(0),
+            echo_cancellation: AtomicBool::new(false),
+            noise_suppression: AtomicBool::new(false),
+            devices: Mutex::new(None),
+        }
+    }
+}
+
 impl Controls {
+    pub fn mic_level(&self) -> f32 {
+        f32::from_bits(self.mic_level.load(Ordering::Relaxed))
+    }
+
     pub fn set_processing(&self, p: Processing) {
         self.echo_cancellation.store(p.echo_cancellation, Ordering::Relaxed);
         self.noise_suppression.store(p.noise_suppression, Ordering::Relaxed);
@@ -193,6 +216,73 @@ impl Resampler {
 
 fn rms(frame: &[f32]) -> f32 {
     (frame.iter().map(|s| s * s).sum::<f32>() / frame.len().max(1) as f32).sqrt()
+}
+
+/// The gain for a volume slider percent: squared, so the slider feels even to the ear
+/// (50 % is about -12 dB).
+pub fn volume_gain(percent: u8) -> f32 {
+    let v = percent.min(100) as f32 / 100.0;
+    v * v
+}
+
+/// The mute (falling) or unmute (rising) cue at 48 kHz: two soft 70 ms sine notes with a
+/// short fade, about -26 dBFS. Our own synthesized tones.
+pub fn mute_cue(muted: bool) -> Vec<f32> {
+    const NOTE: usize = opus::RATE as usize * 70 / 1000;
+    const FADE: usize = opus::RATE as usize * 8 / 1000;
+    let notes = if muted { [660.0f32, 440.0] } else { [440.0, 660.0] };
+    notes
+        .iter()
+        .flat_map(|&hz| {
+            (0..NOTE).map(move |i| {
+                let env = (i.min(NOTE - 1 - i) as f32 / FADE as f32).min(1.0);
+                0.05 * env * (i as f32 * hz * std::f32::consts::TAU / opus::RATE as f32).sin()
+            })
+        })
+        .collect()
+}
+
+/// The join (rising) or leave (falling) chime at 48 kHz: three soft bell-like notes (a major
+/// triad, each struck 90 ms after the last and ringing out), peaking near the mute cue's
+/// level. Our own synthesized tones.
+pub fn call_chime(joined: bool) -> Vec<f32> {
+    const RATE: f32 = opus::RATE as f32;
+    const STEP: usize = opus::RATE as usize * 90 / 1000;
+    const RING: usize = opus::RATE as usize * 300 / 1000;
+    const ATTACK: f32 = opus::RATE as f32 * 0.005;
+    let notes = if joined { [523.25f32, 659.25, 783.99] } else { [783.99, 659.25, 523.25] };
+    let mut out = vec![0.0f32; STEP * (notes.len() - 1) + RING];
+    for (n, hz) in notes.iter().enumerate() {
+        for i in 0..RING {
+            let t = i as f32 / RATE;
+            // A 5 ms attack, an exponential ring-out, and a linear fade over the last 20 % so it
+            // ends at zero (no click).
+            let env = (i as f32 / ATTACK).min(1.0) * (-t * 12.0).exp() * ((RING - i) as f32 / (RING as f32 * 0.2)).min(1.0);
+            out[n * STEP + i] += 0.04 * env * (t * hz * std::f32::consts::TAU).sin();
+        }
+    }
+    out
+}
+
+/// Plays a 48 kHz cue once on a speaker (cpal id, `None` = the system default) at a volume
+/// percent, on a thread of its own: it outlives the call (the leave chime). A speaker that will
+/// not open is logged and the cue skipped.
+pub fn play_cue(cue: Vec<f32>, speaker: Option<String>, volume: u8) {
+    std::thread::spawn(move || {
+        let (stream, queue, rate, _) = match open_output(speaker.as_deref()) {
+            Ok(o) => o,
+            Err(e) => return log::warn!("cue: speaker: {e}"),
+        };
+        let gain = volume_gain(volume);
+        let mut out = Vec::with_capacity(cue.len() * 2);
+        Resampler::new(opus::RATE, rate).process(&cue, &mut out);
+        let len = out.len();
+        log::info!("cue: {len} samples at {rate} Hz to {:?}, volume {volume}", speaker.as_deref().unwrap_or("default"));
+        queue.lock().unwrap().extend(out.into_iter().map(|s| s * gain));
+        // Played out (plus the 40 ms prime and some slack), then the stream closes.
+        std::thread::sleep(std::time::Duration::from_millis(len as u64 * 1000 / rate as u64 + 200));
+        drop(stream);
+    });
 }
 
 /// One queue between a device callback and the media thread (mono, device rate).
@@ -359,6 +449,9 @@ pub struct Pipeline {
     denoiser: Option<Denoiser>,
     tone_phase: f32,
     talk_hold: u32,
+    /// The mute state of the last frame (`None` before the first), and the cue left to play.
+    was_muted: Option<bool>,
+    cue: VecDeque<f32>,
     /// The mic's sum of squares and frame count since the last stats (for `mic_mean`).
     mic_energy: (f64, u32),
     pub stats: AudioStats,
@@ -367,6 +460,31 @@ pub struct Pipeline {
 #[derive(Default)]
 pub(crate) struct PlaybackState {
     underruns: std::sync::atomic::AtomicU64,
+}
+
+/// The devices opening on their own thread. It takes 0.5–3.5 s on macOS (longest with Voice
+/// Processing IO), so a call starts it at Join, beside the signalling, and ICE and DTLS never
+/// wait for it.
+pub struct Opening(std::thread::JoinHandle<Result<(Pipeline, Vec<String>), String>>);
+
+impl Opening {
+    pub fn start(config: AudioConfig, controls: Arc<Controls>) -> Self {
+        Self(std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let r = Pipeline::new(&config, controls);
+            log::info!(target: "join", "audio: devices open in {} ms", started.elapsed().as_millis());
+            r
+        }))
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.0.is_finished()
+    }
+
+    /// Waits for the devices (at once when [`Self::is_ready`]).
+    pub fn finish(self) -> Result<(Pipeline, Vec<String>), String> {
+        self.0.join().unwrap_or_else(|_| Err("audio devices: opening them crashed".into()))
+    }
 }
 
 impl Pipeline {
@@ -392,6 +510,8 @@ impl Pipeline {
             denoiser: None,
             tone_phase: 0.0,
             talk_hold: 0,
+            was_muted: None,
+            cue: VecDeque::new(),
             mic_energy: (0.0, 0),
         };
         Ok((pipeline, errors))
@@ -476,6 +596,12 @@ impl Pipeline {
             }
             Source::Silence => {}
         }
+        if self.was_muted.is_some_and(|m| m != muted) && self.controls.mute_cue.load(Ordering::Relaxed) {
+            self.cue = mute_cue(muted).into();
+            log::info!("audio: {} cue, {} samples to the speaker ({})", if muted { "mute" } else { "unmute" }, self.cue.len(), if self.devices.playback.is_some() { "open" } else { "none" });
+        }
+        self.was_muted = Some(muted);
+        self.controls.mic_level.store(rms(&frame).to_bits(), Ordering::Relaxed);
         if muted {
             frame.fill(0.0);
         }
@@ -511,8 +637,14 @@ impl Pipeline {
                 self.decoded.resize(self.decoded.len() + FRAME_SAMPLES, 0.0);
             }
         }
-        let frame: Vec<f32> = self.decoded.drain(..FRAME_SAMPLES).collect();
+        let mut frame: Vec<f32> = self.decoded.drain(..FRAME_SAMPLES).collect();
         self.stats.rx_peak = self.stats.rx_peak.max(rms(&frame));
+        // The cue goes to the speaker only: it is mixed here, after the encoder's side.
+        for (s, c) in frame.iter_mut().zip(self.cue.drain(..self.cue.len().min(FRAME_SAMPLES))) {
+            *s += c;
+        }
+        let gain = volume_gain(self.controls.volume.load(Ordering::Relaxed));
+        frame.iter_mut().for_each(|s| *s *= gain);
         (self.stats.late, self.stats.overflow) = (self.jitter.stats.late, self.jitter.stats.overflow);
         if let Some((queue, rs, state)) = &mut self.devices.playback {
             let mut out = Vec::with_capacity(FRAME_SAMPLES * 2);
@@ -609,6 +741,21 @@ fn open_output(id: Option<&str>) -> Result<(cpal::Stream, Queue, u32, Arc<Playba
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The devices open on their own thread and hand over the pipeline with the shared controls.
+    #[test]
+    fn devices_open_in_the_background() {
+        let controls = Arc::new(Controls::default());
+        let config = AudioConfig { source: Source::Silence, sink: Sink::Discard, processing: Processing { echo_cancellation: false, noise_suppression: true } };
+        let opening = Opening::start(config, controls.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !opening.is_ready() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (_pipeline, errors) = opening.finish().unwrap();
+        assert!(errors.is_empty());
+        assert!(controls.noise_suppression.load(Ordering::Relaxed), "the config's processing reached the shared controls");
+    }
 
     #[test]
     fn resampler_identity_and_rates() {
@@ -726,5 +873,75 @@ mod tests {
         // 1, 2, 3 decoded, 4 from 5's FEC, then 5, 6, 7.
         assert_eq!((s.decoded, s.fec, s.concealed), (6, 1, 0));
         assert!(s.rx_peak > 0.1);
+    }
+
+    #[test]
+    fn volume_gain_is_squared_and_clamped() {
+        assert_eq!((volume_gain(0), volume_gain(50), volume_gain(100), volume_gain(200)), (0.0, 0.25, 1.0, 1.0));
+    }
+
+    #[test]
+    fn mute_cue_falls_and_unmute_cue_rises() {
+        // Zero crossings per half: more crossings = higher note.
+        let crossings = |s: &[f32]| s.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+        for muted in [true, false] {
+            let cue = mute_cue(muted);
+            assert_eq!(cue.len(), 2 * 3360);
+            assert!(cue.iter().all(|s| s.abs() <= 0.05) && cue[0] == 0.0 && cue.last().unwrap().abs() < 0.001);
+            let (a, b) = cue.split_at(cue.len() / 2);
+            assert_eq!(crossings(a) > crossings(b), muted);
+        }
+    }
+
+    #[test]
+    fn call_chime_rises_on_join_falls_on_leave() {
+        for joined in [true, false] {
+            let chime = call_chime(joined);
+            // About half a second, quiet (near the mute cue's 0.05 peak), silent at both ends.
+            assert!((0.45..0.5).contains(&(chime.len() as f32 / opus::RATE as f32)), "{}", chime.len());
+            let peak = chime.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            assert!((0.03..=0.06).contains(&peak), "peak {peak}");
+            assert_eq!(chime[0], 0.0);
+            assert!(chime.last().unwrap().abs() < 1e-4);
+            // The pitch of the first and the last 60 ms by zero crossings: rising or falling.
+            let hz = |part: &[f32]| part.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count() as f32 / 2.0 / (part.len() as f32 / opus::RATE as f32);
+            let n = opus::RATE as usize * 60 / 1000;
+            let (first, last) = (hz(&chime[..n]), hz(&chime[chime.len() - n..]));
+            assert!((first - if joined { 523.0 } else { 784.0 }).abs() < 40.0, "{first}");
+            assert_eq!(last > first, joined, "{first} → {last}");
+        }
+    }
+
+    #[test]
+    fn mute_cue_plays_on_a_change_only_and_is_never_encoded() {
+        let controls = Arc::new(Controls::default());
+        controls.mute_cue.store(true, Ordering::Relaxed);
+        controls.muted.store(true, Ordering::Relaxed);
+        let (mut p, _) = Pipeline::new(&AudioConfig::default(), controls.clone()).unwrap();
+        // Joining muted is no change.
+        p.next_packet();
+        assert!(p.cue.is_empty());
+        controls.muted.store(false, Ordering::Relaxed);
+        assert!(p.next_packet().0.is_some());
+        assert_eq!(p.cue.len(), mute_cue(false).len());
+        // What we send stays silent while the cue is pending, and playout drains it.
+        p.next_packet();
+        assert_eq!((controls.mic_level(), p.take_stats().mic_peak), (0.0, 0.0));
+        p.playout();
+        assert_eq!(p.cue.len(), mute_cue(false).len() - FRAME_SAMPLES);
+        controls.mute_cue.store(false, Ordering::Relaxed);
+        controls.muted.store(true, Ordering::Relaxed);
+        p.next_packet();
+        assert_eq!(p.cue.len(), mute_cue(false).len() - FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn mic_level_shows_while_muted() {
+        let controls = Arc::new(Controls::default());
+        controls.muted.store(true, Ordering::Relaxed);
+        let config = AudioConfig { source: Source::Tone, ..Default::default() };
+        let (mut p, _) = Pipeline::new(&config, controls.clone()).unwrap();
+        assert_eq!(p.next_packet(), (None, false));
+        assert!((controls.mic_level() - 0.1 / 2f32.sqrt()).abs() < 0.01);
     }
 }

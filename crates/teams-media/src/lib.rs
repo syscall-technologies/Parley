@@ -23,6 +23,8 @@ pub mod screen;
 pub mod share;
 #[cfg(target_os = "macos")]
 pub mod decode;
+pub mod effects;
+pub mod segment;
 pub mod speakers;
 pub mod video;
 #[cfg(target_os = "macos")]
@@ -233,11 +235,14 @@ impl Media {
 
     /// Applies the MP's answer and runs the engine on its own thread until [`Running::stop`].
     /// We are ICE-controlling (the offerer) and the DTLS client (the MP answers `passive`).
-    /// The audio devices are opened on that thread.
+    /// `audio`: the devices, opening since Join (no audio until they are open: silence
+    /// unmuted, nothing muted); `controls` are shared with the caller and with `audio`
+    /// (volume, mute cue and mic level live).
     pub fn start(
         mut self,
         answer: &msdp::Answer,
-        audio: audio::AudioConfig,
+        audio: audio::Opening,
+        controls: Arc<audio::Controls>,
         on_event: impl FnMut(MediaEvent) + Send + 'static,
     ) -> Result<Running, String> {
         let candidates: Vec<Candidate> = answer
@@ -307,7 +312,6 @@ impl Media {
         self.socket.set_nonblocking(true).map_err(|e| e.to_string())?;
         let wake = self.wake.clone();
         let stop = Arc::new(AtomicBool::new(false));
-        let controls = Arc::new(audio::Controls::default());
         let (share_tx, share_rx) = std::sync::mpsc::channel();
         let (camera_tx, camera_rx) = std::sync::mpsc::channel();
         let (mcp_tx, mcp_rx) = std::sync::mpsc::channel();
@@ -328,7 +332,7 @@ impl Media {
     fn run(
         mut self,
         stop: &AtomicBool,
-        config: audio::AudioConfig,
+        opening: audio::Opening,
         controls: Arc<audio::Controls>,
         share_cmds: Receiver<ShareCmd>,
         camera_cmds: Receiver<CameraCmd>,
@@ -344,16 +348,10 @@ impl Media {
         let mut share_request: Option<(Option<u32>, Option<u32>)> = None;
         let mut share_layers: Option<Vec<camera::Layer>> = None;
         let mut cam: Option<Camera> = None;
-        let mut pipeline = match audio::Pipeline::new(&config, controls) {
-            Ok((p, errors)) => {
-                errors.into_iter().for_each(|e| on_event(MediaEvent::AudioError(e)));
-                Some(p)
-            }
-            Err(e) => {
-                on_event(MediaEvent::AudioError(e));
-                None
-            }
-        };
+        let started = Instant::now();
+        let mut opening = Some(opening);
+        let mut pipeline: Option<audio::Pipeline> = None;
+        let (mut first_in, mut first_out) = (false, false);
         let mut speaking = false;
         let mut receive = self.video.clone().map(video::Receive::new);
         let mut talking = speakers::Speakers::default();
@@ -372,6 +370,16 @@ impl Media {
         let mut camera_rtp = share::RtpClock::new(rand::random(), rand::random(), Instant::now());
         while !stop.load(Ordering::Relaxed) {
             stats.wakeups += 1;
+            if let Some(o) = opening.take_if(|o| o.is_ready()) {
+                match o.finish() {
+                    Ok((p, errors)) => {
+                        errors.into_iter().for_each(|e| on_event(MediaEvent::AudioError(e)));
+                        pipeline = Some(p);
+                    }
+                    Err(e) => on_event(MediaEvent::AudioError(e)),
+                }
+                log::info!(target: "join", "media: +{} ms audio devices ready", started.elapsed().as_millis());
+            }
             let timeout = loop {
                 match self.rtc.poll_output() {
                     Ok(Output::Timeout(t)) => break t,
@@ -382,8 +390,12 @@ impl Media {
                         }
                     }
                     Ok(Output::Event(e)) => match e {
-                        Event::IceConnectionStateChange(s) => on_event(MediaEvent::Ice(format!("{s:?}"))),
+                        Event::IceConnectionStateChange(s) => {
+                            log::info!(target: "join", "media: +{} ms ICE {s:?}", started.elapsed().as_millis());
+                            on_event(MediaEvent::Ice(format!("{s:?}")))
+                        }
                         Event::Connected => {
+                            log::info!(target: "join", "media: +{} ms DTLS connected", started.elapsed().as_millis());
                             connected = true;
                             next_frame = Instant::now();
                             let dtls = self.rtc.direct_api().dtls_protocol_version().map(|v| format!("{v:?}")).unwrap_or_default();
@@ -645,13 +657,17 @@ impl Media {
                         }
                         packet
                     }
-                    None => Some(OPUS_SILENCE.to_vec()),
+                    // No devices (yet): silence, nothing while muted.
+                    None => (!controls.muted.load(Ordering::Relaxed)).then(|| OPUS_SILENCE.to_vec()),
                 };
                 if let Some(packet) = packet {
                     let (seq, ts, marker) = audio_rtp.send();
                     if let Some(tx) = self.rtc.direct_api().stream_tx(&Ssrc::from(self.audio_ssrc)) {
                             tx.write_rtp(RtpWrite::new(OPUS_PT.into(), seq.into(), ts, now, packet).marker(marker));
                         stats.audio_out += 1;
+                        if !std::mem::replace(&mut first_out, true) {
+                            log::info!(target: "join", "media: +{} ms first RTP out", started.elapsed().as_millis());
+                        }
                     }
                 }
                 audio_rtp.tick();
@@ -669,7 +685,11 @@ impl Media {
                     stats.udp_in += 1;
                     stats.udp_in_bytes += n as u64;
                     // RTP, not RTCP (PT 64–95 with the marker bit) nor STUN/DTLS.
-                    if n >= 12 && buf[0] >> 6 == 2 && !(64..96).contains(&(buf[1] & 0x7F)) && log::log_enabled!(log::Level::Debug) {
+                    let rtp = n >= 12 && buf[0] >> 6 == 2 && !(64..96).contains(&(buf[1] & 0x7F));
+                    if rtp && !std::mem::replace(&mut first_in, true) {
+                        log::info!(target: "join", "media: +{} ms first RTP in", started.elapsed().as_millis());
+                    }
+                    if rtp && log::log_enabled!(log::Level::Debug) {
                         *seen.entry((u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]), buf[1] & 0x7F)).or_default() += 1;
                     }
                     let Ok(contents) = buf[..n].try_into() else { continue };
@@ -882,6 +902,30 @@ pub struct Running {
     thread: Option<JoinHandle<Stats>>,
 }
 
+/// Turns the camera on from any thread ([`Running::camera_start`]).
+pub struct CameraStart {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    camera_ok: bool,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    wake: share::Waker,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    camera: Sender<CameraCmd>,
+}
+
+impl CameraStart {
+    #[cfg(target_os = "macos")]
+    pub fn run(self, source: &webcam::Source, preview: camera::PreviewSlot) -> Result<(), String> {
+        if !self.camera_ok {
+            return Err("the media processor did not accept H.264 on the camera line".into());
+        }
+        let controls = Arc::new(camera::Controls::default());
+        let (tx, frames) = std::sync::mpsc::channel();
+        let capture = webcam::Capture::start(source, controls.clone(), share::FrameTx::new(tx, self.wake), preview)?;
+        let cam = Camera { capture, frames, controls, adapter: camera::Adapter::default() };
+        self.camera.send(CameraCmd::Start(Box::new(cam))).map_err(|_| "media stopped".to_string())
+    }
+}
+
 impl Running {
     /// Starts capturing and sending `source` on mid 11 within the `quality` caps and returns
     /// the encoded size. The signaling (`Call::start_sharing`) follows once this succeeds.
@@ -913,14 +957,12 @@ impl Running {
     /// in `preview`. The signaling (`Call::start_camera`) follows once this succeeds.
     #[cfg(target_os = "macos")]
     pub fn start_camera(&self, source: &webcam::Source, preview: camera::PreviewSlot) -> Result<(), String> {
-        if !self.camera_ok {
-            return Err("the media processor did not accept H.264 on the camera line".into());
-        }
-        let controls = Arc::new(camera::Controls::default());
-        let (tx, frames) = std::sync::mpsc::channel();
-        let capture = webcam::Capture::start(source, controls.clone(), share::FrameTx::new(tx, self.wake.clone()), preview)?;
-        let cam = Camera { capture, frames, controls, adapter: camera::Adapter::default() };
-        self.camera.send(CameraCmd::Start(Box::new(cam))).map_err(|_| "media stopped".to_string())
+        self.camera_start().run(source, preview)
+    }
+
+    /// [`Self::start_camera`] for another thread: opening the device takes about a second.
+    pub fn camera_start(&self) -> CameraStart {
+        CameraStart { camera_ok: self.camera_ok, wake: self.wake.clone(), camera: self.camera.clone() }
     }
 
     /// Turns the camera off: the media thread drops the capture, which stops the device.

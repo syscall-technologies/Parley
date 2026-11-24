@@ -124,6 +124,117 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-24: Join takes one click; the first pre-join opens at once (joinspeed 2)
+**Why:** Boss, testing 1a1e04f: later joins are fast, but the first join after launch is slow, and the header Join needs 1–4 clicks before the pre-join screen opens.
+
+**Lost clicks (cause):** the join guard (`call::join_activation`) took a mouse click only while gpui reported the pointer over the button. While a button is held, gpui's hover listener reports **every mouse move as "not hovered"** (`has_mouse_down` in `Interactivity`), so a 1 px move between press and release, which is common on a trackpad or mouse, cleared `join_hovered`, and the release was refused (`Join ignored`). **Fix:** the guard reads the hover state **at mouse down** (`join_armed`, meeting chat and calendar Join). A real press comes after the pointer moved onto the button. gpui's accessibility press is a down/up with no move first, so it is still refused. Test `join_click_with_a_jitter_is_taken` (press, 1 px move, release: gpui says not hovered, and the click is taken); `join_click_survives_a_rerender` still refuses the accessibility-style press.
+
+**Cold first join (cause):** the pre-join screen lists cameras (AVFoundation) and audio devices (CoreAudio) on the UI thread when it opens. A process's first listing loads the device plug-ins and took **1020 ms** for cameras (cold launch, Boss's devices: C920, Wave Link virtual devices, JDS DAC, Teams Audio). The window froze right after the Join click, which also looks like a lost click. The call path itself was not cold: the cold-launch join was in the call at 1.64 s (1.24–1.70 s warm, next entry). **Fix:** `prejoin::warm_up_devices` lists them once on a background thread at launch (613–675 ms, off the UI), so the first pre-join only reads warm lists.
+
+**Before / after** (debug, private instance, dev meeting only, ms):
+
+| | before (cold launch) | after (cold launch, 2 runs) |
+|---|---|---|
+| pre-join open on the UI thread: cameras listed | 1020 | 0 / 0 |
+| … audio devices listed | 1035 | 14 / 12 |
+| … mic meter open (screen shown) | **1134** | **106 / 93** |
+| Join now → in the call | 1637 | 1369 |
+| Join now → first roster | 1864 | 1621 |
+
+Live click check: `PARLEY_DEBUG_CLICKS="wait:12;move:1170,78;drag:1170,78,1171,78"` (press, 1 px move, release) on the dev meeting chat's Join logged `join requested by meeting chat Join, mouse click`, and pre-join opened 93 ms later. The old code refuses that exact sequence (unit test). Logs are in `target/tmp/joinspeed/cold*.log` and `click1.log`.
+
+**Not verified:**
+- A first join with real audio devices, since the runs use silence. The probe's cold open of Boss's devices was 1.5 s; since the earlier fix it overlaps the 1.1–1.4 s of signalling.
+- The release build.
+- The calendar Join (same change, the dev meeting isn't a calendar event).
+- Pre-join Cancel unregistering: the click run was killed with pre-join open, so its calling registration expires on its TTL.
+- Whether gpui's accessibility press, which moves gpui's pointer to the centre, could arm a second press after a frame. That gap is unchanged from before.
+
+## 2026-11-24: call polish: speaking mic, pre-join preview, Stop sharing, join and leave sounds (branch 0xSeb/callpolish)
+- **Speaking mic** (Boss: the toolbar Mic button, not the tile label): unmuted, the Mic button's glyph fills from the bottom in the speaking blue with our voice, in 4 steps (`bar::mic_step`: -40 dBFS lights the first, -10 dBFS fills it), on top of the tile's blue speaking border. `bar::MicLevel` is a view of its own: it reads `Controls::mic_level` at 20 Hz and redraws only when the step changes (nothing while quiet or muted; muted shows mic-off as before).
+- **Pre-join preview:** it was a fixed 270 pt high box in a column stretched to the window's height, so flex shrank it into a strip in a normal window (the picture cropped). Now the column keeps its content height (`items_start`, the page scrolls) and the preview is 16:9 (`prejoin::preview_size`): the column's width, smaller in a short window so the camera and mic toggles stay in view, never under 192 × 108.
+- **Stop sharing:** the toolbar button kept the 58 pt button width, so "Stop sharing" wrapped onto two lines and overflowed the bar. It is now as tall as its neighbours and as wide as its label on one line (red, icon over label).
+- **Join and leave sounds:** our own synthesized chime (`audio::call_chime`): three soft bell-like notes of a C major triad, 90 ms apart, rising when we get connected, falling when a call we were in ends (our Leave or the call ending); about 0.5 s, peaking near the mute cue's level. `audio::play_cue` plays it on its own cpal stream (portable) on the selected speaker at the speaker volume, so the leave chime outlives the call's devices. The Settings toggle "Play sound when muting" is now **Call sounds** (same `mute_sound` setting) and covers both. Automated runs (`PARLEY_DEBUG_CALL_AUDIO`) play no chime.
+- **Verified live** (dev meeting only, 7 runs of about 70 s, each left by itself; shots in `target/tmp/callpolish/`): join and leave chimes logged on the JDS Labs speaker at volume 100 (`cue: 23040 samples`; heard only by whoever sat at the Mac); toolbar Mic filling with the test tone (`mic-toolbar-*`); Stop sharing while sharing the synthetic test window, dark and light (`stop-sharing-*`); pre-join at 900×600 dark and 1600×1100 light with the synthetic camera (`prejoin-*`). The call stage and bar are dark in both themes.
+- **Not verified live:** the Mic fill following a real voice (only the steady test tone; the step mapping is unit-tested), the pre-join with the real camera, a window shorter than 600 pt (unit-tested). Screenshots of covered windows go stale (macOS stops drawing them): a 1900×1150 window kept enough of it visible.
+
+## 2026-11-24: faster meeting join (joinspeed)
+- **Measured** (debug build, private instance, dev meeting only, `PARLEY_DEBUG_OPEN=prejoin:dev:join`: camera on, mic off, Join now after 8 s, left after 60 s; `PARLEY_DEBUG_CALL_AUDIO=silence`). New timing log, off unless asked for: `RUST_LOG=join=info` logs ms since Join now for each step (calling Trouter, offer, epconv, conversationController join, `call/acceptance`, media start, audio devices ready, ICE, DTLS, first RTP, post-join endpoint state, camera, every rosterUpdate) and how long the call screen took to open. Logs are in `target/tmp/joinspeed/`.
+- **Where the time went before**, ms after Join now:
+
+  | step | run 1 | run 2 | run 3 |
+  |---|---|---|---|
+  | calling Trouter connected and registered | 433 | 510 | 321 |
+  | epconv answered | 786 | 1019 | 1231 |
+  | conversationController join answered | 1074 | 1249 | 1387 |
+  | `call/acceptance` (MP answer) | 1748 | 1594 | 1742 |
+  | ICE + DTLS connected, **call screen in the call** | **2000** | **1958** | **2028** |
+  | first rosterUpdate (people on the stage) | 4054 | 3771 | 4088 |
+
+- **Causes:**
+  1. The audio devices were opened on the media thread before ICE started. The silence runs above don't show this. Opening the devices without a call (`probe audio-bench`) took 0.5–1.5 s with your devices (Wave Link Teams mic, JDS DAC, noise suppression), 1.1 s for the defaults and **3.5–3.8 s with echo cancellation (Voice Processing IO)**. All of that came on top of the 2 s.
+  2. Opening the camera (about 0.8 s, AVFoundation) ran inside the call loop, so the first rosterUpdate waited behind it every time.
+  3. The calling Trouter connected only after the click (0.3–0.9 s).
+- **Fixes (no protocol change, same requests in the same order):**
+  1. `teams_media::audio::Opening` opens the devices on their own thread from Join on, beside the signalling. The media thread starts ICE and DTLS at once and takes the pipeline when it is ready (silence until then, nothing while muted). Device and processing changes made before then go through the shared `Controls`.
+  2. `Running::camera_start` opens the camera on a blocking thread, and its result is its own branch of the call loop. Turning the camera off while it opens waits for the open, then stops it.
+  3. `Backend::prepare_call` connects the calling Trouter when the pre-join screen opens. Join takes it, and Cancel unregisters it. The call uses the newest connection if it reconnected meanwhile (`connected_surl`, unit-tested).
+- **After** (same setup, 3 runs):
+
+  | step | run 1 | run 2 | run 3 |
+  |---|---|---|---|
+  | calling Trouter (prepared on the pre-join screen) | 1 | 1 | 1 |
+  | epconv answered | 428 | 643 | 283 |
+  | conversationController join answered | 736 | 864 | 583 |
+  | `call/acceptance` (MP answer) | 1132 | 1382 | 1088 |
+  | ICE + DTLS connected, **call screen in the call** | **1393** | **1699** | **1241** |
+  | first rosterUpdate | 1655 | 1875 | 1460 |
+  | camera on (server told) | 2687 | 2754 | 2345 |
+
+  In the call: **2.0 s → 1.2–1.7 s**. People on the stage: **3.8–4.1 s → 1.5–1.9 s**. With real devices the saving is bigger, because the 0.5–3.8 s device open now overlaps the 1.1–1.4 s of signalling instead of adding to it. What is left is server time (epconv, join, MP answer: about 1.1–1.4 s) plus ICE and DTLS (0.15–0.3 s).
+- **Not verified:**
+  - A join with real audio devices. The live runs used silence, as the brief requires, and the device times come from `probe audio-bench` without a call.
+  - Your 10 s, which I never reproduced: the before runs took 2 s with silence. The gap is probably device open plus camera plus a release/debug difference, but no join was measured on your instance.
+  - Join with the call window popped out: one run, 240 ms to open the window (debug), 2.4 s in the call.
+  - Pre-join Cancel unregistering the prepared Trouter (code path only, not run live).
+- Launches: 9 private instances in all. Presence answered "Endpoint limit exceeded" on the 7th, and the join still worked.
+
+## 2026-11-24: in-call audio: speaker volume, live mic meter, mute sounds, device switching checked
+- **Mic menu** (`app/src/call/bar.rs`): a speaker volume slider under the Speaker list (0–100 %, live while dragging, saved on release as `Settings::speaker_volume`) and the pre-join screen's 12-bar level meter under the Microphone list (`prejoin::meter`, now shared; 20 Hz while the menu is open, also while muted, so you can check the mic before unmuting). The menu scrolls when it is taller than the window (the Echo cancellation switch was cut off before on a 840 pt window).
+- **Audio side** (`teams-media/src/audio.rs`, portable cpal path, no platform API): `Controls` gained `volume` (gain = (v/100)², applied to what we play before resampling), `mic_level` (newest 20 ms RMS) and `mute_cue`. The app now creates the call's `Controls` and keeps them in `CallHandle::audio` (`Media::start` takes them), so the UI reads the level and sets the volume without a command round trip.
+- **Mute/unmute sound** (Boss, added 2026-11-24): our own synthesized cue, two soft 70 ms notes at about -26 dBFS, falling (660 → 440 Hz) on mute, rising on unmute. The pipeline queues it when the mute state changes (toolbar, shortcut and the main window's call bar all go through `Controls::muted`), not on joining muted, and mixes it only into playout, after the encoder's side, so it never reaches the call. Settings → Devices: "Play sound when muting" (on by default).
+- **Verified live** (debug build, private instance, dev meeting, call in the main window via `PARLEY_DEBUG_CALL_WINDOW=off`, scripted with `PARLEY_DEBUG_CLICKS`, 7 runs of 30–75 s, each left the call): mic switched System default → RØDE NT-USB+ → Elgato Wave Link Chat Mix → System default and speaker → MacBook Pro Speakers → JDS Labs Atom DAC → System default, each reopened at once (`audio: devices …` log, no device errors) and `audio_out` kept rising at 50 packets/s throughout; the RØDE and the default mic gave a non-zero `mic_peak` after the switch. The choices were saved (settings row read back). Mute and unmute cues logged `6720 samples to the speaker (open)` on the JDS DAC; `mic_peak` stayed 0 while muted. Volume slider changes were saved (38 %, 51 %). Meter: the test tone (muted, nothing sent) lights 7 of 12 bars. Screenshots: `target/tmp/callaudio/menu-dark-30.png`, `menu-light-30.png` (full menu with meter), `final-dark-21.png`, `final-light-18.png`.
+- **Found while checking:** the MacBook Pro Microphone gave only zeros after the switch: the lid is closed (clamshell), so macOS feeds silence; not a Parley bug. Elgato Wave Link Chat Mix also read 0 (a virtual mix with nothing routed). No device-switch bug found.
+- **Not verified:** that the volume changes what you hear (nobody else talked in the dev meeting, so no received audio; the scaling has unit tests); the cue by ear; a scripted drag of the thumb upwards (synthetic drag events did not move it a second time; clicks on the track and the first drag worked); the call window (pop-out) path, which uses the same `CallView`. Boss's saved mic/speaker/volume were restored after the runs. Two runs sent 2–5 s of the -20 dBFS test tone into the dev meeting before the scripted mute; one run sent about 40 s of the real mic (device switching needs it).
+- Tests: volume gain, cue shape (falling/rising, level, fades), cue only on a change and never encoded, mic level while muted. `cargo test --workspace` and `cargo build -p parley` pass with no new warnings.
+
+## 2026-11-24: camera effects: mirror, brightness, soft focus, background blur and pictures (Camera menu, pre-join)
+- **What:** Teams' Camera menu settings. *Mirror my video* (self view only, on by default), *Adjust brightness*, *Soft focus* (+ strength slider), *Background*: None / Blur / three bundled pictures / *Choose a picture…*. Saved in Settings (`camera_effects`), applied live in the call's Camera menu and on the pre-join screen. Others see the effects (they are applied before the encoder); the mirror stays ours.
+- **How:** `teams_media::effects`, portable Rust on the captured NV12 planes, run on the capture queue; zero cost when off (no copy). Person mask from MediaPipe's selfie segmenter (Apache-2.0, 250 KB) run by our own ~250-line runtime `teams_media::segment` (5.2 ms per mask). tract was tried first and added 14 MB to the binary; ours adds 1.6 MB in all. Details, choice and numbers: docs/calling.md §27.
+- **Measured** (release, dev meeting, synthetic 720p30 camera, probe viewer): CPU off 12.9 % (main 12.6 %), brightness 15.0 %, soft focus 24.2 %, blur 37.8 %, picture 35.7 %; footprint 97 → 116–120 MB with a background.
+- **Verified live** (dev meeting, runs < 2 min, probe `--watch`): what the probe received for each effect (`target/tmp/callvideo/shots/`); brightness on the real (dark) camera lifts the picture's mean luma from 3.8 to 21.6.
+- **Not verified:** segmentation quality on a real person (night, empty room), screenshots of the menu and self view (screen locked), the picture open panel by click. Linux/Windows: portable, but no capture there yet.
+- `PARLEY_DEBUG_CAMERA_FX=brightness,soft:60,blur|image:dusk|image:<path>,nomirror` (not saved).
+
+## 2026-11-24: message links look like Teams' ("Sender: preview…")
+
+Boss's reference (official Teams, 2026-11-24): Copy link shows a "Copied to clipboard" toast and puts the URL as text plus `<meta charset='utf-8'><div itemprop="teams-copy-link"><a href="URL">Sender: text</a></div>` as HTML on the pasteboard; pasting shows the "Sender: text" link in the composer, and the sent message is `<p><a href="URL" rel="noreferrer noopener" title="URL" target="_blank">Sender: text</a></p>` with nothing else in `properties` (Boss's 11:28 self-chat message, read from the cache).
+- **Copy link** now writes both (NSPasteboard, `platform::copy_rich`) and shows the toast (copy icon, top right of the messages).
+- **Paste:** a Teams message link (ours or Teams') goes into the composer as its "Sender: text", taken from the pasted HTML's anchor, else from the cached message; it's kept with the draft like a mention, and the send turns it into Teams' anchor. Only links pasted into the draft get the label on send (security review: a typed URL must not carry a preview of a cached, maybe private, message the sender never saw); an unresolvable one stays a plain URL.
+- **Label rule** (`links::message_label`, matched against 40-odd real Teams anchors in the cache): "Sender: text" cut at 82 characters plus "...", the post's subject instead of its text when it has one, "<Sender> message" for a card, then " | Channel" for a channel link. Older Teams variants (" | Team > Channel | Microsoft Teams", uncut texts) aren't reproduced.
+- **Composer token** (Boss, after testing 1a1e04f): a pasted link is now one atomic inline token (gpui-component `InlineToken`) holding the URL and showing "Sender: text" in the message link colour, underlined; Backspace/Delete removes it whole and you can't type inside it. Editing a sent message brings its message links back as tokens (`EditParts.links`) and the edit re-sends Teams' anchor; a failed send that restores the draft keeps them. Not verified on screen (a Keychain prompt held the test build at sign-in; Boss checks the merged build). A link pasted while editing a message is still sent as a plain URL.
+- **Received:** bare message-link anchors (e.g. Parley's earlier sends) show the same label when the message is cached; Teams' own already carry it. Clicks still open the message in-app.
+- Verified: unit tests (clipboard HTML byte-for-byte as Teams', anchor parsing, labels, the HTML rewrite); a dry run copied in-app (pasteboard read back: Teams' HTML and URL) and pasted (dry-run HTML = Teams'); live in the dev meeting chat (1 message): the Teams clipboard pasted and sent, the stored HTML identical to Teams' 11:28 sample; a bare cached URL pasted gives the same HTML (dry run); the screenshot shows both the old plain-URL message and the new one as "Sebastien Marchal: Parley Copy link test (msglink worker)". Not captured: the toast and the composer text on screen (the test window opened behind a full-screen app and wasn't redrawn). Not done: editing a message keeps the label as plain text (the link is lost on edit); the composer shows the label as plain text, not link-styled.
+
+## 2026-11-24: "Copy link" on a message
+
+- The message menu (right-click, and "…" on the hover bar) has **Copy link** after Forward, in chats and channels; it puts the link on the clipboard and shows "Link copied". Arrow keys and Enter reach it like the other items.
+- The link is the shape official Teams copies (checked against the links in Boss's cache), built by `links::message` (unit-tested):
+  - Chat: `https://teams.microsoft.com/l/message/19:…@thread.v2/1795515589485?context=%7B%22contextType%22%3A%22chat%22%7D`
+  - Channel: `https://teams.microsoft.com/l/message/19:…@thread.tacv2/{id}?tenantId=…&groupId=…&parentMessageId={post id}&teamName=CI%2FCD%20Infrastructure&channelName=ADNOC%20Private%20Cloud&createdTime={id}` (`parentMessageId` is the post, the message itself for a post; names encoded like `encodeURIComponent`).
+- Pasting: the composer takes it as plain text and sends it autolinked (`<a href=URL>URL</a>`), which Parley opens in-app at the message (existing `links::target`). Official Teams sends the same URL but writes "Sender: message preview…" as the anchor text (seen in the cache: `properties.links` and `cards` stay empty, so the "pretty" text is only the anchor text the sending client chose). Parley doesn't build that text yet; it would need the linked message's sender and text at paste time.
+- Verified live in the dev meeting chat (2 messages: a test message, then its copied link pasted and sent): menu copy, ⌘V into the composer, the sent HTML, and opening the link jumps to and highlights the message. Channel links: format checked by unit test against real Teams links and the menu checked dry in a channel; not copied from a channel in-app. Not checked: the link opening in official Teams.
+
 ## 2026-11-23: two Metal drawables per window; the viewer takes Esc after a click and blocks clicks
 - **Drawables (own commit, easy to revert):** gpui sets `maximumDrawableCount` to 3 and doesn't expose it, so `platform::double_buffer` sets 2 on the window's `CAMetalLayer` via objc after the main and call windows open. `PARLEY_DEBUG_DRAWABLES=3` restores gpui's three for A/B checks, and `PARLEY_DEBUG_WINDOW=<w>x<h>` opens the main window at a given size.
 - **Measured:** optimized build with debug assertions (`CARGO_TARGET_DIR=target/memfix-opt CARGO_PROFILE_DEV_OPT_LEVEL=3`; reads the keychain without a prompt). Window 2560×1410 pt on the 144 Hz 5K display. The long group chat was open, Animations on, with 30 scroll steps. A temporary probe redrew the chat every frame and logged frame intervals per 600 frames; it is not committed.

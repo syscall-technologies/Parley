@@ -161,6 +161,8 @@ struct Displays(
     HashMap<String, (Option<String>, String, Display, Vec<ImagePreview>, Arc<[Card]>)>,
     Vec<(String, String)>,
     HashMap<String, String>,
+    /// Bare message links (e.g. sent by Parley) show Teams' "Sender: preview..." text.
+    Option<Arc<Backend>>,
 );
 
 impl Displays {
@@ -181,7 +183,10 @@ impl Displays {
             return (display.clone(), images.clone(), cards.clone());
         }
         let names = &self.1;
-        let display = richtext::display(m, &|mri| names.iter().find(|(m, _)| m == mri).map(|(_, n)| n.clone()));
+        let display = match richtext::display(m, &|mri| names.iter().find(|(m, _)| m == mri).map(|(_, n)| n.clone())) {
+            Display::Html(html) if html.contains("/l/message/") => Display::Html(richtext::pretty_message_links(&html, &|u| self.3.as_ref()?.link_label(u))),
+            display => display,
+        };
         let images: Vec<_> = richtext::attachments(m).into_iter().filter_map(|a| a.image).collect();
         let cards: Arc<[Card]> = cards::cards(m).into();
         self.0.insert(m.id.clone(), (m.version.clone(), m.content.clone(), display.clone(), images.clone(), cards.clone()));
@@ -218,6 +223,8 @@ pub struct ConversationView {
     /// The channel's team id (tags and translation), and the group mentions offered.
     team: Option<String>,
     groups: Vec<chat::Mention>,
+    /// Channels: the names a message's "Copy link" carries.
+    channel_names: Option<crate::links::ChannelNames>,
     /// Channels: the Posts/Files tabs and the info button, drawn by the shell.
     header_extra: Option<Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>>,
     /// Shown instead of the messages and the compose box (a channel's Files tab).
@@ -229,6 +236,9 @@ pub struct ConversationView {
     /// The pointer is over that Join (gpui's hover state, for `call::join_activation`). Kept here
     /// because gpui only reports hover changes: state made in `render` would reset on every frame.
     join_hovered: bool,
+    /// `join_hovered` when the button went down: a 1 px move while it is held reports "not
+    /// hovered" in gpui, which dropped real clicks (Boss needed 1–4 clicks).
+    join_armed: bool,
     last_read: Option<String>,
     /// Our window is in front (read receipts wait until it is).
     window_active: bool,
@@ -266,6 +276,8 @@ pub struct ConversationView {
     viewer_focus: FocusHandle,
     /// Short status line, e.g. where an image was saved.
     notice: Option<SharedString>,
+    /// "Copied to clipboard", over the messages' top right like Teams' toast.
+    toast: Option<SharedString>,
     /// Inline image under the mouse, and the one whose "…" menu is open (thumbnail URLs):
     /// either shows its Share / "…" overlay.
     image_hover: Option<String>,
@@ -322,7 +334,7 @@ impl ConversationView {
             members: members.clone(),
             messages: Vec::new(),
             rows: Vec::new(),
-            displays: Displays(HashMap::new(), members, HashMap::new()),
+            displays: Displays(HashMap::new(), members, HashMap::new(), Some(backend.clone())),
             list,
             limit: VISIBLE_MESSAGES,
             loading_older: false,
@@ -335,11 +347,13 @@ impl ConversationView {
             join: None,
             team: None,
             groups: Vec::new(),
+            channel_names: None,
             header_extra: None,
             body: None,
             manage: None,
             headerless: false,
             join_hovered: false,
+            join_armed: false,
             last_read: None,
             window_active,
             profile_card: None,
@@ -361,6 +375,7 @@ impl ConversationView {
             viewer: None,
             viewer_focus: cx.focus_handle(),
             notice: None,
+            toast: None,
             image_hover: None,
             image_menu: None,
             reacting: None,
@@ -539,6 +554,10 @@ impl ConversationView {
 
     pub fn set_groups(&mut self, groups: Vec<chat::Mention>, team: Option<String>) {
         (self.groups, self.team) = (groups, team);
+    }
+
+    pub fn set_channel_names(&mut self, names: Option<crate::links::ChannelNames>) {
+        self.channel_names = names;
     }
 
     /// Shows a message translated (Teams' Translate), or its original again.
@@ -1255,8 +1274,10 @@ impl ConversationView {
         };
         // The hover bar stays up while its picker or menu is open (the pointer is over those).
         let bar_open = self.emoji_picker.as_ref().is_some_and(|(m, _)| *m == message.id) || self.bar_menu.as_ref() == Some(&message.id);
+        let root = message.thread_root().unwrap_or(&message.id);
+        let link = crate::links::message(&self.conv, &message.id, root, self.channel_names.as_ref(), &self.backend.tenant);
         let toolbar = (can_act && (self.hovered == Some(ix) || bar_open))
-            .then(|| self.render_toolbar(id.clone(), message_menu(view.clone(), id.clone(), plain.clone(), state), cx).into_any_element());
+            .then(|| self.render_toolbar(id.clone(), message_menu(view.clone(), id.clone(), plain.clone(), link.clone(), state), cx).into_any_element());
         let palette = theme::palette(cx);
         let theme = cx.theme();
         let card = row.card;
@@ -1447,7 +1468,7 @@ impl ConversationView {
         let bubble = if !can_act {
             bubble.into_any_element()
         } else {
-            bubble.context_menu(message_menu(view.clone(), id.clone(), plain, state)).into_any_element()
+            bubble.context_menu(message_menu(view.clone(), id.clone(), plain, link, state)).into_any_element()
         };
 
         let reactions = (!row.reactions.is_empty()).then(|| {
@@ -1900,6 +1921,30 @@ impl ConversationView {
         .detach();
     }
 
+    /// Teams' "Copy link": the URL as text and a "Sender: preview" anchor as HTML (pasted in
+    /// Teams or Parley it shows as that text), then a toast.
+    fn copy_link(&mut self, id: &str, link: String, cx: &mut Context<Self>) {
+        let channel = self.channel_names.as_ref().map(|c| c.channel.as_str());
+        let label = self.message(id).and_then(|m| crate::links::message_label(m, channel));
+        let rich = label.is_some_and(|l| crate::platform::copy_rich(&link, &crate::links::clipboard_html(&link, &l)));
+        if !rich {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
+        }
+        let toast: SharedString = "Copied to clipboard".into();
+        self.toast = Some(toast.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_TIMEOUT).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.toast.as_ref() == Some(&toast) {
+                    view.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn set_notice(&mut self, notice: SharedString, cx: &mut Context<Self>) {
         self.notice = Some(notice.clone());
         cx.notify();
@@ -2236,6 +2281,7 @@ fn message_menu(
     view: WeakEntity<ConversationView>,
     id: SharedString,
     plain: String,
+    link: String,
     state: MenuState,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _window, _cx| {
@@ -2259,7 +2305,15 @@ fn message_menu(
         menu = menu
             .separator()
             .item(item(if state.saved { "Unsave this message" } else { "Save this message" }, |v, m, _, cx| v.toggle_saved(m, cx)))
-            .item(item("Forward", |v, m, _, cx| v.forward(m, cx)));
+            .item(item("Forward", |v, m, _, cx| v.forward(m, cx)))
+            .item({
+                let (view, id, link) = (view.clone(), id.clone(), link.clone());
+                PopupMenuItem::new("Copy link").on_click(move |_, _, cx| {
+                    if let Some(v) = view.upgrade() {
+                        v.update(cx, |v, cx| v.copy_link(&id, link.clone(), cx));
+                    }
+                })
+            });
         if state.chat {
             menu = menu
                 .item(item(if state.pinned { "Unpin" } else { "Pin" }, |v, m, _, cx| v.toggle_pin(m, cx)))
@@ -2797,8 +2851,10 @@ impl Render for ConversationView {
                 let (button, browser) = match join {
                     MeetingJoin::InApp(meeting, url) => {
                         let title = self.title.clone();
-                        let button = button.on_hover(cx.listener(|view, h: &bool, _, _| view.join_hovered = *h)).on_click(cx.listener(
-                            move |view, event, _, cx| match crate::call::join_activation(event, view.join_hovered) {
+                        let button = button
+                            .on_hover(cx.listener(|view, h: &bool, _, _| view.join_hovered = *h))
+                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, _, _, _| view.join_armed = view.join_hovered))
+                            .on_click(cx.listener(move |view, event, _, cx| match crate::call::join_activation(event, view.join_armed) {
                                 Some(how) => cx.emit(JoinMeeting {
                                     meeting: meeting.clone(),
                                     title: title.clone(),
@@ -2830,6 +2886,26 @@ impl Render for ConversationView {
             .children(manage_buttons.map(|b| div().when(self.join.is_none(), |d| d.ml_auto()).child(b)));
         let error = self.error.clone().map(|e| div().px(theme::PANE_KEYLINE).py(SPACE_1).text_xs().text_color(theme.danger).child(e));
         let notice = self.notice.clone().map(|n| div().px(theme::PANE_KEYLINE).py(SPACE_1).text_xs().text_color(theme.muted_foreground).child(n));
+        let toast = self.toast.clone().map(|t| {
+            div()
+                .absolute()
+                .top(SPACE_4)
+                .right(SPACE_6)
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .px(SPACE_4)
+                .py(SPACE_2)
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.popover)
+                .shadow_md()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(Icon::new(Lucide::Copy).size_4())
+                .child(t)
+        });
         let seeking = self.jump.as_ref().filter(|j| j.pages > 0).map(|_| {
             div().px(theme::PANE_KEYLINE).py(SPACE_1).text_xs().text_color(theme.muted_foreground).child("Finding the message in older history…")
         });
@@ -2884,7 +2960,8 @@ impl Render for ConversationView {
                             .flex()
                             .flex_col()
                             .child(list(self.list.clone(), cx.processor(Self::render_row)).flex_1().pb(SPACE_4))
-                            .children(jump_button),
+                            .children(jump_button)
+                            .children(toast),
                     )
                     .child(composer)
             })

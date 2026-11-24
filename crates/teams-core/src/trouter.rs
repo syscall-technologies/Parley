@@ -134,7 +134,10 @@ pub async fn run_as(session: Arc<Session>, epid: String, client: &Client, events
 }
 
 async fn connection(session: &Session, epid: &str, con_num: u32, client: &Client, events: &mpsc::UnboundedSender<Event>) -> Result<()> {
+    let t0 = Instant::now();
+    let ms = || t0.elapsed().as_millis();
     let skype = session.skype_token().await?;
+    log::info!(target: "join", "trouter {}: +{} ms skype token", client.ua, ms());
     let host = skype
         .gtms("calling_trouterUrl")
         .and_then(|u| url::Url::parse(u).ok())
@@ -157,6 +160,7 @@ async fn connection(session: &Session, epid: &str, con_num: u32, client: &Client
         .await
         .map_err(|_| Error::Other("trouter connect: timed out".into()))?
         .map_err(|e| Error::Other(format!("trouter connect: {e}")))?;
+    log::info!(target: "join", "trouter {}: +{} ms socket open", client.ua, ms());
     let (mut tx, mut rx) = ws.split();
     let opened = Instant::now();
     let mut last_frame = Instant::now();
@@ -185,13 +189,16 @@ async fn connection(session: &Session, epid: &str, con_num: u32, client: &Client
                         let auth = json!({"name": "user.authenticate", "args": [{"headers": {
                             "X-Ms-Test-User": "False", "Authorization": format!("Bearer {token}"), "X-MS-Migration": "True"}}]});
                         send(&mut tx, format!("5:::{auth}")).await?;
+                        log::info!(target: "join", "trouter {}: +{} ms authenticate sent", client.ua, ms());
                     }
                     Frame::Heartbeat => send(&mut tx, "2::".into()).await?,
                     Frame::Event { name, args } => match name.as_str() {
                         "trouter.connected" => {
                             surl = args.get(0).and_then(|a| a.get("surl")).and_then(Value::as_str)
                                 .ok_or(Error::Other("trouter.connected without surl".into()))?.to_string();
+                            log::info!(target: "join", "trouter {}: +{} ms trouter.connected", client.ua, ms());
                             register(session, &registrar, epid, &surl, client).await?;
+                            log::info!(target: "join", "trouter {}: +{} ms registered", client.ua, ms());
                             let _ = events.send(Event::Connected { surl: surl.clone() });
                         }
                         "trouter.message_loss" => {
