@@ -27,3 +27,5 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.sonora-aec3]
 opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3

@@ -32,6 +32,11 @@ pub mod speakers;
 pub mod video;
 #[cfg(target_os = "macos")]
 pub mod webcam;
+#[cfg(target_os = "linux")]
+#[path = "webcam_linux.rs"]
+pub mod webcam;
+#[cfg(not(target_os = "macos"))]
+pub mod encode_sw;
 #[cfg(target_os = "macos")]
 mod vpio;
 
@@ -862,16 +867,16 @@ fn send_h264(rtc: &mut Rtc, ssrc: u32, rtp: &mut share::RtpClock, frame: &share:
 }
 
 enum CameraCmd {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     Start(Box<Camera>),
     Stop,
     /// The MP's `controlVideoStreaming` for our camera.
     Request(Vec<camera::Layer>),
 }
 
-/// Our camera on the media thread: the capture (macOS), its encoded frames and the adapter.
+/// Our camera on the media thread: the capture, its encoded frames and the adapter.
 struct Camera {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     capture: webcam::Capture,
     frames: Receiver<share::Encoded>,
     controls: Arc<camera::Controls>,
@@ -881,7 +886,7 @@ struct Camera {
 impl Camera {
     #[allow(unused_variables)]
     fn capture_stats(&self, s: &mut camera::CameraStats) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let c = self.capture.stats();
             s.captured = c.complete.load(Ordering::Relaxed);
@@ -910,16 +915,16 @@ pub struct Running {
 
 /// Turns the camera on from any thread ([`Running::camera_start`]).
 pub struct CameraStart {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     camera_ok: bool,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     wake: share::Waker,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     camera: Sender<CameraCmd>,
 }
 
 impl CameraStart {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn run(self, source: &webcam::Source, preview: camera::PreviewSlot) -> Result<(), String> {
         if !self.camera_ok {
             return Err("the media processor did not accept H.264 on the camera line".into());
@@ -961,7 +966,7 @@ impl Running {
 
     /// Turns the camera on: captures `source` and sends it on mid 1, with the mirrored preview
     /// in `preview`. The signaling (`Call::start_camera`) follows once this succeeds.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn start_camera(&self, source: &webcam::Source, preview: camera::PreviewSlot) -> Result<(), String> {
         self.camera_start().run(source, preview)
     }

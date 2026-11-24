@@ -1988,15 +1988,12 @@ impl Shell {
                 let t = std::time::Instant::now();
                 let (inputs, outputs) = (teams_media::audio::input_devices(), teams_media::audio::output_devices());
                 log::info!("settings: audio devices listed in {:?}", t.elapsed());
-                #[cfg(target_os = "macos")]
                 let cameras = {
                     let t = std::time::Instant::now();
                     let cameras = teams_media::webcam::devices().into_iter().map(|d| DeviceInfo { id: d.id, name: d.name, is_default: false }).collect();
                     log::info!("settings: cameras listed in {:?}", t.elapsed());
                     cameras
                 };
-                #[cfg(not(target_os = "macos"))]
-                let cameras = Vec::new();
                 (inputs, outputs, cameras)
             });
             cx.spawn(async move |this, cx| {

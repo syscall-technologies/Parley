@@ -873,7 +873,7 @@ async fn in_call(
     // With real or test audio, stay unmuted (an ear test should not go silent for 4 s).
     let toggle_mute = audio == teams_media::audio::AudioConfig::default() && share.is_none() && camera == 0;
     let mut sharing = false;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mut camera_on = false;
     let (mut hand, mut hand_step) = (None::<String>, 0u32);
     use std::time::Duration;
@@ -1002,7 +1002,7 @@ async fn in_call(
                 }
                 // Camera from 3 s after acceptance until 12 s before the end, in `camera` on → off
                 // cycles, each followed by a 6 s pause. Always the synthetic pattern.
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 if let (true, Some(m)) = (camera > 0, running.as_ref()) {
                     let cycle = (secs.saturating_sub(15) / camera).max(8);
                     let pause = (after.saturating_sub(3) % cycle) + 6 >= cycle || after.saturating_sub(3) / cycle >= camera;

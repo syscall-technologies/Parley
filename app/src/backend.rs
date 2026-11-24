@@ -1401,7 +1401,6 @@ async fn call_loop(
                     }
                     let _ = updates.send(CallUpdate::Sharing(None));
                 }
-                #[cfg(target_os = "macos")]
                 Some(CallCmd::Camera(true)) if camera_start.is_none() => {
                     // The device opens on a blocking thread (about 1 s): pushes (the roster) keep flowing.
                     let source = teams_media::webcam::Source::pick(webcam.device.as_deref());
@@ -1415,12 +1414,7 @@ async fn call_loop(
                         }
                     }
                 }
-                #[cfg(target_os = "macos")]
                 Some(CallCmd::Camera(true)) => {}
-                #[cfg(not(target_os = "macos"))]
-                Some(CallCmd::Camera(true)) => {
-                    let _ = updates.send(CallUpdate::CameraError("no camera support on this platform yet".into()));
-                }
                 Some(CallCmd::Camera(false)) => {
                     // A camera still opening is let finish, so the stop comes after its start.
                     if let Some((_, opening)) = camera_start.take() {
