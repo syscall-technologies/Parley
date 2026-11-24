@@ -162,6 +162,8 @@ pub struct CallView {
     stage: Entity<VideoStage>,
     top: Entity<Part>,
     panel: Entity<Part>,
+    /// The Mic button's icon, filling with our voice (redrawn on its own).
+    mic_level: Entity<bar::MicLevel>,
     side: Side,
     hands: hands::State,
     chat: chat::MeetingChat,
@@ -243,7 +245,9 @@ impl CallView {
         let stage = cx.new(|cx| VideoStage::new(this.clone(), backend.clone(), handle.video.clone(), handle.preview().clone(), cx));
         let top = cx.new(|cx| Part::new(this.clone(), Self::render_top, cx));
         let panel = cx.new(|cx| Part::new(this, Self::render_panel, cx));
+        let mic_level = cx.new(|cx| bar::MicLevel::new(handle.audio.clone(), cx));
         Self {
+            mic_level,
             me: format!("8:orgid:{}", backend.me),
             backend,
             handle,

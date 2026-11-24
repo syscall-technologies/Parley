@@ -35,6 +35,68 @@ pub enum Menu {
     More,
 }
 
+/// Steps of the Mic button icon's fill.
+const MIC_STEPS: u8 = 4;
+
+/// The Mic button icon's fill step (0 = plain icon, 1..=`MIC_STEPS`) for a meter fill
+/// (`prejoin::meter_fill`): the talking level (-40 dBFS, fill 1/3) lights the first step,
+/// -10 dBFS (fill 5/6, a loud voice) fills it.
+pub fn mic_step(fill: f32) -> u8 {
+    const TALK: f32 = 1. / 3.;
+    const LOUD: f32 = 5. / 6.;
+    if fill < TALK {
+        return 0;
+    }
+    (((fill - TALK) / (LOUD - TALK) * MIC_STEPS as f32).floor() as u8 + 1).min(MIC_STEPS)
+}
+
+/// The unmuted Mic button's icon, filling from the bottom with our voice level like Teams'. A
+/// view of its own: at 20 Hz it reads the mic level and redraws only itself, only when the step
+/// changes (never while quiet or muted).
+pub struct MicLevel {
+    /// The level (a meter fill, falling back slowly) and the step shown.
+    level: f32,
+    step: u8,
+}
+
+impl MicLevel {
+    pub fn new(audio: std::sync::Arc<teams_media::audio::Controls>, cx: &mut Context<Self>) -> Self {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                let tick = |m: &mut Self, cx: &mut Context<Self>| {
+                    let muted = audio.muted.load(Ordering::Relaxed);
+                    m.level = if muted { 0. } else { crate::prejoin::meter_fill(audio.mic_level()).max(m.level - 0.05) };
+                    let step = mic_step(m.level);
+                    if step != m.step {
+                        m.step = step;
+                        cx.notify();
+                    }
+                };
+                if this.update(cx, tick).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self { level: 0., step: 0 }
+    }
+}
+
+impl Render for MicLevel {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        let fill = ICON * self.step as f32 / MIC_STEPS as f32;
+        let icon = || Icon::empty().path("icons/mic.svg").size(px(ICON));
+        div()
+            .relative()
+            .flex_none()
+            .size(px(ICON))
+            .child(icon())
+            // The same glyph in the speaking colour, clipped to its bottom `fill`.
+            .child(div().absolute().left_0().bottom_0().w(px(ICON)).h(px(fill)).overflow_hidden().child(div().absolute().left_0().bottom_0().child(icon().text_color(rgb(TALKING)))))
+    }
+}
+
 /// The saved devices and audio processing changed in a call menu: the shell saves them.
 pub struct CallSettings(pub Settings);
 
@@ -434,7 +496,12 @@ impl CallView {
     }
 
     fn mic_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        let button = Self::bar_button("call-mic", if self.muted { "icons/mic-off.svg" } else { "icons/mic.svg" }, "Mic", true).on_click(cx.listener(|view, _, _, cx| view.toggle_mute(cx)));
+        let button = if self.muted {
+            Self::bar_button("call-mic", "icons/mic-off.svg", "Mic", true)
+        } else {
+            Self::bar_item("call-mic", self.mic_level.clone(), "Mic", true).hover(|d| d.bg(gpui::white().opacity(0.12)))
+        };
+        let button = button.on_click(cx.listener(|view, _, _, cx| view.toggle_mute(cx)));
         self.split_button(button, "call-mic-menu", Menu::Mic, Self::mic_menu, cx)
     }
 
@@ -520,5 +587,22 @@ impl CallView {
                     .on_click(cx.listener(move |view, _, _, cx| view.show_side(side, cx))),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mic_icon_follows_the_voice() {
+        use crate::prejoin::meter_fill;
+        let step = |dbfs: f32| mic_step(meter_fill(10f32.powf(dbfs / 20.)));
+        assert_eq!([mic_step(0.), step(-60.), step(-45.)], [0, 0, 0], "silence and room noise: the plain icon");
+        assert_eq!(step(-39.), 1, "the talking level lights the first step");
+        assert!(step(-30.) < step(-20.) && step(-20.) < MIC_STEPS, "louder fills more: {} {}", step(-30.), step(-20.));
+        assert_eq!([step(-10.), step(0.), mic_step(2.)], [MIC_STEPS; 3], "loud is full, never past it");
+        let steps: Vec<u8> = (0..=100).map(|i| mic_step(i as f32 / 100.)).collect();
+        assert!(steps.windows(2).all(|w| w[0] <= w[1]), "rises with the level");
     }
 }
