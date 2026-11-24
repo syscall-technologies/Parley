@@ -1,6 +1,6 @@
 //! H.264 decode where there is no VideoToolbox (Linux): OpenH264 (Cisco, BSD-2), built from
 //! source by the `openh264` crate, in software. Frames come out as BGRA rows, what gpui's
-//! image element uploads. Same API as the macOS `decode` (docs/calling.md §31).
+//! image element uploads. Same API as the macOS `decode` (docs/calling.md §29).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

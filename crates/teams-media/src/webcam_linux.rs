@@ -48,6 +48,8 @@ impl Source {
 }
 
 const YUYV: [u8; 4] = *b"YUYV";
+/// The self view's width at most (it is a small tile; macOS shows its zero-copy full frame).
+const PREVIEW_MAX_WIDTH: usize = 640;
 const MJPG: [u8; 4] = *b"MJPG";
 
 /// Video capture nodes with a format we read (a webcam also has a metadata node).
@@ -114,18 +116,29 @@ pub struct CaptureStats {
     pub dropped: AtomicU64,
 }
 
-/// The capture thread's side: effects, preview and encoder.
+/// The capture thread's side: effects, the preview, and which frames go to the encoder.
 struct Pipeline {
     controls: Arc<Controls>,
-    out: share::FrameTx,
     stats: Arc<CaptureStats>,
     preview: PreviewSlot,
     preview_source: u64,
     effects: effects::Processor,
     processed: Nv12,
-    encoder: Option<Encoder>,
+    /// The encoder thread: one frame in flight at most (a 720p encode is ~25 ms of a laptop
+    /// core, about the capture's own decode and effects, so each gets a core).
+    jobs: std::sync::mpsc::SyncSender<Job>,
     last_encode: Option<Instant>,
-    logged: (u32, u32),
+}
+
+/// One frame for the encoder thread, with the size and rates to encode it at.
+struct Job {
+    frame: Nv12,
+    at: Instant,
+    size: (u32, u32),
+    bitrate: u32,
+    fps: u32,
+    max_fs: u32,
+    keyframe: bool,
 }
 
 impl Pipeline {
@@ -144,54 +157,77 @@ impl Pipeline {
         };
         // The UI takes each preview; until it has, converting a newer one is wasted.
         if self.preview.lock().unwrap().is_none() {
-            let bgra = frame.to_bgra(fx.mirror);
-            let p = Frame { width: frame.width as u32, height: frame.height as u32, bgra: Arc::new(bgra), source: self.preview_source };
+            // The self view is a small tile: a 640-wide copy is a quarter of the work and the upload.
+            let (bgra, w, h) = frame.to_bgra(fx.mirror, PREVIEW_MAX_WIDTH);
+            let p = Frame { width: w as u32, height: h as u32, bgra: Arc::new(bgra), source: self.preview_source };
             *self.preview.lock().unwrap() = Some(p);
         }
         let max_fs = self.controls.max_fs.load(Ordering::Relaxed);
         let rate = &self.controls.rate;
         let fps = rate.fps.load(Ordering::Relaxed).clamp(share::MIN_FPS, camera::MAX_FPS);
-        let keyframe = rate.keyframe.load(Ordering::Relaxed);
-        if max_fs == 0 || !camera::frame_due(self.last_encode.map(|t| at - t), fps, keyframe) {
+        if max_fs == 0 || !camera::frame_due(self.last_encode.map(|t| at - t), fps, rate.keyframe.load(Ordering::Relaxed)) {
             return;
         }
-        let size = camera::size_for(max_fs, frame.width as u32, frame.height as u32);
-        let bitrate = rate.bitrate.load(Ordering::Relaxed);
-        if self.encoder.as_ref().is_none_or(|e| e.size != size) {
-            // A new encoder starts with a keyframe.
-            match Encoder::new(size, bitrate, fps, crate::encode_sw::Content::Camera) {
-                Ok(e) => (self.encoder, self.logged) = (Some(e), (0, 0)),
-                Err(e) => {
-                    self.stats.encode_errors.fetch_add(1, Ordering::Relaxed);
-                    log::warn!("camera: {e}");
-                    return;
-                }
-            }
-        }
-        let encoder = self.encoder.as_mut().unwrap();
-        encoder.set_rate(bitrate, fps);
-        if (fps, bitrate) != self.logged && (fps != self.logged.0 || bitrate.abs_diff(self.logged.1) * 4 > self.logged.1) {
-            self.logged = (fps, bitrate);
-            log::info!("camera: encoding {}x{} H.264 Constrained Baseline (OpenH264) at {fps} fps, {} kbit/s (max-fs {max_fs})", size.0, size.1, bitrate / 1000);
-        }
-        let force = rate.keyframe.swap(false, Ordering::Relaxed);
-        self.last_encode = Some(at);
-        match encoder.encode(&frame.planes(), force) {
-            Ok(Some((data, key))) => {
-                self.stats.encoded.fetch_add(1, Ordering::Relaxed);
-                self.stats.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
-                self.stats.keyframes.fetch_add(key as u64, Ordering::Relaxed);
-                self.out.send(Encoded { data, keyframe: key, at });
-            }
-            Ok(None) => {
+        let job = Job {
+            frame: frame.clone(),
+            at,
+            size: camera::size_for(max_fs, frame.width as u32, frame.height as u32),
+            bitrate: rate.bitrate.load(Ordering::Relaxed),
+            fps,
+            max_fs,
+            keyframe: rate.keyframe.swap(false, Ordering::Relaxed),
+        };
+        let keyframe = job.keyframe;
+        match self.jobs.try_send(job) {
+            Ok(()) => self.last_encode = Some(at),
+            // The encoder is still on the last frame: this one is skipped (a keyframe is kept asked for).
+            Err(_) => {
                 self.stats.dropped.fetch_add(1, Ordering::Relaxed);
-                // A skipped forced keyframe is asked for again on the next frame.
-                if force {
+                if keyframe {
                     rate.keyframe.store(true, Ordering::Relaxed);
                 }
             }
+        }
+    }
+}
+
+/// The encoder thread: OpenH264 at the size and rates each frame comes with.
+fn run_encoder(jobs: std::sync::mpsc::Receiver<Job>, controls: Arc<Controls>, out: share::FrameTx, stats: Arc<CaptureStats>) {
+    let (mut encoder, mut logged): (Option<Encoder>, (u32, u32)) = (None, (0, 0));
+    while let Ok(Job { frame, at, size, bitrate, fps, max_fs, keyframe }) = jobs.recv() {
+        if encoder.as_ref().is_none_or(|e| e.size != size) {
+            // A new encoder starts with a keyframe.
+            match Encoder::new(size, bitrate, fps, crate::encode_sw::Content::Camera) {
+                Ok(e) => (encoder, logged) = (Some(e), (0, 0)),
+                Err(e) => {
+                    stats.encode_errors.fetch_add(1, Ordering::Relaxed);
+                    log::warn!("camera: {e}");
+                    continue;
+                }
+            }
+        }
+        let enc = encoder.as_mut().unwrap();
+        enc.set_rate(bitrate, fps);
+        if (fps, bitrate) != logged && (fps != logged.0 || bitrate.abs_diff(logged.1) * 4 > logged.1) {
+            logged = (fps, bitrate);
+            log::info!("camera: encoding {}x{} H.264 Constrained Baseline (OpenH264) at {fps} fps, {} kbit/s (max-fs {max_fs})", size.0, size.1, bitrate / 1000);
+        }
+        match enc.encode(&frame.planes(), keyframe) {
+            Ok(Some((data, key))) => {
+                stats.encoded.fetch_add(1, Ordering::Relaxed);
+                stats.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+                stats.keyframes.fetch_add(key as u64, Ordering::Relaxed);
+                out.send(Encoded { data, keyframe: key, at });
+            }
+            Ok(None) => {
+                stats.dropped.fetch_add(1, Ordering::Relaxed);
+                // A skipped forced keyframe is asked for again on the next frame.
+                if keyframe {
+                    controls.rate.keyframe.store(true, Ordering::Relaxed);
+                }
+            }
             Err(e) => {
-                self.stats.encode_errors.fetch_add(1, Ordering::Relaxed);
+                stats.encode_errors.fetch_add(1, Ordering::Relaxed);
                 log::debug!("camera: encode: {e}");
             }
         }
@@ -206,7 +242,10 @@ fn run_device(dev: v4l::Device, fourcc: [u8; 4], (w, h): (u32, u32), mut pipelin
     };
     let mut nv12 = Nv12::default();
     let mut ycbcr = Vec::new();
+    // Where the capture thread's time goes (debug log every 150 frames): reading, decode, the rest.
+    let (mut frames, mut spent) = (0u32, [Duration::ZERO; 3]);
     while !quit.load(Ordering::Relaxed) {
+        let waited = Instant::now();
         let data = match stream.next() {
             Ok((data, _)) => data,
             Err(e) => {
@@ -215,6 +254,7 @@ fn run_device(dev: v4l::Device, fourcc: [u8; 4], (w, h): (u32, u32), mut pipelin
             }
         };
         let at = Instant::now();
+        spent[0] += at - waited;
         if fourcc == MJPG {
             let options = zune_jpeg::zune_core::options::DecoderOptions::default().jpeg_set_out_colorspace(zune_jpeg::zune_core::colorspace::ColorSpace::YCbCr);
             let mut jpeg = zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(data), options);
@@ -230,7 +270,16 @@ fn run_device(dev: v4l::Device, fourcc: [u8; 4], (w, h): (u32, u32), mut pipelin
         } else {
             nv12.from_yuyv(data, w as usize, h as usize);
         }
+        let decoded = Instant::now();
+        spent[1] += decoded - at;
         pipeline.on_frame(&nv12, at);
+        spent[2] += decoded.elapsed();
+        frames += 1;
+        if frames == 150 {
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0 / frames as f64;
+            log::debug!("camera: per frame {:.1} ms waiting, {:.1} ms to NV12, {:.1} ms effects/preview/encode", ms(spent[0]), ms(spent[1]), ms(spent[2]));
+            (frames, spent) = (0, Default::default());
+        }
     }
 }
 
@@ -256,22 +305,27 @@ pub struct Capture {
     stats: Arc<CaptureStats>,
     preview: PreviewSlot,
     thread: Option<(JoinHandle<()>, Arc<AtomicBool>)>,
+    /// Ends once the capture thread (and its sender) is gone.
+    encoder: Option<JoinHandle<()>>,
 }
 
 impl Capture {
     pub fn start(source: &Source, controls: Arc<Controls>, out: share::FrameTx, preview: PreviewSlot) -> Result<Capture, String> {
         let stats = Arc::new(CaptureStats::default());
+        let (jobs, rx) = std::sync::mpsc::sync_channel(1);
+        let encoder = {
+            let (controls, stats) = (controls.clone(), stats.clone());
+            std::thread::Builder::new().name("camera-encode".into()).spawn(move || run_encoder(rx, controls, out, stats)).map_err(|e| e.to_string())?
+        };
         let pipeline = Pipeline {
             controls,
-            out,
             stats: stats.clone(),
             preview: preview.clone(),
             preview_source: crate::decode::next_source(),
             effects: Default::default(),
             processed: Nv12::default(),
-            encoder: None,
+            jobs,
             last_encode: None,
-            logged: (0, 0),
         };
         let quit = Arc::new(AtomicBool::new(false));
         let q = quit.clone();
@@ -295,7 +349,7 @@ impl Capture {
             }
         }
         .map_err(|e| e.to_string())?;
-        Ok(Capture { stats, preview, thread: Some((thread, quit)) })
+        Ok(Capture { stats, preview, thread: Some((thread, quit)), encoder: Some(encoder) })
     }
 
     pub fn stats(&self) -> &CaptureStats {
@@ -308,6 +362,9 @@ impl Drop for Capture {
         if let Some((thread, quit)) = self.thread.take() {
             quit.store(true, Ordering::Relaxed);
             let _ = thread.join();
+        }
+        if let Some(encoder) = self.encoder.take() {
+            let _ = encoder.join();
         }
         *self.preview.lock().unwrap() = None;
     }

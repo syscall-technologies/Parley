@@ -124,6 +124,51 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-24: Parley on Linux, milestone 2: calls and polish (branch 0xSeb/linuxcalls)
+**Goal:** calls on Linux at parity with macOS, then polish (Boss: "full parity on calls, then polish").
+
+**Done (details, licences and CPU in docs/calling.md §29):**
+- **Audio:**
+  - cpal's native PipeWire host. Its PulseAudio host under-consumed the speaker (~30k of 48k samples/s), and its ALSA host listed raw PCMs.
+  - 10 ms buffers (the default was ~2 s of delay).
+  - Echo cancellation is WebRTC AEC3 in pure Rust (`sonora`), ~38 dB ERLE.
+- **Video in:** OpenH264 decode to BGRA, drawn as gpui images with the tile's fit, the replaced ones dropped from the atlas.
+- **Camera out:**
+  - V4L2, choosing MJPEG 720p30 on the X270 (raw YUYV only does 360p30), then the existing effects, the self view, and OpenH264 encode on its own thread.
+  - The Mac probe decoded the real camera at 1280×720, 30 fps, 0 lost.
+- **Screen sharing (X11):**
+  - Picker with thumbnails. Captures with MIT-SHM, and a window through its Composite pixmap (raised by the security review: a covering window can't leak).
+  - The share policy is the macOS one.
+  - Live: the display at 1920×1080 and a window at 806×562 from the app's picker (banner, Stop sharing), both decoded on the Mac.
+- **Received shares** fit the stage in the pop-out call window.
+- **Polish:**
+  - Tray icon: a StatusNotifierItem via `ksni` on async-io. On tokio it switched zbus to tokio and the keyring's blocking calls panicked.
+  - Notifications and the dock show Parley and its icon (app id `rs.parley.app`, `.desktop` file).
+  - The window title reads Parley instead of an empty strip.
+  - Ubuntu fonts.
+  - Status-bar RAM = RssAnon + RssShmem (VmRSS counted the mapped binary).
+  - `scripts/bundle-linux.sh`: stripped 76 MB, tarball 29 MB, `install.sh` into `~/.local` (run on the laptop with the coordinator's OK).
+
+**Numbers** (release, % of one core / private RAM):
+
+| State | CPU / RAM |
+|---|---|
+| Idle | 1 % / 59 MB |
+| Viewing a 720p camera | 38 % / 107 MB |
+| Viewing a 1080p moving share and a camera | 32 % / 139 MB |
+| Sending a 720p30 camera | 138 % / 100 MB |
+| Sharing a window | 14 % / 87 MB |
+
+**Tests:** `cargo test --workspace` passes on macOS and Linux. New: AEC3 echo removal, device filtering, 720p encode→decode round trip, YUYV/JPEG/BGRX conversions, AVCC, mode choice, tray icons, Linux RAM.
+
+**Not done:**
+- Wayland screen sharing (portal + PipeWire).
+- VA-API.
+- The mic itself: the laptop's mic records digital silence system-wide, asked; the path was checked through the speaker monitor.
+- The shared-window outline.
+- Stable camera ids.
+- One `.SystemUIFont` warning at startup, before gpui-component names Ubuntu.
+
 ## 2026-11-24: Parley on Linux, milestone 1 (branch 0xSeb/linux)
 **Goal:** chat on Ubuntu: it builds, signs in, the chat list loads, and messages read and send. Calls only need to compile.
 

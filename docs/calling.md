@@ -1001,6 +1001,49 @@ Code: `teams_media::audio::Opening`, `Running::camera_start`, `Backend::prepare_
 - **Result:** in the call 2.0 s → 1.2–1.7 s; first roster 3.8–4.1 s → 1.5–1.9 s (dev meeting, 3 runs each, `progress.md`).
 - **Cold launch:** the call path isn't cold. A process's first camera and audio device listing is: 1 s, and the pre-join screen did it on the UI thread. `prejoin::warm_up_devices` does it at launch, off the UI (pre-join open 1134 → ~100 ms).
 
+## 29. Calls on Linux (2026-11-24)
+
+Code: `crates/teams-media`: `audio` (PipeWire host, AEC3), `decode_sw.rs`, `encode_sw.rs`, `webcam_linux.rs`, `screen_linux.rs` (each the Linux side of the macOS module with the same API, chosen by `#[path]` in `lib.rs`); `app/src/video_tile.rs` (frames drawn as images), `tray.rs` (`linux`). The macOS paths are unchanged. Tested on a ThinkPad X270 (i5, Intel HD 520, 4 threads, 7 GB), Ubuntu 24.04, GNOME on X11, PipeWire 1.0.
+
+**Choices:**
+
+| What | Linux | Licence | Why |
+|---|---|---|---|
+| Audio devices | cpal's native **PipeWire** host (`libpipewire-0.3`) | Apache-2.0/MIT | cpal's ALSA host lists ~40 raw PCMs. Its PulseAudio host played only ~30 000 of 48 000 samples/s, so the speaker queue sat at its 200 ms cap and AEC3 could not align. The PipeWire host runs mic and speaker in lockstep. Buffers are 10 ms (`BufferSize::Fixed`): the default was ~2 s of delay. Pseudo "default" nodes and speaker monitors are left out of the lists. |
+| Echo cancellation | **WebRTC AEC3** in pure Rust (`sonora`), the speaker's 48 kHz frames as reference | BSD-3 | No system library, no PipeWire `echo-cancel` module to load. ~38 dB ERLE through the speaker monitor (`probe audio-bench --aec`). Noise suppression stays RNNoise, as on macOS. |
+| H.264 decode | **OpenH264**, built from source by the `openh264` crate | BSD-2 | Portable, no system codec. 720p decode + BGRA: 3.3 ms/frame release (test). VA-API (HD 520 decodes H.264) is the next step. |
+| H.264 encode | OpenH264: Constrained Baseline, no periodic keyframes, live bitrate/fps, Complexity Low, frame skipping off; camera BT.601, screen BT.709 (VUI) | BSD-2 | The same codec both ways. With frame skipping on, its rate control dropped ~95% of share frames at the MP's rates. x264 is GPL, and VA-API encode needs per-GPU testing. |
+| Camera | V4L2 (`v4l` crate), the best mode up to 1080p30 by `camera::pick_format`, **MJPEG** (`zune-jpeg`) when raw YUYV can't do 30 fps | MIT / MIT-Apache-Zlib | Laptop webcams deliver raw YUYV only up to 360p30 (the X270: 720p at 10 fps); MJPEG gives 720p30. Decode and effects run on the capture thread, OpenH264 on its own thread (one 720p encode is ~25 ms of a core). The self view is a 640-wide mirrored BGRA copy. |
+| Screen capture | X11: RandR monitors and `_NET_CLIENT_LIST` windows; **MIT-SHM** reads of the root (a screen) or the window's own **Composite** pixmap (a window: a window covering it never leaks into the share); BGRX → NV12 BT.709 | (x11rb, MIT/Apache) | The macOS share policy is unchanged: changed frames only, 1 s repeats, refresh keyframes, motion cap. Wayland needs the xdg-desktop-portal ScreenCast and PipeWire: not done. |
+| Drawing frames | gpui `RenderImage` per frame, painted with the tile's `ObjectFit` and dropped from the atlas once replaced | — | gpui has no zero-copy surface on Linux. Its `img` element takes the picture's aspect ratio, which made a share overflow the stage. |
+
+The patent licence on Cisco's OpenH264 binaries does not cover a build from source: a distributed package would use Cisco's binary (the crate's `libloading` feature) or VA-API. The stripped release binary is 76 MB (97 MB unstripped); the tarball (`scripts/bundle-linux.sh`) is 29 MB.
+
+**CPU and memory** (release, CPU in % of one core from `/proc/<pid>/stat` over 10–20 s, private memory is RssAnon; single runs, X270 on mains power):
+
+| State | CPU | Private RAM |
+|---|---|---|
+| Signed in, chat list, idle | 1.0 % | 59 MB |
+| In the dev meeting, viewing a 1280×720 camera at 30 fps (maximised) | 38 % | 107 MB |
+| Viewing a 1640×1080 share of moving noise (the worst case) + a 180p camera | 32 % | 139 MB |
+| Sending the real camera, MJPEG 720p30 in, 1280×720 30 fps out (two threads) | 138 % | 100 MB |
+| Sharing a window (806×562, htop) | 14 % | 87 MB |
+| `probe share-bench display`: the 1080p screen, mostly still | 13 % | — |
+| `probe share-bench synthetic`: 1640×1080 noise band, 17.5 fps | 98 % | — |
+
+**Verified live** (dev meeting only, each run under 2 minutes, left; the Mac probe as the other side):
+- **Audio:** the laptop's test tone reached the Mac at -23 dBFS, 0 underruns.
+- **Video in:** 1280×720 and 960×540 cameras with every frame decoded, 0 lost, 0 PLI. A 1640×1080 share fitted on the stage beside the camera strip.
+- **Camera out:** the Mac decoded the laptop's real camera at 1280×720, 30 fps, 0 lost, after the encoder thread split (~20–25 fps before). The MP asked for 360p, 540p and 720p, and each was encoded at that size.
+- **Share out:** the X270 display at 1920×1080 (probe) and the htop window at 806×562 (from the app's picker: the red banner and Stop sharing work), both decoded on the Mac with 0 lost.
+
+**Not verified / not done:**
+- The **mic**: the laptop's internal mic records digital silence for every app (hardware or the mic-mute key, asked). The mic path, meter and AEC were checked through the speaker monitor instead.
+- **Wayland** screen sharing (portal + PipeWire).
+- VA-API, and the outline around a shared window.
+- Packet loss: a heavy share (noise, ~2.4 Mbit/s keyframes over Wi-Fi) lost a few packets once; Linux caps the socket receive buffer at 208 KB unless the system's `rmem_max` is raised.
+- A camera's id is its `/dev/videoN` node, which can change between plug-ins.
+
 ## How to refetch the bundles (tooling, gitignored)
 1. Read the current `runtime-<hash>.js` URL from `https://teams.cloud.microsoft/v2/` (unauthenticated GET).
 2. In it, `a.u = id => (a.un[id]||id) + "-" + a.uh[id] + ".js"`: `un` maps chunk ids to names (for example `432148:"calling-pluginless"`) and `uh` maps ids to hashes.

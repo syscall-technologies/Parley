@@ -3,10 +3,10 @@
 //! macOS settings (`screen::configure_h264`). It takes NV12 (the camera's frames after the
 //! effects), scales it to the size the MP asked for and outputs AVCC with SPS/PPS in front of
 //! keyframes, what the media thread packetizes. Also the pixel conversions the Linux capture
-//! needs (YUYV, JPEG's YCbCr, the self view's BGRA). docs/calling.md §31.
+//! needs (YUYV, JPEG's YCbCr, the self view's BGRA). docs/calling.md §29.
 
 use openh264::OpenH264API;
-use openh264::encoder::{BitRate, Encoder as OpenH264, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, Profile, RateControlMode, UsageType, VuiConfig};
+use openh264::encoder::{BitRate, Complexity, Encoder as OpenH264, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, Profile, RateControlMode, UsageType, VuiConfig};
 use openh264::formats::YUVSlices;
 use openh264_sys2::{ENCODER_OPTION_BITRATE, ENCODER_OPTION_FRAME_RATE, ENCODER_OPTION_MAX_BITRATE, SPATIAL_LAYER_ALL, TagBitrateInfo};
 
@@ -90,26 +90,30 @@ impl Nv12 {
         self.full_range = true;
     }
 
-    /// BGRA rows for the self view (BT.601), mirrored or not.
-    pub fn to_bgra(&self, mirror: bool) -> Vec<u8> {
-        let (w, h) = (self.width, self.height);
+    /// BGRA rows for the self view (BT.601), mirrored or not, every `step`-th pixel of every
+    /// `step`-th row (a whole factor down to at most `max_width`); and their size.
+    pub fn to_bgra(&self, mirror: bool, max_width: usize) -> (Vec<u8>, usize, usize) {
+        let step = self.width.div_ceil(max_width.max(1)).max(1);
+        let (w, h) = (self.width / step, self.height / step);
         let mut out = vec![255u8; w * h * 4];
         // Studio range is stretched to full: 16–235 → 0–255, chroma ±112 → ±127.
         let (ys, yo, cs) = if self.full_range { (256, 0, 256) } else { (298, 16, 292) };
+        let sw = self.width;
         for row in 0..h {
-            let (yr, cr) = (&self.y[row * w..][..w], &self.uv[(row / 2) * w..][..w]);
+            let (yr, cr) = (&self.y[row * step * sw..][..sw], &self.uv[(row * step / 2) * sw..][..sw]);
             let o = &mut out[row * w * 4..][..w * 4];
             for x in 0..w {
                 let ox = if mirror { w - 1 - x } else { x };
-                let c = (yr[x] as i32 - yo) * ys + 128;
-                let (cb, crv) = ((cr[x & !1] as i32 - 128) * cs / 256, (cr[(x & !1) + 1] as i32 - 128) * cs / 256);
+                let sx = x * step;
+                let c = (yr[sx] as i32 - yo) * ys + 128;
+                let (cb, crv) = ((cr[sx & !1] as i32 - 128) * cs / 256, (cr[(sx & !1) + 1] as i32 - 128) * cs / 256);
                 let px = &mut o[ox * 4..][..4];
                 px[0] = ((c + 454 * cb) >> 8).clamp(0, 255) as u8;
                 px[1] = ((c - 88 * cb - 183 * crv) >> 8).clamp(0, 255) as u8;
                 px[2] = ((c + 359 * crv) >> 8).clamp(0, 255) as u8;
             }
         }
-        out
+        (out, w, h)
     }
 }
 
@@ -194,6 +198,8 @@ impl Encoder {
             // Keyframes only when asked (PLI/FIR, a new request): no periodic ones, like VideoToolbox here.
             .intra_frame_period(IntraFramePeriod::from_num_frames(0))
             .skip_frames(false)
+            // Low: a 720p camera at 30 fps on a laptop core; quality is held by the bitrate.
+            .complexity(Complexity::Low)
             .num_threads(1);
         let inner = OpenH264::with_api_config(OpenH264API::from_source(), config).map_err(|e| e.to_string())?;
         Ok(Self { inner, size: (size.0 & !1, size.1 & !1), bitrate, fps, i420: Vec::new(), annex_b: Vec::new() })
@@ -288,14 +294,17 @@ mod tests {
     fn self_view_is_grey_for_grey_and_mirrored() {
         let mut f = Nv12::new(4, 2, true);
         f.y = vec![0, 85, 170, 255, 0, 85, 170, 255];
-        let bgra = f.to_bgra(false);
-        assert_eq!(&bgra[4..8], &[85, 85, 85, 255]);
-        let m = f.to_bgra(true);
+        let (bgra, w, _) = f.to_bgra(false, 640);
+        assert_eq!((&bgra[4..8], w), (&[85, 85, 85, 255][..], 4));
+        let (m, ..) = f.to_bgra(true, 640);
         assert_eq!((m[0], m[12]), (255, 0), "the row reversed");
+        // Halved to fit 2 px: every other pixel.
+        let (half, w, h) = f.to_bgra(false, 2);
+        assert_eq!((w, h, half[4]), (2, 1, 170));
         // Studio-range black and white stretch to 0 and 255.
         let mut s = Nv12::new(2, 2, false);
         s.y = vec![16, 235, 16, 235];
-        assert_eq!((s.to_bgra(false)[0], s.to_bgra(false)[4]), (0, 255));
+        assert_eq!((s.to_bgra(false, 640).0[0], s.to_bgra(false, 640).0[4]), (0, 255));
     }
 
     #[test]

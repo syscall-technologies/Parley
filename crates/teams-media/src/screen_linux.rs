@@ -125,11 +125,14 @@ pub fn sources() -> Result<Vec<Source>, String> {
     let mut windows = property_u32s(&conn, root, "_NET_CLIENT_LIST_STACKING", AtomEnum::WINDOW);
     windows.reverse();
     let hidden = atom(&conn, "_NET_WM_STATE_HIDDEN");
+    // The desktop (GNOME's desktop icons are a window) and panels are not windows to share.
+    let not_windows: Vec<u32> = ["_NET_WM_WINDOW_TYPE_DESKTOP", "_NET_WM_WINDOW_TYPE_DOCK"].iter().filter_map(|n| atom(&conn, n)).collect();
     for w in windows {
         let title = property(&conn, w, "_NET_WM_NAME", utf8).or_else(|| property(&conn, w, "WM_NAME", AtomEnum::STRING)).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default();
         let Some(frame) = window_frame(&conn, root, w) else { continue };
         let minimized = hidden.is_some_and(|h| property_u32s(&conn, w, "_NET_WM_STATE", AtomEnum::ATOM).contains(&h));
-        if title.is_empty() || minimized || frame.2 < 64.0 || frame.3 < 64.0 {
+        let kind = property_u32s(&conn, w, "_NET_WM_WINDOW_TYPE", AtomEnum::ATOM);
+        if title.is_empty() || minimized || frame.2 < 64.0 || frame.3 < 64.0 || kind.iter().any(|k| not_windows.contains(k)) {
             continue;
         }
         // WM_CLASS is "instance\0Class\0": the class names the app.
