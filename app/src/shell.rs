@@ -475,6 +475,7 @@ impl Shell {
     /// Starts a call with the saved devices and shows its screen. One call at a time.
     fn start_call(&mut self, target: CallTarget, title: SharedString, join: JoinOptions, cx: &mut Context<Self>) {
         let Some(backend) = self.backend() else { return };
+        let opened = std::time::Instant::now();
         if self.call.is_some() {
             if !self.show_call_window(cx) {
                 self.call_visible = true;
@@ -555,6 +556,7 @@ impl Shell {
         }
         self.call = Some(view);
         self.call_visible = self.call_window.is_none();
+        log::info!(target: "join", "call screen opened in {} ms", opened.elapsed().as_millis());
         cx.notify();
     }
 
@@ -588,6 +590,9 @@ impl Shell {
         if self.prejoin.is_some() {
             return;
         }
+        if let Some(b) = self.backend() {
+            b.prepare_call();
+        }
         let settings = self.settings.clone();
         let view = cx.new(|cx| PreJoinView::new(title.clone(), settings, cx));
         cx.subscribe(&view, |shell, _, e: &PreJoinSettings, cx| {
@@ -602,6 +607,9 @@ impl Shell {
         })
         .detach();
         cx.subscribe(&view, |shell, _, _: &PreJoinCancelled, cx| {
+            if let Some(b) = shell.backend() {
+                b.unprepare_call();
+            }
             shell.prejoin = None;
             cx.notify();
         })

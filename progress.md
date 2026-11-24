@@ -124,6 +124,47 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-24: faster meeting join (joinspeed)
+- **Measured** (debug build, private instance, dev meeting only, `PARLEY_DEBUG_OPEN=prejoin:dev:join`: camera on, mic off, Join now after 8 s, left after 60 s; `PARLEY_DEBUG_CALL_AUDIO=silence`). New timing log, off unless asked for: `RUST_LOG=join=info` logs ms since Join now for each step (calling Trouter, offer, epconv, conversationController join, `call/acceptance`, media start, audio devices ready, ICE, DTLS, first RTP, post-join endpoint state, camera, every rosterUpdate) and how long the call screen took to open. Logs are in `target/tmp/joinspeed/`.
+- **Where the time went before**, ms after Join now:
+
+  | step | run 1 | run 2 | run 3 |
+  |---|---|---|---|
+  | calling Trouter connected and registered | 433 | 510 | 321 |
+  | epconv answered | 786 | 1019 | 1231 |
+  | conversationController join answered | 1074 | 1249 | 1387 |
+  | `call/acceptance` (MP answer) | 1748 | 1594 | 1742 |
+  | ICE + DTLS connected, **call screen in the call** | **2000** | **1958** | **2028** |
+  | first rosterUpdate (people on the stage) | 4054 | 3771 | 4088 |
+
+- **Causes:**
+  1. The audio devices were opened on the media thread before ICE started. The silence runs above don't show this. Opening the devices without a call (`probe audio-bench`) took 0.5–1.5 s with your devices (Wave Link Teams mic, JDS DAC, noise suppression), 1.1 s for the defaults and **3.5–3.8 s with echo cancellation (Voice Processing IO)**. All of that came on top of the 2 s.
+  2. Opening the camera (about 0.8 s, AVFoundation) ran inside the call loop, so the first rosterUpdate waited behind it every time.
+  3. The calling Trouter connected only after the click (0.3–0.9 s).
+- **Fixes (no protocol change, same requests in the same order):**
+  1. `teams_media::audio::Opening` opens the devices on their own thread from Join on, beside the signalling. The media thread starts ICE and DTLS at once and takes the pipeline when it is ready (silence until then, nothing while muted). Device and processing changes made before then go through the shared `Controls`.
+  2. `Running::camera_start` opens the camera on a blocking thread, and its result is its own branch of the call loop. Turning the camera off while it opens waits for the open, then stops it.
+  3. `Backend::prepare_call` connects the calling Trouter when the pre-join screen opens. Join takes it, and Cancel unregisters it. The call uses the newest connection if it reconnected meanwhile (`connected_surl`, unit-tested).
+- **After** (same setup, 3 runs):
+
+  | step | run 1 | run 2 | run 3 |
+  |---|---|---|---|
+  | calling Trouter (prepared on the pre-join screen) | 1 | 1 | 1 |
+  | epconv answered | 428 | 643 | 283 |
+  | conversationController join answered | 736 | 864 | 583 |
+  | `call/acceptance` (MP answer) | 1132 | 1382 | 1088 |
+  | ICE + DTLS connected, **call screen in the call** | **1393** | **1699** | **1241** |
+  | first rosterUpdate | 1655 | 1875 | 1460 |
+  | camera on (server told) | 2687 | 2754 | 2345 |
+
+  In the call: **2.0 s → 1.2–1.7 s**. People on the stage: **3.8–4.1 s → 1.5–1.9 s**. With real devices the saving is bigger, because the 0.5–3.8 s device open now overlaps the 1.1–1.4 s of signalling instead of adding to it. What is left is server time (epconv, join, MP answer: about 1.1–1.4 s) plus ICE and DTLS (0.15–0.3 s).
+- **Not verified:**
+  - A join with real audio devices. The live runs used silence, as the brief requires, and the device times come from `probe audio-bench` without a call.
+  - Your 10 s, which I never reproduced: the before runs took 2 s with silence. The gap is probably device open plus camera plus a release/debug difference, but no join was measured on your instance.
+  - Join with the call window popped out: one run, 240 ms to open the window (debug), 2.4 s in the call.
+  - Pre-join Cancel unregistering the prepared Trouter (code path only, not run live).
+- Launches: 9 private instances in all. Presence answered "Endpoint limit exceeded" on the 7th, and the join still worked.
+
 ## 2026-11-24: in-call audio: speaker volume, live mic meter, mute sounds, device switching checked
 - **Mic menu** (`app/src/call/bar.rs`): a speaker volume slider under the Speaker list (0–100 %, live while dragging, saved on release as `Settings::speaker_volume`) and the pre-join screen's 12-bar level meter under the Microphone list (`prejoin::meter`, now shared; 20 Hz while the menu is open, also while muted, so you can check the mic before unmuting). The menu scrolls when it is taller than the window (the Echo cancellation switch was cut off before on a 840 pt window).
 - **Audio side** (`teams-media/src/audio.rs`, portable cpal path, no platform API): `Controls` gained `volume` (gain = (v/100)², applied to what we play before resampling), `mic_level` (newest 20 ms RMS) and `mute_cue`. The app now creates the call's `Controls` and keeps them in `CallHandle::audio` (`Media::start` takes them), so the UI reads the level and sets the volume without a command round trip.
