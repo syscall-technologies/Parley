@@ -440,6 +440,8 @@ pub fn edited(original: &Message, text: &str) -> Outgoing {
         .and_then(|m| serde_json::from_str(m).ok())
         .unwrap_or_default();
     let mut html = richtext::compose_html(text);
+    // Message links keep the text they had ("Sender: preview...").
+    html = richtext::pretty_message_links(&html, &|url| parts.links.iter().find(|(_, u)| u == url).map(|(l, _)| l.clone()));
     let mut mentions = Vec::new();
     for (itemid, name) in &parts.mentions {
         let Some(m) = known.iter().find(|m| m["itemid"].as_i64().map(|i| i.to_string()).as_deref().or(m["itemid"].as_str()) == Some(itemid)) else {
