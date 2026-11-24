@@ -297,7 +297,13 @@ pub fn apply(pref: ThemePref, window: Option<&mut Window>, cx: &mut App) {
     };
     cx.set_global(a);
     let accent = a.text;
+    #[cfg(target_os = "linux")]
+    let fonts = linux_fonts(cx);
     Theme::update(cx, |theme| {
+        #[cfg(target_os = "linux")]
+        if let Some((ui, mono)) = &fonts {
+            (theme.font_family, theme.mono_font_family) = (ui.clone(), mono.clone());
+        }
         theme.primary = accent;
         theme.primary_foreground = a.on_text;
         theme.primary_hover = accent.opacity(0.85);
@@ -374,6 +380,15 @@ impl Zoom {
         cx.set_global(zoom);
         Theme::update(cx, |theme| set_font_sizes(theme, zoom));
     }
+}
+
+/// Linux has no `.SystemUIFont` to map: the desktop's usual families, Ubuntu's first. `None`
+/// when gpui lists no fonts (nothing to pick from).
+#[cfg(target_os = "linux")]
+fn linux_fonts(cx: &App) -> Option<(gpui::SharedString, gpui::SharedString)> {
+    let names = cx.text_system().all_font_names();
+    let pick = |wanted: &[&'static str]| wanted.iter().find(|w| names.iter().any(|n| n == *w)).map(|w| gpui::SharedString::from(*w));
+    Some((pick(&["Ubuntu", "Noto Sans", "Cantarell", "DejaVu Sans", "Liberation Sans"])?, pick(&["Ubuntu Mono", "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono"])?))
 }
 
 /// The Mac scale (15 px rem, 13 px code), scaled by `zoom`.

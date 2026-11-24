@@ -28,11 +28,11 @@ use crate::settings::Settings;
 use crate::self_view::CameraState;
 use crate::video_stage::VideoStage;
 use crate::video_tile::Person;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::platform::ShareOutline;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::share_picker::{ShareCancelled, SharePicked, SharePicker};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use teams_media::screen::{self, Source};
 
 /// The dev test meeting (the only one joined while testing, Boss's rule):
@@ -102,7 +102,7 @@ pub const LEAVE: u32 = 0xc4314b;
 const ERROR_STRIP: u32 = 0x3d1f24;
 /// The Chat and People panels' width.
 const PANEL_W: f32 = 380.;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const SCREEN_RECORDING_SETTINGS: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
 
 /// The call is over and its screen should go away.
@@ -145,9 +145,9 @@ pub struct CallView {
     camera_at_join: bool,
     /// Screen Recording is not granted: the status strip explains and links to Settings.
     share_permission_needed: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     picker: Option<Entity<SharePicker>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     sharing: Option<(Source, Option<ShareOutline>)>,
     /// Which receive line shows which source, and the audio sources talking now.
     pub lines: HashMap<u32, String>,
@@ -228,7 +228,7 @@ impl CallView {
         })
         .detach();
         // The outline follows a shared window.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(250)).await;
@@ -265,9 +265,9 @@ impl CallView {
             camera_error: None,
             camera_at_join: join.camera,
             share_permission_needed: false,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             picker: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             sharing: None,
             lines: HashMap::new(),
             talking: Vec::new(),
@@ -354,7 +354,7 @@ impl CallView {
             CallUpdate::Reaction(r) => return self.show_reaction(Some(r.mri), &r.name, cx),
             CallUpdate::Speaking(on) => self.speaking = on,
             CallUpdate::AudioError(e) => self.audio_error = Some(e),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             CallUpdate::Sharing(source) => {
                 self.sharing = source.map(|s| {
                     let outline = ShareOutline::new(&s);
@@ -385,7 +385,7 @@ impl CallView {
             CallUpdate::Ended(reason) => {
                 self.camera = CameraState::Off;
                 self.clear_self_view(cx);
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 {
                     self.sharing = None;
                     self.picker = None;
@@ -463,7 +463,7 @@ impl CallView {
             self.phase = Phase::Leaving;
             self.camera = CameraState::Off;
             self.clear_self_view(cx);
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 self.sharing = None;
                 self.picker = None;
@@ -473,7 +473,7 @@ impl CallView {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn open_share_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.share_permission_needed = !screen::has_permission() && !screen::request_permission();
         if !self.share_permission_needed {
@@ -494,14 +494,14 @@ impl CallView {
         cx.notify();
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn stop_sharing(&mut self, cx: &mut Context<Self>) {
         self.handle.share(None);
         cx.notify();
     }
 
     /// Share, or Stop sharing in red while we share.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn share_button(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.sharing.is_some() {
             // As tall as its neighbours, as wide as its label on one line.
@@ -521,13 +521,13 @@ impl CallView {
             .into_any_element()
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     fn share_button(&self, _: &mut Context<Self>) -> AnyElement {
         div().into_any_element()
     }
 
     /// Teams' red bar over the stage while we share.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn sharing_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (source, _) = self.sharing.as_ref()?;
         Some(
@@ -560,7 +560,7 @@ impl CallView {
         )
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     fn sharing_banner(&self, _: &mut Context<Self>) -> Option<AnyElement> {
         None
     }
@@ -569,7 +569,7 @@ impl CallView {
     fn share_status(&self) -> Option<AnyElement> {
         let strip = || div().flex().items_center().gap(SPACE_3).px(SPACE_4).py(SPACE_1).bg(rgb(ERROR_STRIP)).text_sm();
         if self.share_permission_needed {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             return Some(
                 strip()
                     .child(div().flex_1().child(
@@ -747,9 +747,9 @@ impl CallView {
 
     /// Someone else's share: who, and its `sourceId`.
     pub fn remote_share(&self, people: &[Person]) -> Option<(String, u32)> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let we_share = self.sharing.is_some();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let we_share = false;
         let (p, share) = teams_core::calling::presenter(&self.roster, &self.handle.endpoint_id, we_share)?;
         let name = if p.mri == self.me { people.iter().find(|q| q.mri == p.mri && !q.me).map_or(p.name.clone(), |q| q.name.clone()) } else { p.name.clone() };
@@ -895,7 +895,7 @@ impl Render for CallView {
             )
         };
         let root = root.children(self.hands_banner(cx));
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let root = root.children(self.picker.clone());
         root
     }

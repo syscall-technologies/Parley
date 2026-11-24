@@ -57,19 +57,27 @@ cargo run -p parley --release
 
 ## Linux
 
-Chat works on Linux: sign-in, chat list, conversations, sending, notifications. Calls do not yet: no camera, no screen sharing, and call audio is untested. Tested on Ubuntu 24.04 (X11, Intel HD 520 on Vulkan).
+Chat and calls work on Linux: sign-in, chats, notifications, the tray icon, and in calls audio with echo cancellation, cameras both ways, and screen sharing both ways. Screen sharing needs an X11 session for now (on Wayland, only receiving works). Codecs are in software (OpenH264). Tested on Ubuntu 24.04 (GNOME on X11, ThinkPad X270, Intel HD 520).
 
 ```sh
 sudo apt install -y build-essential pkg-config cmake clang libssl-dev libasound2-dev libopus-dev \
   libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev mesa-vulkan-drivers \
   libx11-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libzstd-dev libxdo-dev \
-  libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
+  libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
+  libpipewire-0.3-dev libspa-0.2-dev libclang-dev
 curl -sSf https://sh.rustup.rs | sh   # the toolchain in rust-toolchain.toml installs on first build
 export OPUS_LIB_DIR=/usr/lib/x86_64-linux-gnu   # overrides the Homebrew path in .cargo/config.toml
 cargo run -p parley --release
 ```
 
-The sign-in window is WebKitGTK. The session is stored in the desktop keyring (Secret Service, e.g. GNOME Keyring).
+To install it for your user, with a menu entry, its icon, and notifications under its name:
+
+```sh
+scripts/bundle-linux.sh        # target/release/parley-linux-x86_64.tar.gz
+target/release/parley-linux-x86_64/install.sh   # into ~/.local; uninstall.sh removes it
+```
+
+The sign-in window is WebKitGTK. The session is stored in the desktop keyring (Secret Service, e.g. GNOME Keyring). The tray icon needs a StatusNotifierItem host: Ubuntu's AppIndicator extension, KDE, or most panels.
 
 ## Good to know
 

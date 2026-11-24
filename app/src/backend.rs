@@ -1073,7 +1073,7 @@ pub enum CallUpdate {
     Speaking(bool),
     AudioError(String),
     /// We started sharing this source (`Some`) or stopped (`None`).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Sharing(Option<teams_media::screen::Source>),
     /// Sharing could not start, or stopped by itself (the window closed...).
     ShareError(String),
@@ -1106,7 +1106,7 @@ enum CallCmd {
     Devices(Option<String>, Option<String>),
     /// The camera used from its next start (`AVCaptureDevice.uniqueID`).
     CameraDevice(Option<String>),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Share(Option<teams_media::screen::Source>),
     Camera(bool),
     /// The cameras and the share the call screen shows.
@@ -1167,7 +1167,7 @@ impl CallHandle {
     }
 
     /// Share a display or window (`Some`), or stop sharing (`None`).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn share(&self, source: Option<teams_media::screen::Source>) {
         let _ = self.cmd.send(CallCmd::Share(source));
     }
@@ -1371,7 +1371,7 @@ async fn call_loop(
                 }
                 Some(CallCmd::Devices(mic, speaker)) => *controls.devices.lock().unwrap() = Some((mic, speaker)),
                 Some(CallCmd::CameraDevice(id)) => webcam.device = id,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 Some(CallCmd::Share(Some(source))) => {
                     let started = match running.as_ref() {
                         Some(m) => m.start_share(&source, quality),
@@ -1393,7 +1393,7 @@ async fn call_loop(
                         }
                     }
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 Some(CallCmd::Share(None)) => {
                     running.as_ref().inspect(|m| m.stop_share());
                     if let Err(e) = c.stop_sharing(session).await {
@@ -1401,7 +1401,6 @@ async fn call_loop(
                     }
                     let _ = updates.send(CallUpdate::Sharing(None));
                 }
-                #[cfg(target_os = "macos")]
                 Some(CallCmd::Camera(true)) if camera_start.is_none() => {
                     // The device opens on a blocking thread (about 1 s): pushes (the roster) keep flowing.
                     let source = teams_media::webcam::Source::pick(webcam.device.as_deref());
@@ -1415,12 +1414,7 @@ async fn call_loop(
                         }
                     }
                 }
-                #[cfg(target_os = "macos")]
                 Some(CallCmd::Camera(true)) => {}
-                #[cfg(not(target_os = "macos"))]
-                Some(CallCmd::Camera(true)) => {
-                    let _ = updates.send(CallUpdate::CameraError("no camera support on this platform yet".into()));
-                }
                 Some(CallCmd::Camera(false)) => {
                     // A camera still opening is let finish, so the stop comes after its start.
                     if let Some((_, opening)) = camera_start.take() {
@@ -1533,12 +1527,12 @@ async fn call_loop(
                         // Someone else started presenting: the MP already stopped forwarding ours.
                         if c.share_taken_over(&roster) {
                             log::info!("call: sharing taken over by another presenter");
-                            #[cfg(target_os = "macos")]
+                            #[cfg(any(target_os = "macos", target_os = "linux"))]
                             running.as_ref().inspect(|m| m.stop_share());
                             if let Err(e) = c.stop_sharing(session).await {
                                 log::warn!("call: stop sharing: {e}");
                             }
-                            #[cfg(target_os = "macos")]
+                            #[cfg(any(target_os = "macos", target_os = "linux"))]
                             let _ = updates.send(CallUpdate::Sharing(None));
                             let _ = updates.send(CallUpdate::ShareError("someone else started presenting".into()));
                         }
@@ -1594,7 +1588,7 @@ async fn call_loop(
                     if let Err(e) = c.stop_sharing(session).await {
                         log::warn!("call: stop sharing: {e}");
                     }
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     let _ = updates.send(CallUpdate::Sharing(None));
                     let _ = updates.send(CallUpdate::ShareError(format!("Sharing stopped: {why}")));
                 }

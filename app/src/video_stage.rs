@@ -101,13 +101,7 @@ impl VideoStage {
         // A line handed to another source (a new presenter on mid 11) still holds the previous
         // sender's last picture until the new one's first frame: the CSRC tells them apart.
         let slot = self.frames.get(lines.get(&source?)?).filter(|s| s.csrc.is_none_or(|c| Some(c) == source))?;
-        #[cfg(target_os = "macos")]
-        return Some(slot.frame.clone());
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = slot;
-            None
-        }
+        Some(slot.frame.clone())
     }
 
     /// A tile at `rect`: the camera (ours from the capture, already mirrored) or the avatar.

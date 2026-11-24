@@ -20,8 +20,14 @@ pub mod msdp;
 pub mod opus;
 #[cfg(target_os = "macos")]
 pub mod screen;
+#[cfg(target_os = "linux")]
+#[path = "screen_linux.rs"]
+pub mod screen;
 pub mod share;
 #[cfg(target_os = "macos")]
+pub mod decode;
+#[cfg(not(target_os = "macos"))]
+#[path = "decode_sw.rs"]
 pub mod decode;
 pub mod effects;
 pub mod segment;
@@ -29,6 +35,11 @@ pub mod speakers;
 pub mod video;
 #[cfg(target_os = "macos")]
 pub mod webcam;
+#[cfg(target_os = "linux")]
+#[path = "webcam_linux.rs"]
+pub mod webcam;
+#[cfg(not(target_os = "macos"))]
+pub mod encode_sw;
 #[cfg(target_os = "macos")]
 mod vpio;
 
@@ -752,16 +763,16 @@ impl Requests {
 }
 
 enum ShareCmd {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     Start(Box<Sharing>),
     Stop,
     /// The MP's `controlVideoStreaming` for our share.
     Request(Vec<camera::Layer>),
 }
 
-/// One share on the media thread: the capture (macOS), its encoded frames and the adapter.
+/// One share on the media thread: the capture, its encoded frames and the adapter.
 struct Sharing {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     capture: screen::Capture,
     frames: Receiver<share::Encoded>,
     controls: Arc<share::Controls>,
@@ -775,15 +786,15 @@ impl Sharing {
     }
 
     fn capture_stopped(&self) -> Option<String> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         return self.capture.stopped();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         None
     }
 
     #[allow(unused_variables)]
     fn capture_stats(&self, s: &mut ShareStats) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let c = self.capture.stats();
             s.captured = c.complete.load(Ordering::Relaxed);
@@ -859,16 +870,16 @@ fn send_h264(rtc: &mut Rtc, ssrc: u32, rtp: &mut share::RtpClock, frame: &share:
 }
 
 enum CameraCmd {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     Start(Box<Camera>),
     Stop,
     /// The MP's `controlVideoStreaming` for our camera.
     Request(Vec<camera::Layer>),
 }
 
-/// Our camera on the media thread: the capture (macOS), its encoded frames and the adapter.
+/// Our camera on the media thread: the capture, its encoded frames and the adapter.
 struct Camera {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     capture: webcam::Capture,
     frames: Receiver<share::Encoded>,
     controls: Arc<camera::Controls>,
@@ -878,7 +889,7 @@ struct Camera {
 impl Camera {
     #[allow(unused_variables)]
     fn capture_stats(&self, s: &mut camera::CameraStats) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let c = self.capture.stats();
             s.captured = c.complete.load(Ordering::Relaxed);
@@ -893,7 +904,7 @@ pub struct Running {
     stop: Arc<AtomicBool>,
     controls: Arc<audio::Controls>,
     share: Sender<ShareCmd>,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     share_ok: bool,
     /// Routes the MP's requests for our share and camera.
     requests: Requests,
@@ -907,16 +918,16 @@ pub struct Running {
 
 /// Turns the camera on from any thread ([`Running::camera_start`]).
 pub struct CameraStart {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     camera_ok: bool,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     wake: share::Waker,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     camera: Sender<CameraCmd>,
 }
 
 impl CameraStart {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn run(self, source: &webcam::Source, preview: camera::PreviewSlot) -> Result<(), String> {
         if !self.camera_ok {
             return Err("the media processor did not accept H.264 on the camera line".into());
@@ -932,7 +943,7 @@ impl CameraStart {
 impl Running {
     /// Starts capturing and sending `source` on mid 11 within the `quality` caps and returns
     /// the encoded size. The signaling (`Call::start_sharing`) follows once this succeeds.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn start_share(&self, source: &screen::Source, quality: share::Quality) -> Result<(u32, u32), String> {
         if !self.share_ok {
             return Err("the media processor did not accept H.264 on the sharing line".into());
@@ -958,7 +969,7 @@ impl Running {
 
     /// Turns the camera on: captures `source` and sends it on mid 1, with the mirrored preview
     /// in `preview`. The signaling (`Call::start_camera`) follows once this succeeds.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn start_camera(&self, source: &webcam::Source, preview: camera::PreviewSlot) -> Result<(), String> {
         self.camera_start().run(source, preview)
     }

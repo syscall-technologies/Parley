@@ -120,10 +120,7 @@ pub struct Menus {
 }
 
 fn cameras() -> Vec<DeviceInfo> {
-    #[cfg(target_os = "macos")]
-    return teams_media::webcam::devices().into_iter().map(|d| DeviceInfo { id: d.id, name: d.name, is_default: false }).collect();
-    #[cfg(not(target_os = "macos"))]
-    Vec::new()
+    teams_media::webcam::devices().into_iter().map(|d| DeviceInfo { id: d.id, name: d.name, is_default: false }).collect()
 }
 
 impl CallView {

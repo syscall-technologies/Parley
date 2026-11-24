@@ -31,11 +31,8 @@ pub const PREVIEW_EVERY: Duration = Duration::from_millis(33);
 pub const CAPTURE_MAX: (u32, u32) = (1920, 1080);
 
 /// Our camera mirrored like Teams' self view, at the capture's full size: full-range NV12 in
-/// an IOSurface, which the call screen draws as is (macOS).
-#[cfg(target_os = "macos")]
+/// an IOSurface, which the call screen draws as is (macOS); BGRA rows on Linux.
 pub type Preview = crate::decode::Frame;
-#[cfg(not(target_os = "macos"))]
-pub type Preview = ();
 
 /// The newest preview, written by the capture and taken by the UI.
 pub type PreviewSlot = Arc<Mutex<Option<Preview>>>;

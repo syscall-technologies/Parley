@@ -1,11 +1,13 @@
-//! The menu bar (tray) icon on macOS: Open, status, unread count, the call, Sign out, Quit.
+//! The menu bar (tray) icon: Open, status, unread count, the call, Sign out, Quit. On macOS an
+//! `NSStatusItem`; on Linux a StatusNotifierItem (`ksni`), which Ubuntu's AppIndicator
+//! extension (and KDE, and most panels) shows.
 //!
 //! The icon is `app/assets/tray-icon.svg` (docs/assets.md). The menu is rebuilt from a
 //! [`State`] the main window's `Shell` reports whenever it changes; with no window open there
 //! is no session, so only Open and Quit are left. Menu clicks reach gpui through a channel.
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#![cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use gpui::Global;
 use gpui::{App, Entity};
 use teams_core::presence::{self, Availability};
@@ -102,28 +104,36 @@ pub fn init(cx: &mut App) {
     if let Some(tray) = mac::Tray::new(cx) {
         cx.set_global(tray);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    if let Some(tray) = linux::Tray::new(cx) {
+        cx.set_global(tray);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = cx;
 }
 
 /// Follows the main window's `Shell` until it is released (the window closed).
 pub fn attach(shell: &Entity<Shell>, cx: &mut App) {
     #[cfg(target_os = "macos")]
+    use mac::Tray;
+    #[cfg(target_os = "linux")]
+    use linux::Tray;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        if !cx.has_global::<mac::Tray>() {
+        if !cx.has_global::<Tray>() {
             return;
         }
-        cx.global_mut::<mac::Tray>().shell = shell.downgrade();
+        cx.global_mut::<Tray>().shell = shell.downgrade();
         let state = shell.read(cx).tray_state(cx);
-        mac::Tray::show(state, cx);
+        Tray::show(state, cx);
         cx.observe(shell, |shell, cx| {
             let state = shell.read(cx).tray_state(cx);
-            mac::Tray::show(state, cx);
+            Tray::show(state, cx);
         })
         .detach();
-        cx.observe_release(shell, |_, cx| mac::Tray::show(State::default(), cx)).detach();
+        cx.observe_release(shell, |_, cx| Tray::show(State::default(), cx)).detach();
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = (shell, cx);
 }
 
@@ -150,6 +160,156 @@ fn run(command: Command, shell: Option<Entity<Shell>>, cx: &mut App) {
         }
         // The quit hook leaves a running call first (`Shell::watch_window`).
         Command::Quit => cx.quit(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use gpui::{App, WeakEntity};
+    use ksni::blocking::TrayMethods as _;
+    use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu};
+    use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+    use super::{Command, Entry, Global, ICON_SVG, State, entries, run, with_dot};
+    use crate::shell::Shell;
+
+    /// What the D-Bus service thread shows; its menu sends the commands back.
+    struct Item {
+        state: State,
+        icon: Vec<ksni::Icon>,
+        icon_unread: Vec<ksni::Icon>,
+        tx: UnboundedSender<Command>,
+    }
+
+    impl ksni::Tray for Item {
+        fn id(&self) -> String {
+            crate::APP_ID.into()
+        }
+
+        fn title(&self) -> String {
+            crate::APP_NAME.into()
+        }
+
+        fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+            if self.state.unread > 0 { self.icon_unread.clone() } else { self.icon.clone() }
+        }
+
+        fn tool_tip(&self) -> ksni::ToolTip {
+            let description = if self.state.unread > 0 { format!("{} unread", self.state.unread) } else { String::new() };
+            ksni::ToolTip { title: crate::APP_NAME.into(), description, ..Default::default() }
+        }
+
+        /// A click on the icon opens the window (a right click shows the menu).
+        fn activate(&mut self, _x: i32, _y: i32) {
+            let _ = self.tx.send(Command::Open);
+        }
+
+        fn menu(&self) -> Vec<MenuItem<Self>> {
+            items(&entries(crate::APP_NAME, &self.state))
+        }
+    }
+
+    fn items(entries: &[Entry]) -> Vec<MenuItem<Item>> {
+        entries
+            .iter()
+            .map(|e| match e {
+                Entry::Separator => MenuItem::Separator,
+                Entry::Item { title, command, checked: true } => {
+                    let command = *command;
+                    CheckmarkItem { label: title.clone(), checked: true, enabled: command.is_some(), activate: activate(command), ..Default::default() }.into()
+                }
+                Entry::Item { title, command, .. } => {
+                    let command = *command;
+                    StandardItem { label: title.clone(), enabled: command.is_some(), activate: activate(command), ..Default::default() }.into()
+                }
+                Entry::Submenu { title, items: sub } => SubMenu { label: title.clone(), submenu: items(sub), ..Default::default() }.into(),
+            })
+            .collect()
+    }
+
+    fn activate(command: Option<Command>) -> Box<dyn Fn(&mut Item) + Send> {
+        Box::new(move |item: &mut Item| {
+            if let Some(c) = command {
+                let _ = item.tx.send(c);
+            }
+        })
+    }
+
+    /// `svg` drawn white (GNOME's and KDE's panels are dark) as ARGB32, 22 and 44 px.
+    fn pixmaps(svg: &str) -> Vec<ksni::Icon> {
+        let svg = svg.replacen("<svg ", "<svg fill=\"#ffffff\" ", 1);
+        let Ok(tree) = resvg::usvg::Tree::from_str(&svg, &Default::default()) else { return Vec::new() };
+        [22u32, 44]
+            .into_iter()
+            .filter_map(|px| {
+                let mut map = resvg::tiny_skia::Pixmap::new(px, px)?;
+                let scale = px as f32 / tree.size().width();
+                resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut map.as_mut());
+                // Premultiplied RGBA → ARGB32 in network byte order (white, so un-premultiplying is moot).
+                let data = map.data().chunks_exact(4).flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
+                Some(ksni::Icon { width: px as i32, height: px as i32, data })
+            })
+            .collect()
+    }
+
+    pub struct Tray {
+        handle: ksni::blocking::Handle<Item>,
+        shown: Option<State>,
+        pub shell: WeakEntity<Shell>,
+    }
+
+    impl Global for Tray {}
+
+    impl Tray {
+        pub fn new(cx: &mut App) -> Option<Self> {
+            let (tx, mut rx) = unbounded_channel();
+            let icon = pixmaps(ICON_SVG);
+            let icon_unread = with_dot(ICON_SVG).map(|s| pixmaps(&s)).unwrap_or_else(|| icon.clone());
+            let item = Item { state: State::default(), icon, icon_unread, tx };
+            // No StatusNotifierWatcher (GNOME without the AppIndicator extension): no icon, no error.
+            let handle = match item.spawn() {
+                Ok(h) => h,
+                Err(e) => {
+                    log::info!("tray: no status notifier host: {e}");
+                    return None;
+                }
+            };
+            cx.spawn(async move |cx| {
+                while let Some(command) = rx.recv().await {
+                    cx.update(|cx| {
+                        let shell = cx.try_global::<Tray>().and_then(|t| t.shell.upgrade());
+                        run(command, shell, cx);
+                    });
+                }
+            })
+            .detach();
+            Some(Self { handle, shown: None, shell: WeakEntity::new_invalid() })
+        }
+
+        /// Shows `state`, updating the service only when it changed.
+        pub fn show(state: State, cx: &mut App) {
+            let Some(tray) = cx.try_global::<Tray>() else { return };
+            if tray.shown.as_ref() == Some(&state) {
+                return;
+            }
+            let s = state.clone();
+            tray.handle.update(move |item| item.state = s);
+            cx.global_mut::<Tray>().shown = Some(state);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn icons_render_white_with_the_unread_dot() {
+            let plain = super::pixmaps(super::ICON_SVG);
+            let dot = super::pixmaps(&super::with_dot(super::ICON_SVG).unwrap());
+            assert_eq!(plain.iter().map(|i| i.width).collect::<Vec<_>>(), [22, 44]);
+            // ARGB: some opaque white pixels, and the dot's corner is drawn only with the dot.
+            assert!(plain[0].data.chunks_exact(4).any(|p| p == [255, 255, 255, 255]));
+            let corner = |i: &ksni::Icon| i.data[(3 * 22 + 19) * 4];
+            assert!(corner(&dot[0]) > 128 && corner(&plain[0]) < 128);
+        }
     }
 }
 

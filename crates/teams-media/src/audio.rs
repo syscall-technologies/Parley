@@ -50,10 +50,19 @@ fn list(input: bool) -> Vec<DeviceInfo> {
         .into_iter()
         .filter_map(|d| {
             let id = d.id().ok()?;
+            if !listed(input, &id.to_string()) {
+                return None;
+            }
             let name = d.description().map(|n| n.name().to_string()).unwrap_or_else(|_| id.to_string());
             Some(DeviceInfo { is_default: Some(&id) == default.as_ref(), id: id.to_string(), name })
         })
         .collect()
+}
+
+/// PipeWire also offers its default pseudo-nodes ("System default" is our own first choice
+/// already) and every speaker's monitor as an input: neither is a device to pick.
+fn listed(input: bool, id: &str) -> bool {
+    !(cfg!(target_os = "linux") && (id.ends_with("_default") || (input && id.contains("_output"))))
 }
 
 /// Where our audio comes from. Automated runs use `Tone` or `Silence`, never the mic.
@@ -433,6 +442,41 @@ impl Denoiser {
     }
 }
 
+/// Echo cancellation without Voice Processing IO (Linux): WebRTC's AEC3 in pure Rust
+/// (`sonora`), with what we hand the speaker (48 kHz mono, after the volume) as the reference.
+#[cfg(not(target_os = "macos"))]
+struct EchoCanceller(sonora::AudioProcessing);
+
+#[cfg(not(target_os = "macos"))]
+impl EchoCanceller {
+    /// AEC3's 10 ms frame at 48 kHz.
+    const CHUNK: usize = 480;
+
+    fn new() -> Self {
+        let config = sonora::Config { echo_canceller: Some(Default::default()), ..Default::default() };
+        let mono = sonora::StreamConfig::new(opus::RATE, 1);
+        Self(sonora::AudioProcessing::builder().config(config).capture_config(mono).render_config(mono).build())
+    }
+
+    /// What goes to the speaker now.
+    fn render(&mut self, frame: &[f32]) {
+        let mut out = [0.0; Self::CHUNK];
+        for chunk in frame.chunks_exact(Self::CHUNK) {
+            let _ = self.0.process_render_f32(&[chunk], &mut [&mut out]);
+        }
+    }
+
+    /// The mic frame, in place; `delay_ms` is how long the speaker's audio takes to come back
+    /// (playback queue and mic backlog; AEC3 refines it).
+    fn capture(&mut self, frame: &mut [f32], delay_ms: i32) {
+        let _ = self.0.set_stream_delay_ms(delay_ms);
+        for chunk in frame.chunks_exact_mut(Self::CHUNK) {
+            let src: [f32; Self::CHUNK] = chunk.try_into().unwrap();
+            let _ = self.0.process_capture_f32(&[&src], &mut [chunk]);
+        }
+    }
+}
+
 /// The open devices and the codec state; lives on the media thread.
 pub struct Pipeline {
     config: AudioConfig,
@@ -447,6 +491,8 @@ pub struct Pipeline {
     /// Decoded 48 kHz not yet played.
     decoded: Vec<f32>,
     denoiser: Option<Denoiser>,
+    #[cfg(not(target_os = "macos"))]
+    aec: Option<EchoCanceller>,
     tone_phase: f32,
     talk_hold: u32,
     /// The mute state of the last frame (`None` before the first), and the cue left to play.
@@ -508,6 +554,8 @@ impl Pipeline {
             mic: Vec::new(),
             decoded: Vec::new(),
             denoiser: None,
+            #[cfg(not(target_os = "macos"))]
+            aec: None,
             tone_phase: 0.0,
             talk_hold: 0,
             was_muted: None,
@@ -580,6 +628,8 @@ impl Pipeline {
                 // Keep at most 60 ms queued if the mic runs faster than our timer.
                 let excess = self.mic.len().saturating_sub(3 * FRAME_SAMPLES);
                 self.mic.drain(..excess);
+                #[cfg(not(target_os = "macos"))]
+                self.software_echo_cancellation(&mut frame);
                 if muted {
                     // The mic is still drained (no stale audio on unmute), not denoised.
                 } else if self.controls.noise_suppression.load(Ordering::Relaxed) {
@@ -645,6 +695,10 @@ impl Pipeline {
         }
         let gain = volume_gain(self.controls.volume.load(Ordering::Relaxed));
         frame.iter_mut().for_each(|s| *s *= gain);
+        #[cfg(not(target_os = "macos"))]
+        if let Some(aec) = &mut self.aec {
+            aec.render(&frame);
+        }
         (self.stats.late, self.stats.overflow) = (self.jitter.stats.late, self.jitter.stats.overflow);
         if let Some((queue, rs, state)) = &mut self.devices.playback {
             let mut out = Vec::with_capacity(FRAME_SAMPLES * 2);
@@ -656,6 +710,21 @@ impl Pipeline {
             q.drain(..excess);
             self.stats.underruns = state.underruns.load(Ordering::Relaxed);
         }
+    }
+
+    /// AEC3 on the mic frame while echo cancellation is on and the mic is open; it starts
+    /// fresh each time it is turned on.
+    #[cfg(not(target_os = "macos"))]
+    fn software_echo_cancellation(&mut self, frame: &mut [f32]) {
+        let on = self.controls.echo_cancellation.load(Ordering::Relaxed) && self.devices.capture.is_some();
+        if on != self.aec.is_some() {
+            self.aec = on.then(EchoCanceller::new);
+            self.stats.echo_cancelling = on;
+            log::info!("audio: echo cancellation {on} (AEC3)");
+        }
+        let Some(aec) = &mut self.aec else { return };
+        let queued = self.devices.playback.as_ref().map_or(0, |(q, rs, _)| (q.lock().unwrap().len() as f64 * rs.step * 1000.0 / opus::RATE as f64) as i32);
+        aec.capture(frame, queued + (self.mic.len() * 1000 / opus::RATE as usize) as i32 + 20);
     }
 
     /// The stats since the last call (peaks reset; counters are totals).
@@ -700,12 +769,21 @@ impl LevelMeter {
     }
 }
 
+/// PulseAudio's default buffer is about 2 s (seconds of delay before the speaker plays, and
+/// before the mic delivers): ask for 10 ms periods there. CoreAudio's default is already small.
+fn low_latency(config: cpal::StreamConfig) -> cpal::StreamConfig {
+    #[cfg(target_os = "linux")]
+    return cpal::StreamConfig { buffer_size: cpal::BufferSize::Fixed(config.sample_rate / 100), ..config };
+    #[cfg(not(target_os = "linux"))]
+    config
+}
+
 fn open_input(id: Option<&str>) -> Result<(cpal::Stream, Queue, u32), String> {
     open_input_device(find(true, id)?)
 }
 
 fn open_input_device(device: cpal::Device) -> Result<(cpal::Stream, Queue, u32), String> {
-    let config: cpal::StreamConfig = device.default_input_config().map_err(|e| e.to_string())?.into();
+    let config = low_latency(device.default_input_config().map_err(|e| e.to_string())?.into());
     let (rate, channels) = (config.sample_rate, config.channels as usize);
     let queue: Queue = Arc::default();
     let q = queue.clone();
@@ -723,8 +801,9 @@ fn open_input_device(device: cpal::Device) -> Result<(cpal::Stream, Queue, u32),
 
 fn open_output(id: Option<&str>) -> Result<(cpal::Stream, Queue, u32, Arc<PlaybackState>), String> {
     let device = find(false, id)?;
-    let config: cpal::StreamConfig = device.default_output_config().map_err(|e| e.to_string())?.into();
+    let config = low_latency(device.default_output_config().map_err(|e| e.to_string())?.into());
     let (rate, channels) = (config.sample_rate, config.channels as usize);
+    log::debug!("speaker: {config:?}");
     let (mut speaker, queue, state) = Speaker::new(rate);
     let stream = device
         .build_output_stream(
@@ -818,6 +897,43 @@ mod tests {
         controls.set_processing(Processing::default());
         p.next_packet();
         assert!(!p.take_stats().echo_cancelling);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn echo_canceller_removes_the_speakers_echo() {
+        // The mic hears the speaker 60 ms later at half the level; after AEC3 converged
+        // (4 s) the last second should be well below the echo.
+        let mut aec = EchoCanceller::new();
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+        };
+        let far: Vec<f32> = (0..48_000 * 5).map(|_| 0.3 * noise()).collect();
+        let (mut echo, mut out) = (0.0f64, 0.0f64);
+        for (i, frame) in far.chunks_exact(FRAME_SAMPLES).enumerate() {
+            aec.render(frame);
+            let start = (i * FRAME_SAMPLES).saturating_sub(2880);
+            let mut mic: Vec<f32> = (0..FRAME_SAMPLES).map(|n| if i * FRAME_SAMPLES + n >= 2880 { 0.5 * far[start + n] } else { 0.0 }).collect();
+            let before: f64 = mic.iter().map(|s| (*s as f64).powi(2)).sum();
+            aec.capture(&mut mic, 60);
+            if i >= 200 {
+                echo += before;
+                out += mic.iter().map(|s| (*s as f64).powi(2)).sum::<f64>();
+            }
+        }
+        let db = 10.0 * (out / echo).log10();
+        assert!(db < -15.0, "echo only {db:.1} dB down");
+    }
+
+    #[test]
+    fn pipewire_pseudo_devices_and_monitors_are_not_listed() {
+        let linux = cfg!(target_os = "linux");
+        assert!(listed(true, "alsa_input.pci-0000_00_1f.3.analog-stereo"));
+        assert!(listed(false, "alsa_output.pci-0000_00_1f.3.analog-stereo"));
+        assert_eq!(listed(true, "alsa_output.pci-0000_00_1f.3.analog-stereo"), !linux, "a speaker's monitor");
+        assert_eq!(listed(false, "output_default"), !linux);
     }
 
     #[test]

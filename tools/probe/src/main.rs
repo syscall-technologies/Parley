@@ -262,7 +262,7 @@ fn main() {
             let out = args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1));
             rt.block_on(restore_dev_meeting(out.map_or_else(teams_core::calling::dev_meeting_path, Into::into)))
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         Some("share-bench") if args.len() >= 2 => {
             let secs = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20u64);
             let bitrate = args.iter().position(|a| a == "--bitrate").and_then(|i| args.get(i + 1)?.parse().ok());
@@ -873,7 +873,7 @@ async fn in_call(
     // With real or test audio, stay unmuted (an ear test should not go silent for 4 s).
     let toggle_mute = audio == teams_media::audio::AudioConfig::default() && share.is_none() && camera == 0;
     let mut sharing = false;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mut camera_on = false;
     let (mut hand, mut hand_step) = (None::<String>, 0u32);
     use std::time::Duration;
@@ -1002,7 +1002,7 @@ async fn in_call(
                 }
                 // Camera from 3 s after acceptance until 12 s before the end, in `camera` on → off
                 // cycles, each followed by a 6 s pause. Always the synthetic pattern.
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 if let (true, Some(m)) = (camera > 0, running.as_ref()) {
                     let cycle = (secs.saturating_sub(15) / camera).max(8);
                     let pause = (after.saturating_sub(3) % cycle) + 6 >= cycle || after.saturating_sub(3) / cycle >= camera;
@@ -1166,14 +1166,9 @@ impl Watch {
     fn dump(&self, tag: &str, log: &impl Fn(String)) {
         let (Some(dir), Some(frames)) = (std::env::var_os("PROBE_VIDEO_DUMP"), &self.frames) else { return };
         for (mid, slot) in frames.take() {
-            #[cfg(target_os = "macos")]
-            {
-                let path = std::path::Path::new(&dir).join(format!("mid{mid}{tag}.pgm"));
-                let r = std::fs::write(&path, slot.frame.luma_pgm());
-                log(format!("video: mid {mid} frame {:?} (csrc {:?}, {} decoded) -> {} {r:?}", slot.frame.size(), slot.csrc, slot.decoded, path.display()));
-            }
-            #[cfg(not(target_os = "macos"))]
-            let _ = (&dir, tag, mid, slot, log);
+            let path = std::path::Path::new(&dir).join(format!("mid{mid}{tag}.pgm"));
+            let r = std::fs::write(&path, slot.frame.luma_pgm());
+            log(format!("video: mid {mid} frame {:?} (csrc {:?}, {} decoded) -> {} {r:?}", slot.frame.size(), slot.csrc, slot.decoded, path.display()));
         }
     }
 }
@@ -1297,7 +1292,7 @@ fn share_stats(s: &teams_media::ShareStats) -> String {
 
 /// The sharing pipeline without a call: SCK → VideoToolbox → H.264 RTP payloads, at a fixed
 /// bitrate (as if the network allowed it). Prints the counters every 5 s.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn share_bench(target: &str, secs: u64, bitrate: Option<u32>, quality: teams_media::share::Quality, ramp: bool, dump: Option<&str>) -> Result<()> {
     use std::io::Write;
     use std::sync::Arc;
@@ -1325,7 +1320,7 @@ fn share_bench(target: &str, secs: u64, bitrate: Option<u32>, quality: teams_med
             controls.fps.store(fps(bitrate), Ordering::Relaxed);
         }
         if let Some(why) = capture.stopped() {
-            println!("share-bench: ScreenCaptureKit stopped: {why}");
+            println!("share-bench: capture stopped: {why}");
             break;
         }
         if let Ok(f) = rx.recv_timeout(std::time::Duration::from_millis(100)) {
@@ -1353,14 +1348,14 @@ fn share_bench(target: &str, secs: u64, bitrate: Option<u32>, quality: teams_med
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 type ShareSource = teams_media::screen::Source;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 type ShareSource = String;
 
 /// `display` is the main display; anything else is a window title (substring). Boss's rule
 /// for automated runs: only a synthetic window we created (`tools/share-test-window.swift`).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn share_source(target: &str) -> Result<ShareSource> {
     use teams_media::screen::{self, SourceKind};
     if target == screen::SYNTHETIC {
@@ -1378,7 +1373,7 @@ fn share_source(target: &str) -> Result<ShareSource> {
     found.ok_or_else(|| Error::Other(format!("no source matches {target:?}")))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn share_source(_: &str) -> Result<ShareSource> {
     Err(Error::Other("sharing needs macOS".into()))
 }
@@ -1401,22 +1396,22 @@ fn share_quality(args: &[String]) -> teams_media::share::Quality {
     Quality { max_size, max_fps }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn start_share(m: &teams_media::Running, source: &ShareSource, quality: teams_media::share::Quality) -> std::result::Result<(u32, u32), String> {
     m.start_share(source, quality)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn start_share(_: &teams_media::Running, _: &ShareSource, _: teams_media::share::Quality) -> std::result::Result<(u32, u32), String> {
     Err("sharing needs macOS".into())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn source_title(s: &ShareSource) -> String {
     format!("{:?} {}", s.kind, s.title)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn source_title(s: &ShareSource) -> String {
     s.clone()
 }

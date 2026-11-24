@@ -457,7 +457,6 @@ impl Shell {
     }
 
     /// What the menu bar icon shows.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn tray_state(&self, cx: &App) -> crate::tray::State {
         crate::tray::State {
             status: matches!(self.state, State::Ready(_)).then(|| self.my_presence.as_ref().map(|(a, _)| *a)).flatten(),
@@ -1988,15 +1987,12 @@ impl Shell {
                 let t = std::time::Instant::now();
                 let (inputs, outputs) = (teams_media::audio::input_devices(), teams_media::audio::output_devices());
                 log::info!("settings: audio devices listed in {:?}", t.elapsed());
-                #[cfg(target_os = "macos")]
                 let cameras = {
                     let t = std::time::Instant::now();
                     let cameras = teams_media::webcam::devices().into_iter().map(|d| DeviceInfo { id: d.id, name: d.name, is_default: false }).collect();
                     log::info!("settings: cameras listed in {:?}", t.elapsed());
                     cameras
                 };
-                #[cfg(not(target_os = "macos"))]
-                let cameras = Vec::new();
                 (inputs, outputs, cameras)
             });
             cx.spawn(async move |this, cx| {
@@ -4109,7 +4105,9 @@ impl Render for Shell {
         let calls = self.calls.clone().filter(|_| self.tab == Tab::Calls);
         let call_screen = self.call.clone().filter(|_| self.call_visible);
         // Teams' call window: the meeting's name in the title (the toolbar strip shows it too).
-        let window_title = call_screen.as_ref().map(|c| c.read(cx).title()).unwrap_or_default();
+        // Linux: the window manager's title bar shows it, so it is never empty there.
+        let none = if cfg!(target_os = "linux") { crate::APP_NAME } else { "" };
+        let window_title = call_screen.as_ref().map(|c| c.read(cx).title()).unwrap_or_else(|| none.into());
         window.set_window_title(&window_title);
         let prejoin = self.prejoin.as_ref().map(|(p, _)| p.clone());
         let palette = theme::palette(cx);

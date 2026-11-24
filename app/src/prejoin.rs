@@ -66,7 +66,6 @@ impl Choices {
 struct Starts(u64);
 
 impl Starts {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn begin(&mut self) -> u64 {
         self.0 += 1;
         self.0
@@ -76,7 +75,6 @@ impl Starts {
         self.0 += 1;
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn current(&self, n: u64) -> bool {
         self.0 == n
     }
@@ -116,7 +114,6 @@ pub fn preview_size(column_w: f32, window_h: f32) -> (f32, f32) {
 pub fn warm_up_devices() {
     std::thread::spawn(|| {
         let t0 = std::time::Instant::now();
-        #[cfg(target_os = "macos")]
         let _ = teams_media::webcam::devices();
         let _ = (teams_media::audio::input_devices(), teams_media::audio::output_devices());
         log::info!(target: "join", "devices warmed up in {} ms", t0.elapsed().as_millis());
@@ -148,7 +145,6 @@ pub struct PreJoinView {
     /// The meter's fill, falling back slowly.
     level: f32,
     mic_error: Option<String>,
-    #[cfg(target_os = "macos")]
     capture: Option<teams_media::webcam::Capture>,
     starts: Starts,
     preview: PreviewSlot,
@@ -160,10 +156,7 @@ impl PreJoinView {
     pub fn new(title: SharedString, settings: Settings, cx: &mut Context<Self>) -> Self {
         let t0 = std::time::Instant::now();
         let ms = || t0.elapsed().as_millis();
-        #[cfg(target_os = "macos")]
         let cameras = teams_media::webcam::devices().into_iter().map(|d| DeviceInfo { id: d.id, name: d.name, is_default: false }).collect();
-        #[cfg(not(target_os = "macos"))]
-        let cameras = Vec::new();
         // The preview and the meter, one redraw per tick at most.
         cx.spawn(async move |this, cx| {
             loop {
@@ -187,7 +180,6 @@ impl PreJoinView {
             meter: None,
             level: 0.0,
             mic_error: None,
-            #[cfg(target_os = "macos")]
             capture: None,
             starts: Starts::default(),
             preview: PreviewSlot::default(),
@@ -247,7 +239,6 @@ impl PreJoinView {
         cx.notify();
     }
 
-    #[cfg(target_os = "macos")]
     fn start_camera(&mut self, cx: &mut Context<Self>) {
         use teams_media::{share, webcam};
         self.camera_error = None;
@@ -277,17 +268,9 @@ impl PreJoinView {
         .detach();
     }
 
-    #[cfg(not(target_os = "macos"))]
-    fn start_camera(&mut self, cx: &mut Context<Self>) {
-        self.choices.camera = false;
-        self.camera_error = Some("no camera support on this platform yet".into());
-        cx.notify();
-    }
-
     /// The device stops (off the UI thread) and the picture goes.
     fn stop_camera(&mut self, cx: &mut Context<Self>) {
         self.starts.cancel();
-        #[cfg(target_os = "macos")]
         if let Some(capture) = self.capture.take() {
             cx.background_executor().spawn(async move { drop(capture) }).detach();
         }

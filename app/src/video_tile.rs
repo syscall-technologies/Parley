@@ -151,20 +151,73 @@ pub fn tile(id: (&'static str, usize), size: (f32, f32), person: &Person, frame:
         .into_any_element()
 }
 
-/// A decoded frame, drawn by the GPU straight from its IOSurface.
-#[cfg(target_os = "macos")]
+/// A decoded frame: drawn by the GPU straight from its IOSurface (macOS), or uploaded from its
+/// BGRA rows (Linux).
 pub type Frame = teams_media::decode::Frame;
-#[cfg(not(target_os = "macos"))]
-pub type Frame = ();
 
 #[cfg(target_os = "macos")]
 pub fn picture(frame: Frame, fit: ObjectFit) -> AnyElement {
     gpui::surface(frame.0).object_fit(fit).absolute().inset_0().into_any_element()
 }
 
+/// Each frame is a new image in gpui's atlas: the one it replaces (same stream) is dropped from
+/// the atlas once the new one is drawn, or the textures would pile up at 30 per second. Painted
+/// by hand: gpui's `img` gives itself the picture's aspect ratio, so at 100% width a share
+/// overflowed the stage instead of fitting in it.
 #[cfg(not(target_os = "macos"))]
-pub fn picture(_: Frame, _: ObjectFit) -> AnyElement {
-    div().into_any_element()
+pub fn picture(frame: Frame, fit: ObjectFit) -> AnyElement {
+    let image = images::image_for(&frame);
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, cx| {
+            let fitted = fit.get_bounds(bounds, image.size(0));
+            let _ = window.paint_image(bounds, fitted, Default::default(), image, 0, false);
+            images::drop_replaced(window, cx);
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
+#[cfg(not(target_os = "macos"))]
+mod images {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use gpui::RenderImage;
+
+    use super::Frame;
+
+    thread_local! {
+        /// The image shown per stream (frame `source`), by its pixels' address; and the ones it replaced.
+        static IMAGES: RefCell<(HashMap<u64, (usize, Arc<RenderImage>)>, Vec<Arc<RenderImage>>)> = RefCell::default();
+    }
+
+    pub fn image_for(frame: &Frame) -> Arc<RenderImage> {
+        let key = Arc::as_ptr(&frame.bgra) as usize;
+        IMAGES.with_borrow_mut(|(shown, replaced)| {
+            if let Some((k, image)) = shown.get(&frame.source)
+                && *k == key
+            {
+                return image.clone();
+            }
+            // shortcut: one copy of the pixels per new frame; upgrade to a texture upload API if gpui gets one.
+            let pixels = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra.to_vec()).unwrap_or_default();
+            let image = Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]));
+            if let Some((_, old)) = shown.insert(frame.source, (key, image.clone())) {
+                replaced.push(old);
+            }
+            image
+        })
+    }
+
+    pub fn drop_replaced(window: &mut gpui::Window, cx: &mut gpui::App) {
+        for image in IMAGES.with_borrow_mut(|(_, replaced)| std::mem::take(replaced)) {
+            cx.drop_image(image, Some(window));
+        }
+    }
 }
 
 /// Pixels to f32, for the layout maths.
