@@ -945,6 +945,7 @@ mod tests {
     /// A Join with the views' pattern: hover state kept in the view, read by the click.
     struct JoinProbe {
         hovered: bool,
+        armed: bool,
         /// The old pattern (a `Cell` made in `render`), which the next frame resets.
         per_render: bool,
         pressed: Vec<Option<&'static str>>,
@@ -961,7 +962,8 @@ mod tests {
                     .on_click(cx.listener(move |view, event, _, _| view.pressed.push(join_activation(event, hovered.get()))))
             } else {
                 join.on_hover(cx.listener(|view, h: &bool, _, _| view.hovered = *h))
-                    .on_click(cx.listener(|view, event, _, _| view.pressed.push(join_activation(event, view.hovered))))
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, _, _, _| view.armed = view.hovered))
+                    .on_click(cx.listener(|view, event, _, _| view.pressed.push(join_activation(event, view.armed))))
             };
             gpui::div().size_full().child(join)
         }
@@ -973,7 +975,7 @@ mod tests {
     fn join_click_survives_a_rerender() {
         let mut app = gpui::TestAppContext::single();
         for per_render in [false, true] {
-            let (view, cx) = app.add_window_view(|_, _| JoinProbe { hovered: false, per_render, pressed: Vec::new() });
+            let (view, cx) = app.add_window_view(|_, _| JoinProbe { hovered: false, armed: false, per_render, pressed: Vec::new() });
             let at = gpui::point(gpui::px(250.), gpui::px(250.));
             let none = gpui::Modifiers::default();
             // gpui's accessibility press: down and up at the centre in one go, no pointer move.
@@ -990,5 +992,23 @@ mod tests {
             let after_frame = if per_render { None } else { Some("mouse click") };
             assert_eq!(pressed, vec![None, after_frame], "per_render: {per_render}");
         }
+    }
+
+    /// Boss's "1–4 clicks before pre-join opens": the pointer moves a pixel while the button is
+    /// held, and gpui reports that as "not hovered". The hover at mouse down decides.
+    #[test]
+    fn join_click_with_a_jitter_is_taken() {
+        let mut app = gpui::TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, _| JoinProbe { hovered: false, armed: false, per_render: false, pressed: Vec::new() });
+        let (at, nudged) = (gpui::point(gpui::px(250.), gpui::px(250.)), gpui::point(gpui::px(251.), gpui::px(250.)));
+        let (button, none) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_move(at, None, none);
+        cx.run_until_parked();
+        cx.simulate_mouse_down(at, button, none);
+        cx.simulate_mouse_move(nudged, Some(button), none);
+        cx.run_until_parked();
+        assert!(!view.read_with(cx, |v, _| v.hovered), "gpui reports the held button as not hovered");
+        cx.simulate_mouse_up(nudged, button, none);
+        assert_eq!(view.read_with(cx, |v, _| v.pressed.clone()), vec![Some("mouse click")]);
     }
 }

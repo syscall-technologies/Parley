@@ -108,6 +108,19 @@ pub fn preview_size(column_w: f32, window_h: f32) -> (f32, f32) {
     (h * 16. / 9., h)
 }
 
+/// A process's first camera and audio device listing takes about a second (AVFoundation and
+/// CoreAudio load their plug-ins), and the pre-join screen lists them on the UI thread. Done
+/// once at launch on its own thread, so the first Join opens the screen at once too.
+pub fn warm_up_devices() {
+    std::thread::spawn(|| {
+        let t0 = std::time::Instant::now();
+        #[cfg(target_os = "macos")]
+        let _ = teams_media::webcam::devices();
+        let _ = (teams_media::audio::input_devices(), teams_media::audio::output_devices());
+        log::info!(target: "join", "devices warmed up in {} ms", t0.elapsed().as_millis());
+    });
+}
+
 /// Join now was pressed.
 pub struct JoinNow(pub JoinOptions);
 
@@ -143,6 +156,8 @@ pub struct PreJoinView {
 
 impl PreJoinView {
     pub fn new(title: SharedString, settings: Settings, cx: &mut Context<Self>) -> Self {
+        let t0 = std::time::Instant::now();
+        let ms = || t0.elapsed().as_millis();
         #[cfg(target_os = "macos")]
         let cameras = teams_media::webcam::devices().into_iter().map(|d| DeviceInfo { id: d.id, name: d.name, is_default: false }).collect();
         #[cfg(not(target_os = "macos"))]
@@ -157,12 +172,15 @@ impl PreJoinView {
             }
         })
         .detach();
+        log::info!(target: "join", "prejoin: +{} ms cameras listed", ms());
+        let (inputs, outputs) = (teams_media::audio::input_devices(), teams_media::audio::output_devices());
+        log::info!(target: "join", "prejoin: +{} ms audio devices listed", ms());
         let mut view = Self {
             title,
             settings,
             choices: Choices::default(),
-            inputs: teams_media::audio::input_devices(),
-            outputs: teams_media::audio::output_devices(),
+            inputs,
+            outputs,
             cameras,
             meter: None,
             level: 0.0,
@@ -175,6 +193,7 @@ impl PreJoinView {
             camera_error: None,
         };
         view.open_mic();
+        log::info!(target: "join", "prejoin: +{} ms mic meter open", ms());
         view
     }
 

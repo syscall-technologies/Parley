@@ -66,6 +66,7 @@ fn main() {
             }
         });
     }
+    prejoin::warm_up_devices();
     let app = gpui_platform::application().with_assets(gpui_kit_assets::AllAssets);
     // Clicking the Dock icon with no window open brings the main window back.
     app.on_reopen(show_main_window);

@@ -236,6 +236,9 @@ pub struct ConversationView {
     /// The pointer is over that Join (gpui's hover state, for `call::join_activation`). Kept here
     /// because gpui only reports hover changes: state made in `render` would reset on every frame.
     join_hovered: bool,
+    /// `join_hovered` when the button went down: a 1 px move while it is held reports "not
+    /// hovered" in gpui, which dropped real clicks (Boss needed 1–4 clicks).
+    join_armed: bool,
     last_read: Option<String>,
     /// Our window is in front (read receipts wait until it is).
     window_active: bool,
@@ -350,6 +353,7 @@ impl ConversationView {
             manage: None,
             headerless: false,
             join_hovered: false,
+            join_armed: false,
             last_read: None,
             window_active,
             profile_card: None,
@@ -2847,8 +2851,10 @@ impl Render for ConversationView {
                 let (button, browser) = match join {
                     MeetingJoin::InApp(meeting, url) => {
                         let title = self.title.clone();
-                        let button = button.on_hover(cx.listener(|view, h: &bool, _, _| view.join_hovered = *h)).on_click(cx.listener(
-                            move |view, event, _, cx| match crate::call::join_activation(event, view.join_hovered) {
+                        let button = button
+                            .on_hover(cx.listener(|view, h: &bool, _, _| view.join_hovered = *h))
+                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, _, _, _| view.join_armed = view.join_hovered))
+                            .on_click(cx.listener(move |view, event, _, cx| match crate::call::join_activation(event, view.join_armed) {
                                 Some(how) => cx.emit(JoinMeeting {
                                     meeting: meeting.clone(),
                                     title: title.clone(),
