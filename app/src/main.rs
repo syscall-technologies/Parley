@@ -18,7 +18,7 @@ mod search;
 mod self_view;
 mod settings;
 mod settings_window;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod share_picker;
 mod conversation;
 mod links;

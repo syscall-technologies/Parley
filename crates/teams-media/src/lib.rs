@@ -20,6 +20,9 @@ pub mod msdp;
 pub mod opus;
 #[cfg(target_os = "macos")]
 pub mod screen;
+#[cfg(target_os = "linux")]
+#[path = "screen_linux.rs"]
+pub mod screen;
 pub mod share;
 #[cfg(target_os = "macos")]
 pub mod decode;
@@ -760,16 +763,16 @@ impl Requests {
 }
 
 enum ShareCmd {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     Start(Box<Sharing>),
     Stop,
     /// The MP's `controlVideoStreaming` for our share.
     Request(Vec<camera::Layer>),
 }
 
-/// One share on the media thread: the capture (macOS), its encoded frames and the adapter.
+/// One share on the media thread: the capture, its encoded frames and the adapter.
 struct Sharing {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     capture: screen::Capture,
     frames: Receiver<share::Encoded>,
     controls: Arc<share::Controls>,
@@ -783,15 +786,15 @@ impl Sharing {
     }
 
     fn capture_stopped(&self) -> Option<String> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         return self.capture.stopped();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         None
     }
 
     #[allow(unused_variables)]
     fn capture_stats(&self, s: &mut ShareStats) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let c = self.capture.stats();
             s.captured = c.complete.load(Ordering::Relaxed);
@@ -901,7 +904,7 @@ pub struct Running {
     stop: Arc<AtomicBool>,
     controls: Arc<audio::Controls>,
     share: Sender<ShareCmd>,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     share_ok: bool,
     /// Routes the MP's requests for our share and camera.
     requests: Requests,
@@ -940,7 +943,7 @@ impl CameraStart {
 impl Running {
     /// Starts capturing and sending `source` on mid 11 within the `quality` caps and returns
     /// the encoded size. The signaling (`Call::start_sharing`) follows once this succeeds.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn start_share(&self, source: &screen::Source, quality: share::Quality) -> Result<(u32, u32), String> {
         if !self.share_ok {
             return Err("the media processor did not accept H.264 on the sharing line".into());

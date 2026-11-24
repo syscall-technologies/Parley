@@ -159,7 +159,7 @@ impl Pipeline {
         let bitrate = rate.bitrate.load(Ordering::Relaxed);
         if self.encoder.as_ref().is_none_or(|e| e.size != size) {
             // A new encoder starts with a keyframe.
-            match Encoder::new(size, bitrate, fps) {
+            match Encoder::new(size, bitrate, fps, crate::encode_sw::Content::Camera) {
                 Ok(e) => (self.encoder, self.logged) = (Some(e), (0, 0)),
                 Err(e) => {
                     self.stats.encode_errors.fetch_add(1, Ordering::Relaxed);

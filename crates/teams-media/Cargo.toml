@@ -27,6 +27,8 @@ cpal = { version = "0.18", default-features = false, features = ["pipewire"] }
 # The camera: V4L2, and MJPEG (what laptop webcams send above 360p at 30 fps) in pure Rust.
 v4l = "0.14"
 zune-jpeg = "0.5"
+# Screen sharing on X11: MIT-SHM and RandR monitors (gpui's own X11 client already pulls it in).
+x11rb = { version = "0.13", features = ["shm", "randr"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

@@ -307,3 +307,16 @@ pub fn clipboard_html() -> Option<String> {
 pub fn clipboard_html() -> Option<String> {
     None
 }
+
+/// No outline on Linux yet (it would need a click-through override-redirect window).
+#[cfg(not(target_os = "macos"))]
+pub struct ShareOutline;
+
+#[cfg(not(target_os = "macos"))]
+impl ShareOutline {
+    pub fn new(_: &teams_media::screen::Source) -> Option<Self> {
+        None
+    }
+
+    pub fn follow(&self) {}
+}

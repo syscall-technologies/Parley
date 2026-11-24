@@ -6,7 +6,7 @@
 //! needs (YUYV, JPEG's YCbCr, the self view's BGRA). docs/calling.md §31.
 
 use openh264::OpenH264API;
-use openh264::encoder::{BitRate, Encoder as OpenH264, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, Profile, RateControlMode, UsageType};
+use openh264::encoder::{BitRate, Encoder as OpenH264, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, Profile, RateControlMode, UsageType, VuiConfig};
 use openh264::formats::YUVSlices;
 use openh264_sys2::{ENCODER_OPTION_BITRATE, ENCODER_OPTION_FRAME_RATE, ENCODER_OPTION_MAX_BITRATE, SPATIAL_LAYER_ALL, TagBitrateInfo};
 
@@ -159,6 +159,14 @@ fn scale(src: &[u8], stride: usize, step: usize, offset: usize, sw: usize, sh: u
     }
 }
 
+/// What an encoder is for: the camera (BT.601, what webcams deliver) or a screen (BT.709,
+/// what we convert to, as macOS signals).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Content {
+    Camera,
+    Screen,
+}
+
 /// One stream's encoder at a fixed size; the bitrate and frame rate change live.
 pub struct Encoder {
     inner: OpenH264,
@@ -170,16 +178,22 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    pub fn new(size: (u32, u32), bitrate: u32, fps: u32) -> Result<Self, String> {
+    pub fn new(size: (u32, u32), bitrate: u32, fps: u32, content: Content) -> Result<Self, String> {
+        let (usage, vui) = match content {
+            Content::Camera => (UsageType::CameraVideoRealTime, VuiConfig::bt601()),
+            Content::Screen => (UsageType::ScreenContentRealTime, VuiConfig::bt709()),
+        };
         let config = EncoderConfig::new()
-            .usage_type(UsageType::CameraVideoRealTime)
+            .usage_type(usage)
+            // Signalled in the SPS, so decoders don't have to guess the matrix.
+            .vui(vui)
             .profile(Profile::Baseline)
             .rate_control_mode(RateControlMode::Bitrate)
             .bitrate(BitRate::from_bps(bitrate.max(1)))
             .max_frame_rate(FrameRate::from_hz(fps.max(1) as f32))
             // Keyframes only when asked (PLI/FIR, a new request): no periodic ones, like VideoToolbox here.
             .intra_frame_period(IntraFramePeriod::from_num_frames(0))
-            .skip_frames(true)
+            .skip_frames(false)
             .num_threads(1);
         let inner = OpenH264::with_api_config(OpenH264API::from_source(), config).map_err(|e| e.to_string())?;
         Ok(Self { inner, size: (size.0 & !1, size.1 & !1), bitrate, fps, i420: Vec::new(), annex_b: Vec::new() })
@@ -293,7 +307,7 @@ mod tests {
                 f.y[row * 1280 + x] = if x < 640 { 20 } else { 230 };
             }
         }
-        let mut enc = Encoder::new((640, 360), 500_000, 30).unwrap();
+        let mut enc = Encoder::new((640, 360), 500_000, 30, Content::Camera).unwrap();
         let mut dec = crate::decode::Decoder::new();
         for n in 0..3 {
             let (data, key) = enc.encode(&f.planes(), n == 0).unwrap().expect("not skipped");
