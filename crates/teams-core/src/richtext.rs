@@ -222,6 +222,23 @@ re!(MD_INLINE_CODE, r"`([^`\n]+)`");
 // Runs on escaped text: `&amp;` may be part of a URL, `&quot;` (an escaped `"`) ends it.
 re!(URL, r#"https?://(?:[^\s<>"&]|&amp;)+[^\s<>".,;:!?)\]&]"#);
 
+re!(BARE_LINK, r#"<a href="([^"]+)">([^<]+)</a>"#);
+
+/// Bare autolinks (text = the URL) that `label` names become Teams' message-link anchors:
+/// `<a href rel title target>Sender: preview...</a>`, as Teams sends a pasted message link.
+/// `label` gets the unescaped URL and returns plain text.
+pub fn pretty_message_links(html: &str, label: &dyn Fn(&str) -> Option<String>) -> String {
+    BARE_LINK
+        .replace_all(html, |c: &regex::Captures| {
+            let (href, text) = (&c[1], &c[2]);
+            match (href == text).then(|| label(&href.replace("&amp;", "&"))).flatten() {
+                Some(l) => format!(r#"<a href="{href}" rel="noreferrer noopener" title="{href}" target="_blank">{}</a>"#, escape(&l)),
+                None => c[0].to_string(),
+            }
+        })
+        .into_owned()
+}
+
 /// Composer text → Teams message HTML. Supports a small markdown subset:
 /// paragraphs (blank line), line breaks, ```code blocks```, `inline code`,
 /// **bold**, _italic_ and bare URLs. `@Name` mentions are handled by the caller.
@@ -957,6 +974,14 @@ mod tests {
         assert_eq!(compose_html("a\nb\n\nc"), "<p>a<br>b</p><p>c</p>");
         assert_eq!(compose_html("**bold** and _it_ <x>"), "<p><b>bold</b> and <i>it</i> &lt;x&gt;</p>");
         assert_eq!(compose_html("run `ls **x**` now"), "<p>run <code>ls **x**</code> now</p>");
+        let link = |u: &str| (u == "https://t/l/message/1?a=1&b=2").then(|| "Ann: hi <you>".to_string());
+        assert_eq!(
+            pretty_message_links(&compose_html("see https://t/l/message/1?a=1&b=2 and https://x/y"), &link),
+            r#"<p>see <a href="https://t/l/message/1?a=1&amp;b=2" rel="noreferrer noopener" title="https://t/l/message/1?a=1&amp;b=2" target="_blank">Ann: hi &lt;you&gt;</a> and <a href="https://x/y">https://x/y</a></p>"#
+        );
+        // An anchor with its own text (e.g. Teams' already pretty one) is left alone.
+        let named = r#"<a href="https://t/l/message/1?a=1&amp;b=2">here</a>"#;
+        assert_eq!(pretty_message_links(named, &link), named);
         assert_eq!(compose_html("see https://a.b/c?d=1."), r#"<p>see <a href="https://a.b/c?d=1">https://a.b/c?d=1</a>.</p>"#);
         assert_eq!(compose_html("x\n```sh\nls -la\n```\ny"), "<p>x</p><pre><code>ls -la</code></pre><p>y</p>");
         assert_eq!(compose_html("snake_case_name stays"), "<p>snake_case_name stays</p>");

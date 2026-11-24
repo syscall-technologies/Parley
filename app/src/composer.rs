@@ -48,6 +48,8 @@ pub struct Composer {
     groups: Vec<Mention>,
     input: Entity<TextareaState>,
     mentions: Vec<Mention>,
+    /// Pasted Teams message links, shown as their "Sender: preview" text: (text, URL).
+    links: Vec<(String, String)>,
     /// Current `@query` being typed, if any.
     mention_query: Option<String>,
     images: Vec<(PastedImage, Arc<Image>)>,
@@ -74,6 +76,7 @@ impl EventEmitter<EditLast> for Composer {}
 struct Kept {
     text: String,
     mentions: Vec<Mention>,
+    links: Vec<(String, String)>,
     images: Vec<(PastedImage, Arc<Image>)>,
     files: Vec<FileChip>,
     editing: Option<Message>,
@@ -152,6 +155,7 @@ impl Composer {
             groups: Vec::new(),
             input,
             mentions: Vec::new(),
+            links: Vec::new(),
             mention_query: None,
             images: Vec::new(),
             files: Vec::new(),
@@ -281,8 +285,19 @@ impl Composer {
         true
     }
 
-    /// Paste handler: images are attached (shown as thumbnails until sent).
-    pub fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+    /// Paste handler: images are attached (shown as thumbnails until sent); a Teams message link
+    /// goes in as its "Sender: preview" text, like Teams (from the copied HTML, else the cache).
+    pub fn paste(&mut self, item: &ClipboardItem, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(url) = item.text().map(|t| t.trim().to_string()).filter(|t| crate::links::target(t).is_some_and(|t| t.message.is_some())) {
+            let label = crate::platform::clipboard_html().and_then(|h| crate::links::anchor_text(&h, &url)).or_else(|| self.backend.link_label(&url));
+            if let Some(label) = label {
+                self.links.push((label.clone(), url));
+                // After the paste action returns: the text area is still busy with it.
+                let input = self.input.clone();
+                window.defer(cx, move |window, cx| input.update(cx, |input, cx| input.insert(label, window, cx)));
+                return true;
+            }
+        }
         let mut handled = false;
         for entry in item.entries() {
             if let ClipboardEntry::Image(image) = entry {
@@ -392,6 +407,7 @@ impl Composer {
         let kept = Kept {
             text: text.clone(),
             mentions: self.mentions.clone(),
+            links: self.links.clone(),
             images: self.images.clone(),
             files: self.files.clone(),
             editing: self.editing.clone(),
@@ -405,6 +421,7 @@ impl Composer {
                 Draft {
                     text,
                     mentions: std::mem::take(&mut self.mentions),
+                    links: std::mem::take(&mut self.links),
                     images: self.images.drain(..).map(|(p, _)| p).collect(),
                     files: self.files.drain(..).filter_map(|f| match f.upload {
                         Upload::Done(entry) => Some(entry),
@@ -443,6 +460,7 @@ impl Composer {
         }
         self.input.update(cx, |input, cx| input.set_value(kept.text, window, cx));
         self.mentions = kept.mentions;
+        self.links = kept.links;
         self.images = kept.images;
         self.files = kept.files;
         self.editing = kept.editing;
@@ -690,8 +708,8 @@ impl Render for Composer {
                     .border_color(theme.input)
                     .bg(theme.background)
                     .when(self.editing.is_some() || self.reply_to.is_some() || self.quote.is_some(), |d| d.border_color(theme.primary))
-                    .child(div().flex_1().min_w_0().child(Textarea::new(&self.input).appearance(false).on_paste(move |item, _window, cx| {
-                        paste_target.upgrade().is_some_and(|c| c.update(cx, |c, cx| c.paste(item, cx)))
+                    .child(div().flex_1().min_w_0().child(Textarea::new(&self.input).appearance(false).on_paste(move |item, window, cx| {
+                        paste_target.upgrade().is_some_and(|c| c.update(cx, |c, cx| c.paste(item, window, cx)))
                     })))
                     .child(
                         div()

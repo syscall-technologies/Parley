@@ -274,3 +274,36 @@ fn window_bounds(id: u32) -> Option<(f64, f64, f64, f64)> {
     }
     Some((rect.origin.x, rect.origin.y, rect.size.width, rect.size.height))
 }
+
+/// Puts `text` and `html` on the clipboard together, like a browser copy (Teams' "Copy link":
+/// the URL as text, its "Sender: preview" anchor as HTML). `false` where unsupported.
+#[cfg(target_os = "macos")]
+pub fn copy_rich(text: &str, html: &str) -> bool {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeString};
+    use objc2_foundation::NSString;
+
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    // SAFETY: AppKit's pasteboard type constants.
+    let (html_type, text_type) = unsafe { (NSPasteboardTypeHTML, NSPasteboardTypeString) };
+    pb.setString_forType(&NSString::from_str(html), html_type) && pb.setString_forType(&NSString::from_str(text), text_type)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn copy_rich(_text: &str, _html: &str) -> bool {
+    false
+}
+
+/// The clipboard's HTML, if any (gpui only reads its text).
+#[cfg(target_os = "macos")]
+pub fn clipboard_html() -> Option<String> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeHTML};
+
+    // SAFETY: AppKit's pasteboard type constant.
+    NSPasteboard::generalPasteboard().stringForType(unsafe { NSPasteboardTypeHTML }).map(|s| s.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn clipboard_html() -> Option<String> {
+    None
+}
