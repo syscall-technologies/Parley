@@ -30,6 +30,30 @@ pub fn channel(channel_id: &str, name: &str, group_id: Option<&str>, tenant: Opt
     link
 }
 
+/// A channel's names for a message link, as Teams puts them in it.
+#[derive(Clone, Debug, Default)]
+pub struct ChannelNames {
+    pub group_id: Option<String>,
+    pub team: String,
+    pub channel: String,
+}
+
+/// Link to a message, the shape Teams' "Copy link" gives (the conversation id unencoded, like
+/// Teams): a channel's names its post (`root`, the message itself for a post) and the channel,
+/// a chat's only `context={"contextType":"chat"}`.
+pub fn message(conv: &str, id: &str, root: &str, channel: Option<&ChannelNames>, tenant: &str) -> String {
+    let base = format!("https://teams.microsoft.com/l/message/{conv}/{id}");
+    let Some(c) = channel else { return format!("{base}?context=%7B%22contextType%22%3A%22chat%22%7D") };
+    // Teams encodes names like encodeURIComponent: a space is %20, not +.
+    let name = |s: &str| enc(s).replace('+', "%20");
+    let group = c.group_id.as_deref().map(|g| format!("&groupId={g}")).unwrap_or_default();
+    format!(
+        "{base}?tenantId={tenant}{group}&parentMessageId={root}&teamName={}&channelName={}&createdTime={id}",
+        name(&c.team),
+        name(&c.channel)
+    )
+}
+
 /// Where a Teams deep link points, when the app can show it: a conversation (chat, channel,
 /// team = its General channel) and, for `/l/message`, the message in it. Meeting joins are
 /// [`teams_core::calling::meeting_from_join_url`]'s.
@@ -115,5 +139,26 @@ mod tests {
             super::channel("19:c@thread.tacv2", "Ops Alerts", Some("g1"), Some("t1")),
             "https://teams.microsoft.com/l/channel/19%3Ac%40thread.tacv2/Ops+Alerts?groupId=g1&tenantId=t1"
         );
+    }
+
+    #[test]
+    fn message_links() {
+        use super::{message, ChannelNames};
+        // As Teams copies them (Boss's cache, ids anonymised).
+        let names = ChannelNames { group_id: Some("g1".into()), team: "CI/CD Infrastructure".into(), channel: "ADNOC Private Cloud".into() };
+        let reply = message("19:c@thread.tacv2", "1792740221923", "1792673720113", Some(&names), "t1");
+        assert_eq!(
+            reply,
+            "https://teams.microsoft.com/l/message/19:c@thread.tacv2/1792740221923?tenantId=t1&groupId=g1&parentMessageId=1792673720113&teamName=CI%2FCD%20Infrastructure&channelName=ADNOC%20Private%20Cloud&createdTime=1792740221923"
+        );
+        let chat = message("19:e4e8@thread.v2", "1793642307178", "1793642307178", None, "t1");
+        assert_eq!(chat, "https://teams.microsoft.com/l/message/19:e4e8@thread.v2/1793642307178?context=%7B%22contextType%22%3A%22chat%22%7D");
+        // They open in-app, and the composer sends them as a whole link.
+        assert_eq!(target(&reply), t("19:c@thread.tacv2", Some("1792740221923")));
+        assert_eq!(target(&chat), t("19:e4e8@thread.v2", Some("1793642307178")));
+        let amp = reply.replace('&', "&amp;");
+        for (link, href) in [(&reply, &amp), (&chat, &chat)] {
+            assert_eq!(teams_core::richtext::compose_html(link), format!(r#"<p><a href="{href}">{href}</a></p>"#));
+        }
     }
 }

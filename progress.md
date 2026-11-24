@@ -124,6 +124,15 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-24: "Copy link" on a message
+
+- The message menu (right-click, and "…" on the hover bar) has **Copy link** after Forward, in chats and channels; it puts the link on the clipboard and shows "Link copied". Arrow keys and Enter reach it like the other items.
+- The link is the shape official Teams copies (checked against the links in Boss's cache), built by `links::message` (unit-tested):
+  - Chat: `https://teams.microsoft.com/l/message/19:…@thread.v2/1795515589485?context=%7B%22contextType%22%3A%22chat%22%7D`
+  - Channel: `https://teams.microsoft.com/l/message/19:…@thread.tacv2/{id}?tenantId=…&groupId=…&parentMessageId={post id}&teamName=CI%2FCD%20Infrastructure&channelName=ADNOC%20Private%20Cloud&createdTime={id}` (`parentMessageId` is the post, the message itself for a post; names encoded like `encodeURIComponent`).
+- Pasting: the composer takes it as plain text and sends it autolinked (`<a href=URL>URL</a>`), which Parley opens in-app at the message (existing `links::target`). Official Teams sends the same URL but writes "Sender: message preview…" as the anchor text (seen in the cache: `properties.links` and `cards` stay empty, so the "pretty" text is only the anchor text the sending client chose). Parley doesn't build that text yet; it would need the linked message's sender and text at paste time.
+- Verified live in the dev meeting chat (2 messages: a test message, then its copied link pasted and sent): menu copy, ⌘V into the composer, the sent HTML, and opening the link jumps to and highlights the message. Channel links: format checked by unit test against real Teams links and the menu checked dry in a channel; not copied from a channel in-app. Not checked: the link opening in official Teams.
+
 ## 2026-11-23: two Metal drawables per window; the viewer takes Esc after a click and blocks clicks
 - **Drawables (own commit, easy to revert):** gpui sets `maximumDrawableCount` to 3 and doesn't expose it, so `platform::double_buffer` sets 2 on the window's `CAMetalLayer` via objc after the main and call windows open. `PARLEY_DEBUG_DRAWABLES=3` restores gpui's three for A/B checks, and `PARLEY_DEBUG_WINDOW=<w>x<h>` opens the main window at a given size.
 - **Measured:** optimized build with debug assertions (`CARGO_TARGET_DIR=target/memfix-opt CARGO_PROFILE_DEV_OPT_LEVEL=3`; reads the keychain without a prompt). Window 2560×1410 pt on the 144 Hz 5K display. The long group chat was open, Animations on, with 30 scroll steps. A temporary probe redrew the chat every frame and logged frame intervals per 600 frames; it is not committed.

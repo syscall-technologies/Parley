@@ -75,6 +75,7 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
   - [ ] @mentions, including @team and @channel.
   - [ ] Reactions, edit and delete, reply and forward, pin and save messages.
   - [ ] Read receipts, typing indicators.
+  - [ ] "Copy link" on a message (right-click and the hover bar's "…"), in the exact URL shape Teams copies; built 2026-11-24, to tick once a copied link is opened in official Teams.
   - [ ] Last-read line, "New messages" jump button, slide-up animation for live messages (Boss, 2026-11-23); all animations opt-in via a Settings toggle, off by default.
   - [ ] Chat management: mute, hide, pin chats, rename group chats, add or remove people.
   - [ ] Adaptive Cards and bot messages.

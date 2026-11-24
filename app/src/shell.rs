@@ -2973,6 +2973,11 @@ impl Shell {
             c.meeting_information.as_ref().and_then(|m| m.meeting_join_url.clone())
         });
         let join = crate::call::meeting_join(&conv, join_url.as_deref(), crate::call::dev_meeting(&backend), &backend.tenant);
+        let names = self.data.as_ref().and_then(|d| d.sidebar.channel(&conv)).map(|(team, channel)| crate::links::ChannelNames {
+            group_id: team.group_id().map(Into::into),
+            team: team.display_name.clone(),
+            channel: channel.display_name.clone(),
+        });
         let manage = cx.new(|_| crate::chat_manage::ChatManage::new(backend.clone()));
         let target = conv.clone();
         cx.subscribe(&manage, move |shell, _, e: &crate::chat_manage::ChatCmd, cx| shell.manage_chat(target.clone(), None, Some(e.0.clone()), cx))
@@ -2981,6 +2986,7 @@ impl Shell {
             let mut view = ConversationView::new(backend, conv, title, members, is_channel, active, cx);
             view.set_join(join);
             view.set_groups(groups, team);
+            view.set_channel_names(names);
             view.set_manage(manage);
             view
         });

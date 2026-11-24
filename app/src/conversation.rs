@@ -218,6 +218,8 @@ pub struct ConversationView {
     /// The channel's team id (tags and translation), and the group mentions offered.
     team: Option<String>,
     groups: Vec<chat::Mention>,
+    /// Channels: the names a message's "Copy link" carries.
+    channel_names: Option<crate::links::ChannelNames>,
     /// Channels: the Posts/Files tabs and the info button, drawn by the shell.
     header_extra: Option<Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>>,
     /// Shown instead of the messages and the compose box (a channel's Files tab).
@@ -335,6 +337,7 @@ impl ConversationView {
             join: None,
             team: None,
             groups: Vec::new(),
+            channel_names: None,
             header_extra: None,
             body: None,
             manage: None,
@@ -539,6 +542,10 @@ impl ConversationView {
 
     pub fn set_groups(&mut self, groups: Vec<chat::Mention>, team: Option<String>) {
         (self.groups, self.team) = (groups, team);
+    }
+
+    pub fn set_channel_names(&mut self, names: Option<crate::links::ChannelNames>) {
+        self.channel_names = names;
     }
 
     /// Shows a message translated (Teams' Translate), or its original again.
@@ -1255,8 +1262,10 @@ impl ConversationView {
         };
         // The hover bar stays up while its picker or menu is open (the pointer is over those).
         let bar_open = self.emoji_picker.as_ref().is_some_and(|(m, _)| *m == message.id) || self.bar_menu.as_ref() == Some(&message.id);
+        let root = message.thread_root().unwrap_or(&message.id);
+        let link = crate::links::message(&self.conv, &message.id, root, self.channel_names.as_ref(), &self.backend.tenant);
         let toolbar = (can_act && (self.hovered == Some(ix) || bar_open))
-            .then(|| self.render_toolbar(id.clone(), message_menu(view.clone(), id.clone(), plain.clone(), state), cx).into_any_element());
+            .then(|| self.render_toolbar(id.clone(), message_menu(view.clone(), id.clone(), plain.clone(), link.clone(), state), cx).into_any_element());
         let palette = theme::palette(cx);
         let theme = cx.theme();
         let card = row.card;
@@ -1447,7 +1456,7 @@ impl ConversationView {
         let bubble = if !can_act {
             bubble.into_any_element()
         } else {
-            bubble.context_menu(message_menu(view.clone(), id.clone(), plain, state)).into_any_element()
+            bubble.context_menu(message_menu(view.clone(), id.clone(), plain, link, state)).into_any_element()
         };
 
         let reactions = (!row.reactions.is_empty()).then(|| {
@@ -2236,6 +2245,7 @@ fn message_menu(
     view: WeakEntity<ConversationView>,
     id: SharedString,
     plain: String,
+    link: String,
     state: MenuState,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _window, _cx| {
@@ -2259,7 +2269,16 @@ fn message_menu(
         menu = menu
             .separator()
             .item(item(if state.saved { "Unsave this message" } else { "Save this message" }, |v, m, _, cx| v.toggle_saved(m, cx)))
-            .item(item("Forward", |v, m, _, cx| v.forward(m, cx)));
+            .item(item("Forward", |v, m, _, cx| v.forward(m, cx)))
+            .item({
+                let (view, link) = (view.clone(), link.clone());
+                PopupMenuItem::new("Copy link").on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()));
+                    if let Some(v) = view.upgrade() {
+                        v.update(cx, |v, cx| v.set_notice("Link copied".into(), cx));
+                    }
+                })
+            });
         if state.chat {
             menu = menu
                 .item(item(if state.pinned { "Unpin" } else { "Pin" }, |v, m, _, cx| v.toggle_pin(m, cx)))
