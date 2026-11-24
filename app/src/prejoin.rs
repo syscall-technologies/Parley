@@ -8,7 +8,7 @@
 use crate::theme::{SPACE_HALF, SPACE_2, SPACE_3, SPACE_4, SPACE_8};
 use std::time::Duration;
 
-use gpui::{AnyElement, Context, EventEmitter, FontWeight, ObjectFit, SharedString, Window, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, EventEmitter, FontWeight, Hsla, ObjectFit, SharedString, Window, div, prelude::*, px, rgb};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::switch::Switch;
@@ -23,6 +23,11 @@ use crate::video_tile;
 /// The preview's background, the call stage's (dark in both themes).
 const PREVIEW: u32 = 0x141414;
 const PREVIEW_TEXT: u32 = 0xadadad;
+/// The column's width.
+const COLUMN_W: f32 = 520.;
+/// What sits above and just under the preview (padding, title, the camera and mic toggles), kept
+/// in view under it.
+const AROUND_PREVIEW: f32 = 300.;
 /// Bars in the mic level meter.
 const METER_BARS: usize = 12;
 
@@ -81,6 +86,26 @@ pub fn meter_fill(rms: f32) -> f32 {
         return 0.0;
     }
     ((20.0 * rms.log10() + 60.0) / 60.0).clamp(0.0, 1.0)
+}
+
+/// The mic level meter: `METER_BARS` rising bars, the first `fill` (0–1) of them lit (also the
+/// call's Mic menu).
+pub fn meter(fill: f32, lit: Hsla, unlit: Hsla) -> AnyElement {
+    let lit_bars = (fill * METER_BARS as f32).round() as usize;
+    div()
+        .flex()
+        .items_end()
+        .gap(SPACE_HALF)
+        .h(px(14.))
+        .children((0..METER_BARS).map(|i| div().w(px(4.)).h(px(6. + i as f32 * 0.7)).rounded(px(1.)).bg(if i < lit_bars { lit } else { unlit })))
+        .into_any_element()
+}
+
+/// The preview's size: 16:9 (the camera's shape, never stretched), the column's width, smaller
+/// in a short window so the toggles under it stay in view, never under 192 × 108.
+pub fn preview_size(column_w: f32, window_h: f32) -> (f32, f32) {
+    let h = (column_w * 9. / 16.).min((window_h - AROUND_PREVIEW).max(108.));
+    (h * 16. / 9., h)
 }
 
 /// Join now was pressed.
@@ -292,6 +317,38 @@ impl PreJoinView {
         cx.notify();
     }
 
+    /// A camera effect's switch, applied live like the call's Camera menu.
+    fn effect_switch(&self, id: &'static str, on: bool, set: fn(&mut Settings, bool), cx: &mut Context<Self>) -> AnyElement {
+        Switch::new(id).checked(on).on_change(cx.listener(move |view, v: &bool, _, cx| view.set_processing(|s| set(s, *v), cx))).into_any_element()
+    }
+
+    /// None, Blur, our pictures, the picked one, and "Choose a picture…".
+    fn background_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.settings.camera_effects.background.clone();
+        let choices = crate::self_view::background_choices(&current);
+        let label = choices.iter().find(|(c, _)| *c == current).map_or_else(String::new, |(_, l)| l.clone());
+        let view = cx.entity().downgrade();
+        Button::new("prejoin-background")
+            .outline()
+            .small()
+            .label(label)
+            .dropdown_caret(true)
+            .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |mut menu, _, _| {
+                for (choice, name) in choices.clone() {
+                    let (view, checked) = (view.clone(), choice == current);
+                    menu = menu.item(PopupMenuItem::new(name).checked(checked).on_click(move |_, _, cx| {
+                        let choice = choice.clone();
+                        let _ = view.update(cx, |view, cx| view.set_processing(|s| s.camera_effects.background = choice, cx));
+                    }));
+                }
+                let view = view.clone();
+                menu.item(PopupMenuItem::new("Choose a picture…").on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |_, cx| crate::self_view::pick_picture(cx, |view: &mut Self, bg, cx| view.set_processing(|s| s.camera_effects.background = bg, cx)));
+                }))
+            })
+            .into_any_element()
+    }
+
     /// A Teams-style dropdown, as in Settings → Devices: the current device, the list on click.
     fn picker(&self, kind: &'static str, list: &[DeviceInfo], current: Option<&String>, cx: &mut Context<Self>) -> AnyElement {
         let mut choices = vec![(None, "System default".to_string())];
@@ -316,17 +373,20 @@ impl PreJoinView {
             .into_any_element()
     }
 
-    fn render_preview(&self) -> AnyElement {
+    fn render_preview(&self, window_h: f32) -> AnyElement {
         let frame = self.self_view.frame().filter(|_| self.choices.camera);
         let note = match (&self.camera_error, self.choices.camera) {
             (Some(e), _) => format!("Camera: {e}"),
             (None, true) => "Starting your camera…".to_string(),
             (None, false) => "Your camera is off".to_string(),
         };
+        let (w, h) = preview_size(COLUMN_W, window_h);
         div()
             .relative()
-            .w_full()
-            .h(px(270.))
+            .flex_none()
+            .self_center()
+            .w(px(w))
+            .h(px(h))
             .rounded(px(6.))
             .overflow_hidden()
             .bg(rgb(PREVIEW))
@@ -344,22 +404,14 @@ impl PreJoinView {
 
     fn render_meter(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let lit = (self.level * METER_BARS as f32).round() as usize;
-        div()
-            .flex()
-            .items_end()
-            .gap(SPACE_HALF)
-            .h(px(14.))
-            .children((0..METER_BARS).map(|i| {
-                div().w(px(4.)).h(px(6. + i as f32 * 0.7)).rounded(px(1.)).bg(if self.choices.mic && i < lit { theme.primary } else { theme.border })
-            }))
-            .into_any_element()
+        meter(if self.choices.mic { self.level } else { 0.0 }, theme.primary, theme.border)
     }
 }
 
 impl Render for PreJoinView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let window_h = f32::from(window.viewport_size().height);
         let row = |label: &'static str, control: AnyElement| {
             div().py(SPACE_2).flex().items_center().justify_between().gap(SPACE_4).border_b_1().border_color(theme.border).child(div().text_sm().child(label)).child(control)
         };
@@ -374,16 +426,18 @@ impl Render for PreJoinView {
             .bg(theme.background)
             .flex()
             .justify_center()
+            // Not stretched to the window's height: a short window scrolls instead of squeezing.
+            .items_start()
             .child(
                 div()
-                    .w(px(520.))
+                    .w(px(COLUMN_W))
                     .py(SPACE_8)
                     .flex()
                     .flex_col()
                     .gap(SPACE_3)
                     .child(div().text_xl().font_weight(FontWeight::BOLD).child(self.title.clone()))
                     .child(div().text_sm().text_color(theme.muted_foreground).child("Choose your video and audio options"))
-                    .child(self.render_preview())
+                    .child(self.render_preview(window_h))
                     .child(
                         div()
                             .flex()
@@ -406,6 +460,10 @@ impl Render for PreJoinView {
                     .child(row("Microphone", self.picker("mic", &self.inputs, self.settings.mic_device.as_ref(), cx)))
                     .child(row("Speaker", self.picker("speaker", &self.outputs, self.settings.speaker_device.as_ref(), cx)))
                     .child(row("Camera", self.picker("camera", &self.cameras, self.settings.camera_device.as_ref(), cx)))
+                    .child(row("Mirror my video", self.effect_switch("prejoin-mirror", self.settings.camera_effects.mirror, |s, v| s.camera_effects.mirror = v, cx)))
+                    .child(row("Adjust brightness", self.effect_switch("prejoin-brightness", self.settings.camera_effects.brightness, |s, v| s.camera_effects.brightness = v, cx)))
+                    .child(row("Soft focus", self.effect_switch("prejoin-soft-focus", self.settings.camera_effects.soft_focus, |s, v| s.camera_effects.soft_focus = v, cx)))
+                    .child(row("Background", self.background_picker(cx)))
                     .child(row(
                         "Echo cancellation",
                         Switch::new("prejoin-echo-cancellation")
@@ -463,6 +521,19 @@ mod tests {
         s.cancel();
         let third = s.begin();
         assert!(s.current(third) && !s.current(second));
+    }
+
+    #[test]
+    fn preview_keeps_16_9() {
+        for window_h in [200., 500., 600., 839., 1200., 2000.] {
+            let (w, h) = preview_size(COLUMN_W, window_h);
+            assert!((w / h - 16. / 9.).abs() < 1e-4, "{w}×{h} at {window_h}");
+            assert!(w <= COLUMN_W + 1e-3 && h >= 108.);
+        }
+        // A normal window: the column's full width. A short one: smaller, the toggles in view.
+        assert_eq!(preview_size(COLUMN_W, 839.), (COLUMN_W, COLUMN_W * 9. / 16.));
+        assert_eq!(preview_size(COLUMN_W, 500.).1, 200.);
+        assert_eq!(preview_size(COLUMN_W, 200.).1, 108.);
     }
 
     #[test]

@@ -475,6 +475,7 @@ impl Shell {
     /// Starts a call with the saved devices and shows its screen. One call at a time.
     fn start_call(&mut self, target: CallTarget, title: SharedString, join: JoinOptions, cx: &mut Context<Self>) {
         let Some(backend) = self.backend() else { return };
+        let opened = std::time::Instant::now();
         if self.call.is_some() {
             if !self.show_call_window(cx) {
                 self.call_visible = true;
@@ -496,7 +497,10 @@ impl Shell {
             _ => None,
         };
         let (tx, rx) = mpsc::unbounded_channel();
-        let handle = backend.start_call(target, audio, join.muted, self.settings.share_quality(), self.settings.camera_device.clone(), tx);
+        let controls = std::sync::Arc::new(teams_media::audio::Controls::default());
+        controls.volume.store(self.settings.speaker_volume, std::sync::atomic::Ordering::Relaxed);
+        controls.mute_cue.store(self.settings.mute_sound, std::sync::atomic::Ordering::Relaxed);
+        let handle = backend.start_call(target, audio, controls, join.muted, self.settings.share_quality(), self.settings.camera_device.clone(), tx);
         let view = cx.new(|cx| CallView::new(backend, handle, rx, title, join, self.settings.clone(), cx));
         if let Some((thread, members, organizer)) = chat {
             view.update(cx, |call, _| {
@@ -509,6 +513,8 @@ impl Shell {
             shell.update_settings(cx, |s| {
                 (s.mic_device, s.speaker_device, s.camera_device) = (new.mic_device.clone(), new.speaker_device.clone(), new.camera_device.clone());
                 (s.echo_cancellation, s.noise_suppression) = (new.echo_cancellation, new.noise_suppression);
+                s.speaker_volume = new.speaker_volume;
+                s.camera_effects = new.camera_effects.clone();
             })
         })
         .detach();
@@ -550,6 +556,7 @@ impl Shell {
         }
         self.call = Some(view);
         self.call_visible = self.call_window.is_none();
+        log::info!(target: "join", "call screen opened in {} ms", opened.elapsed().as_millis());
         cx.notify();
     }
 
@@ -583,6 +590,9 @@ impl Shell {
         if self.prejoin.is_some() {
             return;
         }
+        if let Some(b) = self.backend() {
+            b.prepare_call();
+        }
         let settings = self.settings.clone();
         let view = cx.new(|cx| PreJoinView::new(title.clone(), settings, cx));
         cx.subscribe(&view, |shell, _, e: &PreJoinSettings, cx| {
@@ -597,6 +607,9 @@ impl Shell {
         })
         .detach();
         cx.subscribe(&view, |shell, _, _: &PreJoinCancelled, cx| {
+            if let Some(b) = shell.backend() {
+                b.unprepare_call();
+            }
             shell.prejoin = None;
             cx.notify();
         })
@@ -653,6 +666,7 @@ impl Shell {
         })
         .detach();
         self.settings = backend.settings();
+        crate::self_view::apply_effects(&crate::self_view::debug_effects().unwrap_or_else(|| self.settings.camera_effects.clone()));
         // `PARLEY_DEBUG_ZOOM=<percent>` overrides the saved zoom (screenshots).
         let zoom = std::env::var("PARLEY_DEBUG_ZOOM").ok().and_then(|z| z.parse().ok()).unwrap_or(self.settings.zoom);
         Zoom(zoom).apply(cx);
@@ -1908,14 +1922,21 @@ impl Shell {
     }
 
     fn update_settings(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
+        let effects = self.settings.camera_effects.clone();
         f(&mut self.settings);
+        if self.settings.camera_effects != effects {
+            crate::self_view::apply_effects(&self.settings.camera_effects);
+        }
         if let Some(backend) = self.backend() {
             backend.save_settings(&self.settings);
         }
         // The call's Mic and Camera menus show them too.
         if let Some(call) = &self.call {
             let settings = self.settings.clone();
-            call.update(cx, |call, _| call.settings = settings);
+            call.update(cx, |call, _| {
+                call.handle.audio.mute_cue.store(settings.mute_sound, std::sync::atomic::Ordering::Relaxed);
+                call.settings = settings
+            });
         }
         cx.notify();
     }
@@ -2221,6 +2242,15 @@ impl Shell {
                 Switch::new("echo-cancellation")
                     .checked(self.settings.echo_cancellation)
                     .on_change(cx.listener(|shell, v: &bool, _, cx| shell.set_audio_processing(cx, |s| s.echo_cancellation = *v)))
+                    .into_any_element(),
+                theme,
+            ))
+            .child(setting(
+                "Call sounds",
+                "A short sound when you join or leave a call and when you mute or unmute your microphone. Only you hear it.",
+                Switch::new("mute-sound")
+                    .checked(self.settings.mute_sound)
+                    .on_change(cx.listener(|shell, v: &bool, _, cx| shell.update_settings(cx, |s| s.mute_sound = *v)))
                     .into_any_element(),
                 theme,
             ))

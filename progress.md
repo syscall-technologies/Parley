@@ -124,6 +124,72 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-24: call polish: speaking mic, pre-join preview, Stop sharing, join and leave sounds (branch 0xSeb/callpolish)
+- **Speaking mic** (Boss: the toolbar Mic button, not the tile label): unmuted, the Mic button's glyph fills from the bottom in the speaking blue with our voice, in 4 steps (`bar::mic_step`: -40 dBFS lights the first, -10 dBFS fills it), on top of the tile's blue speaking border. `bar::MicLevel` is a view of its own: it reads `Controls::mic_level` at 20 Hz and redraws only when the step changes (nothing while quiet or muted; muted shows mic-off as before).
+- **Pre-join preview:** it was a fixed 270 pt high box in a column stretched to the window's height, so flex shrank it into a strip in a normal window (the picture cropped). Now the column keeps its content height (`items_start`, the page scrolls) and the preview is 16:9 (`prejoin::preview_size`): the column's width, smaller in a short window so the camera and mic toggles stay in view, never under 192 × 108.
+- **Stop sharing:** the toolbar button kept the 58 pt button width, so "Stop sharing" wrapped onto two lines and overflowed the bar. It is now as tall as its neighbours and as wide as its label on one line (red, icon over label).
+- **Join and leave sounds:** our own synthesized chime (`audio::call_chime`): three soft bell-like notes of a C major triad, 90 ms apart, rising when we get connected, falling when a call we were in ends (our Leave or the call ending); about 0.5 s, peaking near the mute cue's level. `audio::play_cue` plays it on its own cpal stream (portable) on the selected speaker at the speaker volume, so the leave chime outlives the call's devices. The Settings toggle "Play sound when muting" is now **Call sounds** (same `mute_sound` setting) and covers both. Automated runs (`PARLEY_DEBUG_CALL_AUDIO`) play no chime.
+- **Verified live** (dev meeting only, 7 runs of about 70 s, each left by itself; shots in `target/tmp/callpolish/`): join and leave chimes logged on the JDS Labs speaker at volume 100 (`cue: 23040 samples`; heard only by whoever sat at the Mac); toolbar Mic filling with the test tone (`mic-toolbar-*`); Stop sharing while sharing the synthetic test window, dark and light (`stop-sharing-*`); pre-join at 900×600 dark and 1600×1100 light with the synthetic camera (`prejoin-*`). The call stage and bar are dark in both themes.
+- **Not verified live:** the Mic fill following a real voice (only the steady test tone; the step mapping is unit-tested), the pre-join with the real camera, a window shorter than 600 pt (unit-tested). Screenshots of covered windows go stale (macOS stops drawing them): a 1900×1150 window kept enough of it visible.
+
+## 2026-11-24: faster meeting join (joinspeed)
+- **Measured** (debug build, private instance, dev meeting only, `PARLEY_DEBUG_OPEN=prejoin:dev:join`: camera on, mic off, Join now after 8 s, left after 60 s; `PARLEY_DEBUG_CALL_AUDIO=silence`). New timing log, off unless asked for: `RUST_LOG=join=info` logs ms since Join now for each step (calling Trouter, offer, epconv, conversationController join, `call/acceptance`, media start, audio devices ready, ICE, DTLS, first RTP, post-join endpoint state, camera, every rosterUpdate) and how long the call screen took to open. Logs are in `target/tmp/joinspeed/`.
+- **Where the time went before**, ms after Join now:
+
+  | step | run 1 | run 2 | run 3 |
+  |---|---|---|---|
+  | calling Trouter connected and registered | 433 | 510 | 321 |
+  | epconv answered | 786 | 1019 | 1231 |
+  | conversationController join answered | 1074 | 1249 | 1387 |
+  | `call/acceptance` (MP answer) | 1748 | 1594 | 1742 |
+  | ICE + DTLS connected, **call screen in the call** | **2000** | **1958** | **2028** |
+  | first rosterUpdate (people on the stage) | 4054 | 3771 | 4088 |
+
+- **Causes:**
+  1. The audio devices were opened on the media thread before ICE started. The silence runs above don't show this. Opening the devices without a call (`probe audio-bench`) took 0.5–1.5 s with your devices (Wave Link Teams mic, JDS DAC, noise suppression), 1.1 s for the defaults and **3.5–3.8 s with echo cancellation (Voice Processing IO)**. All of that came on top of the 2 s.
+  2. Opening the camera (about 0.8 s, AVFoundation) ran inside the call loop, so the first rosterUpdate waited behind it every time.
+  3. The calling Trouter connected only after the click (0.3–0.9 s).
+- **Fixes (no protocol change, same requests in the same order):**
+  1. `teams_media::audio::Opening` opens the devices on their own thread from Join on, beside the signalling. The media thread starts ICE and DTLS at once and takes the pipeline when it is ready (silence until then, nothing while muted). Device and processing changes made before then go through the shared `Controls`.
+  2. `Running::camera_start` opens the camera on a blocking thread, and its result is its own branch of the call loop. Turning the camera off while it opens waits for the open, then stops it.
+  3. `Backend::prepare_call` connects the calling Trouter when the pre-join screen opens. Join takes it, and Cancel unregisters it. The call uses the newest connection if it reconnected meanwhile (`connected_surl`, unit-tested).
+- **After** (same setup, 3 runs):
+
+  | step | run 1 | run 2 | run 3 |
+  |---|---|---|---|
+  | calling Trouter (prepared on the pre-join screen) | 1 | 1 | 1 |
+  | epconv answered | 428 | 643 | 283 |
+  | conversationController join answered | 736 | 864 | 583 |
+  | `call/acceptance` (MP answer) | 1132 | 1382 | 1088 |
+  | ICE + DTLS connected, **call screen in the call** | **1393** | **1699** | **1241** |
+  | first rosterUpdate | 1655 | 1875 | 1460 |
+  | camera on (server told) | 2687 | 2754 | 2345 |
+
+  In the call: **2.0 s → 1.2–1.7 s**. People on the stage: **3.8–4.1 s → 1.5–1.9 s**. With real devices the saving is bigger, because the 0.5–3.8 s device open now overlaps the 1.1–1.4 s of signalling instead of adding to it. What is left is server time (epconv, join, MP answer: about 1.1–1.4 s) plus ICE and DTLS (0.15–0.3 s).
+- **Not verified:**
+  - A join with real audio devices. The live runs used silence, as the brief requires, and the device times come from `probe audio-bench` without a call.
+  - Your 10 s, which I never reproduced: the before runs took 2 s with silence. The gap is probably device open plus camera plus a release/debug difference, but no join was measured on your instance.
+  - Join with the call window popped out: one run, 240 ms to open the window (debug), 2.4 s in the call.
+  - Pre-join Cancel unregistering the prepared Trouter (code path only, not run live).
+- Launches: 9 private instances in all. Presence answered "Endpoint limit exceeded" on the 7th, and the join still worked.
+
+## 2026-11-24: in-call audio: speaker volume, live mic meter, mute sounds, device switching checked
+- **Mic menu** (`app/src/call/bar.rs`): a speaker volume slider under the Speaker list (0–100 %, live while dragging, saved on release as `Settings::speaker_volume`) and the pre-join screen's 12-bar level meter under the Microphone list (`prejoin::meter`, now shared; 20 Hz while the menu is open, also while muted, so you can check the mic before unmuting). The menu scrolls when it is taller than the window (the Echo cancellation switch was cut off before on a 840 pt window).
+- **Audio side** (`teams-media/src/audio.rs`, portable cpal path, no platform API): `Controls` gained `volume` (gain = (v/100)², applied to what we play before resampling), `mic_level` (newest 20 ms RMS) and `mute_cue`. The app now creates the call's `Controls` and keeps them in `CallHandle::audio` (`Media::start` takes them), so the UI reads the level and sets the volume without a command round trip.
+- **Mute/unmute sound** (Boss, added 2026-11-24): our own synthesized cue, two soft 70 ms notes at about -26 dBFS, falling (660 → 440 Hz) on mute, rising on unmute. The pipeline queues it when the mute state changes (toolbar, shortcut and the main window's call bar all go through `Controls::muted`), not on joining muted, and mixes it only into playout, after the encoder's side, so it never reaches the call. Settings → Devices: "Play sound when muting" (on by default).
+- **Verified live** (debug build, private instance, dev meeting, call in the main window via `PARLEY_DEBUG_CALL_WINDOW=off`, scripted with `PARLEY_DEBUG_CLICKS`, 7 runs of 30–75 s, each left the call): mic switched System default → RØDE NT-USB+ → Elgato Wave Link Chat Mix → System default and speaker → MacBook Pro Speakers → JDS Labs Atom DAC → System default, each reopened at once (`audio: devices …` log, no device errors) and `audio_out` kept rising at 50 packets/s throughout; the RØDE and the default mic gave a non-zero `mic_peak` after the switch. The choices were saved (settings row read back). Mute and unmute cues logged `6720 samples to the speaker (open)` on the JDS DAC; `mic_peak` stayed 0 while muted. Volume slider changes were saved (38 %, 51 %). Meter: the test tone (muted, nothing sent) lights 7 of 12 bars. Screenshots: `target/tmp/callaudio/menu-dark-30.png`, `menu-light-30.png` (full menu with meter), `final-dark-21.png`, `final-light-18.png`.
+- **Found while checking:** the MacBook Pro Microphone gave only zeros after the switch: the lid is closed (clamshell), so macOS feeds silence; not a Parley bug. Elgato Wave Link Chat Mix also read 0 (a virtual mix with nothing routed). No device-switch bug found.
+- **Not verified:** that the volume changes what you hear (nobody else talked in the dev meeting, so no received audio; the scaling has unit tests); the cue by ear; a scripted drag of the thumb upwards (synthetic drag events did not move it a second time; clicks on the track and the first drag worked); the call window (pop-out) path, which uses the same `CallView`. Boss's saved mic/speaker/volume were restored after the runs. Two runs sent 2–5 s of the -20 dBFS test tone into the dev meeting before the scripted mute; one run sent about 40 s of the real mic (device switching needs it).
+- Tests: volume gain, cue shape (falling/rising, level, fades), cue only on a change and never encoded, mic level while muted. `cargo test --workspace` and `cargo build -p parley` pass with no new warnings.
+
+## 2026-11-24: camera effects: mirror, brightness, soft focus, background blur and pictures (Camera menu, pre-join)
+- **What:** Teams' Camera menu settings. *Mirror my video* (self view only, on by default), *Adjust brightness*, *Soft focus* (+ strength slider), *Background*: None / Blur / three bundled pictures / *Choose a picture…*. Saved in Settings (`camera_effects`), applied live in the call's Camera menu and on the pre-join screen. Others see the effects (they are applied before the encoder); the mirror stays ours.
+- **How:** `teams_media::effects`, portable Rust on the captured NV12 planes, run on the capture queue; zero cost when off (no copy). Person mask from MediaPipe's selfie segmenter (Apache-2.0, 250 KB) run by our own ~250-line runtime `teams_media::segment` (5.2 ms per mask). tract was tried first and added 14 MB to the binary; ours adds 1.6 MB in all. Details, choice and numbers: docs/calling.md §27.
+- **Measured** (release, dev meeting, synthetic 720p30 camera, probe viewer): CPU off 12.9 % (main 12.6 %), brightness 15.0 %, soft focus 24.2 %, blur 37.8 %, picture 35.7 %; footprint 97 → 116–120 MB with a background.
+- **Verified live** (dev meeting, runs < 2 min, probe `--watch`): what the probe received for each effect (`target/tmp/callvideo/shots/`); brightness on the real (dark) camera lifts the picture's mean luma from 3.8 to 21.6.
+- **Not verified:** segmentation quality on a real person (night, empty room), screenshots of the menu and self view (screen locked), the picture open panel by click. Linux/Windows: portable, but no capture there yet.
+- `PARLEY_DEBUG_CAMERA_FX=brightness,soft:60,blur|image:dusk|image:<path>,nomirror` (not saved).
+
 ## 2026-11-24: message links look like Teams' ("Sender: preview…")
 
 Boss's reference (official Teams, 2026-11-24): Copy link shows a "Copied to clipboard" toast and puts the URL as text plus `<meta charset='utf-8'><div itemprop="teams-copy-link"><a href="URL">Sender: text</a></div>` as HTML on the pasteboard; pasting shows the "Sender: text" link in the composer, and the sent message is `<p><a href="URL" rel="noreferrer noopener" title="URL" target="_blank">Sender: text</a></p>` with nothing else in `properties` (Boss's 11:28 self-chat message, read from the cache).

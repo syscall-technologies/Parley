@@ -135,6 +135,8 @@ pub struct CallView {
     roster: Vec<Participant>,
     muted: bool,
     speaking: bool,
+    /// We got connected (the join chime played): leaving then ends with the leave chime.
+    joined: bool,
     audio_error: Option<String>,
     share_error: Option<String>,
     camera: CameraState,
@@ -162,6 +164,8 @@ pub struct CallView {
     stage: Entity<VideoStage>,
     top: Entity<Part>,
     panel: Entity<Part>,
+    /// The Mic button's icon, filling with our voice (redrawn on its own).
+    mic_level: Entity<bar::MicLevel>,
     side: Side,
     hands: hands::State,
     chat: chat::MeetingChat,
@@ -243,7 +247,9 @@ impl CallView {
         let stage = cx.new(|cx| VideoStage::new(this.clone(), backend.clone(), handle.video.clone(), handle.preview().clone(), cx));
         let top = cx.new(|cx| Part::new(this.clone(), Self::render_top, cx));
         let panel = cx.new(|cx| Part::new(this, Self::render_panel, cx));
+        let mic_level = cx.new(|cx| bar::MicLevel::new(handle.audio.clone(), cx));
         Self {
+            mic_level,
             me: format!("8:orgid:{}", backend.me),
             backend,
             handle,
@@ -252,6 +258,7 @@ impl CallView {
             roster: Vec::new(),
             muted: join.muted,
             speaking: false,
+            joined: false,
             audio_error: None,
             share_error: None,
             camera: CameraState::Off,
@@ -318,6 +325,7 @@ impl CallView {
             CallUpdate::Connected => {
                 if matches!(self.phase, Phase::Connecting) {
                     self.phase = Phase::InCall(Instant::now());
+                    self.chime(true);
                     // The pre-join choice, or the dev aid for automated runs (CPU measurements).
                     if self.camera_at_join || std::env::var_os("PARLEY_DEBUG_CAMERA_ON").is_some() {
                         self.toggle_camera(cx);
@@ -383,6 +391,10 @@ impl CallView {
                     self.picker = None;
                 }
                 let left = matches!(self.phase, Phase::Leaving);
+                // Only a call we were in ends with a chime (not a failed join).
+                if self.joined {
+                    self.chime(false);
+                }
                 self.phase = Phase::Ended(reason.clone());
                 self.speaking = false;
                 // Our own leave closes at once; an error stays readable for a moment.
@@ -395,6 +407,15 @@ impl CallView {
             }
         }
         cx.notify();
+    }
+
+    /// The join or leave chime on our speaker, at its volume (Settings › Call sounds). The
+    /// automated runs' tone or silence plays nothing.
+    fn chime(&mut self, joined: bool) {
+        self.joined = joined;
+        if self.settings.mute_sound && std::env::var_os("PARLEY_DEBUG_CALL_AUDIO").is_none() {
+            teams_media::audio::play_cue(teams_media::audio::call_chime(joined), self.settings.speaker_device.clone(), self.settings.speaker_volume);
+        }
     }
 
     pub fn camera_on(&self) -> bool {
@@ -483,7 +504,11 @@ impl CallView {
     #[cfg(target_os = "macos")]
     fn share_button(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.sharing.is_some() {
+            // As tall as its neighbours, as wide as its label on one line.
             return Self::bar_button_unhovered("call-share", "icons/screen-share-off.svg", "Stop sharing", true)
+                .w_auto()
+                .px(SPACE_2)
+                .whitespace_nowrap()
                 .bg(rgb(LEAVE))
                 .hover(|d| d.bg(rgb(LEAVE)).opacity(0.9))
                 .on_click(cx.listener(|view, _, _, cx| view.stop_sharing(cx)))

@@ -1,10 +1,116 @@
 //! Our camera in the call screen: the Camera button's on/off state and the self-preview tile,
 //! drawn from the captured frames (mirrored, like Teams), not from the network.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
 use gpui::App;
 use teams_media::camera::PreviewSlot;
+use teams_media::effects::{self, Background, Effects, Rgb};
 
+use crate::settings::{CameraBackground, CameraEffects};
 use crate::video_tile::Frame;
+
+/// The bundled backgrounds (our own drawings, `tools/segmodel/backgrounds.py`): name, label, JPEG.
+pub const BACKGROUNDS: [(&str, &str, &[u8]); 3] = [
+    ("dusk", "Dusk", include_bytes!("../assets/backgrounds/dusk.jpg")),
+    ("studio", "Studio", include_bytes!("../assets/backgrounds/studio.jpg")),
+    ("forest", "Forest", include_bytes!("../assets/backgrounds/forest.jpg")),
+];
+
+/// The last decoded background picture, by what it was decoded from.
+static PICTURE: Mutex<Option<(CameraBackground, Arc<Rgb>)>> = Mutex::new(None);
+/// Counts [`apply_effects`] calls, so a slow decode never overrides a newer choice.
+static APPLIED: AtomicU64 = AtomicU64::new(0);
+
+/// Hands the camera settings to the capture (live, any running camera). A background picture
+/// is decoded off the UI thread first; until then the frames go without a background.
+pub fn apply_effects(fx: &CameraEffects) {
+    let n = APPLIED.fetch_add(1, Ordering::SeqCst) + 1;
+    let base = Effects { mirror: fx.mirror, brightness: fx.brightness, soft_focus: if fx.soft_focus { fx.soft_focus_strength.clamp(1, 100) } else { 0 }, background: Background::None };
+    let background = match &fx.background {
+        CameraBackground::None => Background::None,
+        CameraBackground::Blur => Background::Blur,
+        picture => match PICTURE.lock().unwrap().as_ref().filter(|(b, _)| b == picture) {
+            Some((_, rgb)) => Background::Image(rgb.clone()),
+            None => {
+                effects::set(base.clone());
+                let picture = picture.clone();
+                std::thread::spawn(move || {
+                    let Some(rgb) = decode(&picture) else { return };
+                    *PICTURE.lock().unwrap() = Some((picture, rgb.clone()));
+                    if APPLIED.load(Ordering::SeqCst) == n {
+                        effects::set(Effects { background: Background::Image(rgb), ..base });
+                    }
+                });
+                return;
+            }
+        },
+    };
+    effects::set(Effects { background, ..base });
+}
+
+/// `PARLEY_DEBUG_CAMERA_FX=brightness,soft:60,blur|image:dusk|image:<path>,nomirror` replaces the
+/// saved camera effects without saving (private instances, screenshots).
+pub fn debug_effects() -> Option<CameraEffects> {
+    let spec = std::env::var("PARLEY_DEBUG_CAMERA_FX").ok()?;
+    let mut fx = CameraEffects::default();
+    for item in spec.split(',').map(str::trim) {
+        match item.split_once(':') {
+            None if item == "brightness" => fx.brightness = true,
+            None if item == "blur" => fx.background = CameraBackground::Blur,
+            None if item == "nomirror" => fx.mirror = false,
+            Some(("soft", n)) => (fx.soft_focus, fx.soft_focus_strength) = (true, n.parse().unwrap_or(50)),
+            Some(("image", name)) if BACKGROUNDS.iter().any(|b| b.0 == name) => fx.background = CameraBackground::Bundled(name.into()),
+            Some(("image", path)) => fx.background = CameraBackground::File(path.into()),
+            _ => log::warn!("PARLEY_DEBUG_CAMERA_FX: {item}?"),
+        }
+    }
+    Some(fx)
+}
+
+/// The Background choices: none, blur, ours, and the picked picture if there is one.
+pub fn background_choices(current: &CameraBackground) -> Vec<(CameraBackground, String)> {
+    let mut list = vec![(CameraBackground::None, "None".to_string()), (CameraBackground::Blur, "Blur".to_string())];
+    list.extend(BACKGROUNDS.iter().map(|b| (CameraBackground::Bundled(b.0.to_string()), b.1.to_string())));
+    if let CameraBackground::File(path) = current {
+        let name = std::path::Path::new(path).file_name().map_or(path.clone(), |n| n.to_string_lossy().into_owned());
+        list.push((current.clone(), name));
+    }
+    list
+}
+
+/// The open panel for a background picture; `set` gets the choice.
+pub fn pick_picture<V: 'static>(cx: &mut gpui::Context<V>, set: fn(&mut V, CameraBackground, &mut gpui::Context<V>)) {
+    let picked = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Use as background".into()) });
+    cx.spawn(async move |this, cx| {
+        if let Ok(Ok(Some(paths))) = picked.await
+            && let Some(path) = paths.into_iter().next()
+        {
+            let _ = this.update(cx, |view, cx| set(view, CameraBackground::File(path.to_string_lossy().into_owned()), cx));
+        }
+    })
+    .detach();
+}
+
+/// A bundled or picked picture as RGB, at most 1920×1080 (the capture's largest).
+fn decode(picture: &CameraBackground) -> Option<Arc<Rgb>> {
+    let decoded = match picture {
+        CameraBackground::Bundled(name) => BACKGROUNDS.iter().find(|b| b.0 == name).map(|b| image::load_from_memory(b.2)),
+        CameraBackground::File(path) => Some(image::open(path)),
+        _ => None,
+    }?;
+    match decoded {
+        Ok(img) => {
+            let img = if img.width() > 1920 || img.height() > 1080 { img.resize(1920, 1920, image::imageops::FilterType::Triangle) } else { img }.into_rgb8();
+            Some(Arc::new(Rgb { width: img.width(), height: img.height(), pixels: img.into_raw() }))
+        }
+        Err(e) => {
+            log::warn!("camera background {picture:?}: {e}");
+            None
+        }
+    }
+}
 
 /// The Camera button. A press while it starts is ignored, so on/off requests never overlap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -70,6 +176,18 @@ impl SelfView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effects_follow_the_settings() {
+        let fx = CameraEffects { brightness: true, soft_focus: true, soft_focus_strength: 30, mirror: false, background: CameraBackground::Blur };
+        apply_effects(&fx);
+        assert_eq!(*effects::current(), Effects { mirror: false, brightness: true, soft_focus: 30, background: Background::Blur });
+        assert!(decode(&CameraBackground::Bundled("dusk".into())).is_some_and(|p| (p.width, p.height) == (1280, 720)));
+        assert!(BACKGROUNDS.iter().all(|b| image::load_from_memory(b.2).is_ok()));
+        assert!(decode(&CameraBackground::File("/nonexistent.jpg".into())).is_none());
+        apply_effects(&CameraEffects::default());
+        assert!(!effects::current().any());
+    }
 
     #[test]
     fn camera_button_states() {

@@ -14,7 +14,7 @@ use teams_core::presence::{self, Availability, PresenceBatch};
 use teams_core::trouter::{self, Event};
 use teams_core::session::SignOut;
 use teams_core::{Session, ams, calling, funstuff, teams};
-use teams_media::audio::{AudioConfig, Sink, Source};
+use teams_media::audio::AudioConfig;
 use teams_media::share::Quality;
 use teams_store::{Store, sync};
 use tokio::runtime::Runtime;
@@ -69,6 +69,8 @@ pub struct Backend {
     avatars: Arc<AvatarCache>,
     /// The running call's commands, for leaving on SIGTERM/SIGINT.
     active_call: Arc<Mutex<Option<mpsc::UnboundedSender<CallCmd>>>>,
+    /// The next call's Trouter, connected while the pre-join screen shows ([`Backend::prepare_call`]).
+    call_trouter: Mutex<Option<CallTrouter>>,
     /// The tenant's messaging policy (GIFs, stickers, translation), once fetched.
     policy: Arc<OnceLock<funstuff::Policy>>,
 }
@@ -219,6 +221,7 @@ impl Backend {
             images,
             avatars,
             active_call: Arc::default(),
+            call_trouter: Mutex::default(),
             policy,
         }))
     }
@@ -854,8 +857,33 @@ impl Backend {
     /// `quality`: the screen sharing caps (Settings → Screen sharing); `camera`: the saved
     /// camera (`None` = the system default). The camera starts off; `muted`: join muted (the
     /// pre-join screen's mic off), so no mic audio is ever sent before an unmute.
+    /// `controls`: the live audio controls (volume, mute cue), kept in `CallHandle::audio`.
+    /// The pre-join screen opened: the calling Trouter connects now, so Join doesn't wait for
+    /// it (0.3–0.9 s). Kept until a call starts or [`Self::unprepare_call`].
+    pub fn prepare_call(&self) {
+        let mut slot = self.call_trouter.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(self.new_call_trouter());
+        }
+    }
+
+    /// The pre-join screen was cancelled: the prepared Trouter goes, with its registration.
+    pub fn unprepare_call(&self) {
+        if let Some(t) = self.call_trouter.lock().unwrap().take() {
+            let session = self.session.clone();
+            self.spawn(async move { t.close(&session).await });
+        }
+    }
+
+    fn new_call_trouter(&self) -> CallTrouter {
+        let (tx, events) = mpsc::unbounded_channel();
+        let epid = trouter::uuid_v4();
+        let task = self.spawn(trouter::run_as(self.session.clone(), epid.clone(), &calling::TROUTER, tx));
+        CallTrouter { epid, events, task }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub fn start_call(&self, target: CallTarget, audio: AudioConfig, muted: bool, quality: Quality, camera: Option<String>, updates: mpsc::UnboundedSender<CallUpdate>) -> CallHandle {
+    pub fn start_call(&self, target: CallTarget, audio: AudioConfig, controls: Arc<teams_media::audio::Controls>, muted: bool, quality: Quality, camera: Option<String>, updates: mpsc::UnboundedSender<CallUpdate>) -> CallHandle {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let me = calling::Me {
@@ -876,16 +904,19 @@ impl Backend {
         });
         let endpoint_id = me.endpoint_id.clone();
         let frames = video.clone();
+        let live = controls.clone();
+        let t0 = std::time::Instant::now();
+        let tr = self.call_trouter.lock().unwrap().take().unwrap_or_else(|| self.new_call_trouter());
         self.spawn(async move {
             let _done = done_tx;
-            let r = run_call(session, me, target, audio, muted, quality, frames, webcam, cmd_rx, &updates).await;
+            let r = run_call(session, tr, me, target, audio, live, muted, quality, frames, webcam, cmd_rx, &updates, t0).await;
             *active.lock().unwrap() = None;
             if let Err(e) = &r {
                 log::info!("call: ended: {e}");
             }
             let _ = updates.send(CallUpdate::Ended(r.err()));
         });
-        CallHandle { cmd: cmd_tx, done: done_rx, video, endpoint_id, preview }
+        CallHandle { cmd: cmd_tx, done: done_rx, video, endpoint_id, preview, audio: controls }
     }
 
     pub fn settings(&self) -> crate::settings::Settings {
@@ -1111,6 +1142,8 @@ pub struct CallHandle {
     pub video: Arc<teams_media::video::VideoFrames>,
     /// Ours in the roster (our other devices are other endpoints of the same MRI).
     pub endpoint_id: String,
+    /// Speaker volume, mute cue and the mic level, shared with the media thread.
+    pub audio: Arc<teams_media::audio::Controls>,
 }
 
 impl CallHandle {
@@ -1210,22 +1243,23 @@ async fn send_requests(
 #[allow(clippy::too_many_arguments)]
 async fn run_call(
     session: Arc<Session>,
+    tr: CallTrouter,
     me: calling::Me,
     target: CallTarget,
     audio: AudioConfig,
+    controls: Arc<teams_media::audio::Controls>,
     muted: bool,
     quality: Quality,
     video: Arc<teams_media::video::VideoFrames>,
     mut webcam: Webcam,
     mut cmds: mpsc::UnboundedReceiver<CallCmd>,
     updates: &mpsc::UnboundedSender<CallUpdate>,
+    t0: std::time::Instant,
 ) -> Result<()> {
-    let (tr_tx, mut tr_rx) = mpsc::unbounded_channel();
-    let epid = trouter::uuid_v4();
-    let trouter_task = tokio::spawn(trouter::run_as(session.clone(), epid.clone(), &calling::TROUTER, tr_tx));
+    let CallTrouter { epid, events: mut tr_rx, task: trouter_task } = tr;
     let mut call = None;
     let mut running = None;
-    let r = call_loop(&session, me, target, audio, muted, quality, video, &mut webcam, &mut cmds, &mut tr_rx, &mut call, &mut running, updates).await;
+    let r = call_loop(&session, me, target, audio, controls, muted, quality, video, &mut webcam, &mut cmds, &mut tr_rx, &mut call, &mut running, updates, t0).await;
     if let Some(c) = call.as_ref().filter(|c: &&calling::Call| c.conversation.is_some()) {
         match c.leave(&session).await {
             Ok(()) => log::info!("call: left"),
@@ -1248,6 +1282,7 @@ async fn call_loop(
     me: calling::Me,
     target: CallTarget,
     audio: AudioConfig,
+    controls: Arc<teams_media::audio::Controls>,
     mut muted: bool,
     #[allow(unused_variables)] quality: Quality,
     video: Arc<teams_media::video::VideoFrames>,
@@ -1257,23 +1292,21 @@ async fn call_loop(
     call: &mut Option<calling::Call>,
     running: &mut Option<teams_media::Running>,
     updates: &mpsc::UnboundedSender<CallUpdate>,
+    t0: std::time::Instant,
 ) -> Result<()> {
     use std::time::Duration;
     use teams_core::calling::CallEvent;
     let err = |e: teams_core::Error| e.to_string();
+    // Join timing (`RUST_LOG=join=info`): ms since Join now.
+    let mark = |step: &str| log::info!(target: "join", "+{} ms {step}", t0.elapsed().as_millis());
+    // The devices open beside the signalling (seconds with Voice Processing IO), muted from the start.
+    controls.muted.store(muted, std::sync::atomic::Ordering::Relaxed);
+    let mut opening = Some(teams_media::audio::Opening::start(audio, controls.clone()));
 
-    let surl = tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            match tr_rx.recv().await {
-                Some(Event::Connected { surl }) => return Ok(surl),
-                Some(Event::SignedOut(e)) => return Err(e),
-                Some(_) => {}
-                None => return Err("calling Trouter stopped".to_string()),
-            }
-        }
-    })
-    .await
-    .map_err(|_| "calling Trouter: no connection in 20 s".to_string())??;
+    let surl = tokio::time::timeout(Duration::from_secs(20), connected_surl(tr_rx))
+        .await
+        .map_err(|_| "calling Trouter: no connection in 20 s".to_string())??;
+    mark("calling Trouter registered");
     // str0m owns the host candidate socket, the ICE credentials and the DTLS certificate.
     let sock = calling::host_candidate_socket().map_err(|e| e.to_string())?;
     let mut params = calling::OfferParams::new(sock.local_addr().map_err(|e| e.to_string())?.ip(), 0, String::new());
@@ -1282,13 +1315,16 @@ async fn call_loop(
     (params.port, params.ufrag, params.pwd, params.fingerprint) = (local.addr.port(), local.ufrag, local.pwd, local.fingerprint);
     let offer = calling::offer_sdp(&params);
     let c = call.insert(calling::Call::new(me, &surl));
+    mark("offer ready");
 
     let mut add = None;
     let mut roster = Vec::new();
     match &target {
         CallTarget::Meeting(m) => {
             c.open_meeting(session, m).await.map_err(err)?;
+            mark("epconv answered");
             let joined = c.join_meeting(session, m, &offer).await.map_err(err)?;
+            mark("conversationController join answered");
             if !joined.is_empty() {
                 let _ = updates.send(CallUpdate::Roster(joined.iter().filter(|p| p.present()).cloned().collect()));
             }
@@ -1305,7 +1341,6 @@ async fn call_loop(
     }
 
     let mut media = Some(media.with_video(video.clone()));
-    let mut audio = Some(audio);
     // We wait in the lobby (§20): from `call/acceptance`, then our endpoint in the roster.
     let mut in_lobby = false;
     let mut subs = teams_core::video::Subscriptions::default();
@@ -1318,6 +1353,8 @@ async fn call_loop(
     let mut keepalive: Option<tokio::time::Interval> = None;
     // Our raised hand's state id, for lowering it.
     let mut hand: Option<String> = None;
+    // The camera device opening (its label for the log), off the loop.
+    let mut camera_start: Option<(String, tokio::task::JoinHandle<std::result::Result<(), String>>)> = None;
     loop {
         tokio::select! {
             cmd = cmds.recv() => match cmd {
@@ -1331,29 +1368,12 @@ async fn call_loop(
                         Err(e) => log::warn!("call: mute: {e}"),
                     }
                 }
+                // Before media is up, through the controls the opening devices share.
                 Some(CallCmd::Processing(p)) => {
-                    // Before media is up the config is not handed over yet.
-                    match (running.as_ref(), audio.as_mut()) {
-                        (Some(m), _) => m.set_processing(p),
-                        (None, Some(a)) => a.processing = p,
-                        (None, None) => {}
-                    }
+                    controls.set_processing(p);
                     log::info!("call: audio processing {p:?}");
                 }
-                Some(CallCmd::Devices(mic, speaker)) => {
-                    match (running.as_ref(), audio.as_mut()) {
-                        (Some(m), _) => m.set_devices(mic, speaker),
-                        (None, Some(a)) => {
-                            if let Source::Mic(_) = a.source {
-                                a.source = Source::Mic(mic);
-                            }
-                            if let Sink::Speaker(_) = a.sink {
-                                a.sink = Sink::Speaker(speaker);
-                            }
-                        }
-                        (None, None) => {}
-                    }
-                }
+                Some(CallCmd::Devices(mic, speaker)) => *controls.devices.lock().unwrap() = Some((mic, speaker)),
                 Some(CallCmd::CameraDevice(id)) => webcam.device = id,
                 #[cfg(target_os = "macos")]
                 Some(CallCmd::Share(Some(source))) => {
@@ -1386,33 +1406,30 @@ async fn call_loop(
                     let _ = updates.send(CallUpdate::Sharing(None));
                 }
                 #[cfg(target_os = "macos")]
-                Some(CallCmd::Camera(true)) => {
+                Some(CallCmd::Camera(true)) if camera_start.is_none() => {
+                    // The device opens on a blocking thread (about 1 s): pushes (the roster) keep flowing.
                     let source = teams_media::webcam::Source::pick(webcam.device.as_deref());
-                    let started = match running.as_ref() {
-                        Some(m) => m.start_camera(&source, webcam.preview.clone()),
-                        None => Err("not connected yet".into()),
-                    };
-                    match started {
-                        Ok(()) => match c.start_camera(session).await {
-                            Ok(()) => {
-                                log::info!("call: camera on ({source:?})");
-                                let _ = updates.send(CallUpdate::Camera(true));
-                            }
-                            Err(e) => {
-                                running.as_ref().inspect(|m| m.stop_camera());
-                                let _ = updates.send(CallUpdate::CameraError(e.to_string()));
-                            }
-                        },
-                        Err(e) => {
-                            let _ = updates.send(CallUpdate::CameraError(e));
+                    match running.as_ref() {
+                        Some(m) => {
+                            let (start, preview, label) = (m.camera_start(), webcam.preview.clone(), format!("{source:?}"));
+                            camera_start = Some((label, tokio::task::spawn_blocking(move || start.run(&source, preview))));
+                        }
+                        None => {
+                            let _ = updates.send(CallUpdate::CameraError("not connected yet".into()));
                         }
                     }
                 }
+                #[cfg(target_os = "macos")]
+                Some(CallCmd::Camera(true)) => {}
                 #[cfg(not(target_os = "macos"))]
                 Some(CallCmd::Camera(true)) => {
                     let _ = updates.send(CallUpdate::CameraError("no camera support on this platform yet".into()));
                 }
                 Some(CallCmd::Camera(false)) => {
+                    // A camera still opening is let finish, so the stop comes after its start.
+                    if let Some((_, opening)) = camera_start.take() {
+                        let _ = opening.await;
+                    }
                     // The device stops first: the light goes out even if the server is slow.
                     running.as_ref().inspect(|m| m.stop_camera());
                     if let Err(e) = c.stop_camera(session).await {
@@ -1463,6 +1480,26 @@ async fn call_loop(
                 }
                 Some(CallCmd::Leave) | None => return Ok(()),
             },
+            r = async { (&mut camera_start.as_mut().unwrap().1).await }, if camera_start.is_some() => {
+                let (source, _) = camera_start.take().unwrap();
+                mark("camera device started");
+                match r.map_err(|e| e.to_string()).and_then(|r| r) {
+                    Ok(()) => match c.start_camera(session).await {
+                        Ok(()) => {
+                            mark("camera on (server told)");
+                            log::info!("call: camera on ({source})");
+                            let _ = updates.send(CallUpdate::Camera(true));
+                        }
+                        Err(e) => {
+                            running.as_ref().inspect(|m| m.stop_camera());
+                            let _ = updates.send(CallUpdate::CameraError(e.to_string()));
+                        }
+                    },
+                    Err(e) => {
+                        let _ = updates.send(CallUpdate::CameraError(e));
+                    }
+                }
+            }
             r = async { add.as_mut().unwrap().await }, if add.is_some() => {
                 add = None;
                 r.map_err(|e| e.to_string())?.map_err(|e| format!("adding the echo bot: {e}"))?;
@@ -1470,16 +1507,18 @@ async fn call_loop(
             ev = tr_rx.recv() => match ev {
                 Some(Event::Push(push)) => match c.on_callback(&push.path, &push.body) {
                     Some(CallEvent::Accepted(a)) => {
+                        mark("call/acceptance (MP answer)");
                         if a.lobby && !in_lobby {
                             in_lobby = true;
                             let _ = updates.send(CallUpdate::Lobby(true));
                         }
-                        if let Some(m) = media.take() {
+                        if let Some((m, opening)) = media.take().zip(opening.take()) {
                             let answer = teams_media::msdp::parse_answer(&a.answer_sdp)?;
                             let tx = media_tx.clone();
-                            let m = running.insert(m.start(&answer, audio.take().unwrap_or_default(), move |ev| {
+                            let m = running.insert(m.start(&answer, opening, controls.clone(), move |ev| {
                                 let _ = tx.send(ev);
                             })?);
+                            mark("media thread started");
                             // Joining muted: silence from the first frame.
                             m.set_muted(muted);
                             stream_ids = answer.media.iter().filter_map(|l| Some((l.mid.clone(), l.stream_id?))).collect();
@@ -1493,6 +1532,7 @@ async fn call_loop(
                         }
                     }
                     Some(CallEvent::Roster(delta)) => {
+                        mark("rosterUpdate");
                         calling::merge_roster(&mut roster, delta);
                         // Someone else started presenting: the MP already stopped forwarding ours.
                         if c.share_taken_over(&roster) {
@@ -1540,11 +1580,13 @@ async fn call_loop(
             },
             Some(ev) = media_rx.recv() => match ev {
                 teams_media::MediaEvent::Connected { .. } => {
+                    mark("ICE + DTLS connected: the call screen shows the call");
                     let _ = updates.send(CallUpdate::Connected);
                     // The post-join endpoint state, like the web client; muted if we joined muted.
                     if let Err(e) = c.update_endpoint_state(session, muted.then_some(true)).await {
                         log::warn!("call: endpoint state: {e}");
                     }
+                    mark("post-join endpoint state sent");
                 }
                 teams_media::MediaEvent::Speaking(on) => {
                     let _ = updates.send(CallUpdate::Speaking(on));
@@ -1580,6 +1622,42 @@ async fn call_loop(
                 if let Err(e) = c.keepalive(session).await {
                     log::warn!("call: keepalive: {e}");
                 }
+            }
+        }
+    }
+}
+
+/// A call's own Trouter (calling client, `SkypeSpaces`), started at Join or ahead of it.
+struct CallTrouter {
+    epid: String,
+    events: mpsc::UnboundedReceiver<Event>,
+    task: JoinHandle<()>,
+}
+
+impl CallTrouter {
+    async fn close(self, session: &Session) {
+        self.task.abort();
+        if let Err(e) = trouter::unregister(session, &self.epid).await {
+            log::debug!("call: registrar DELETE failed: {e}");
+        }
+    }
+}
+
+/// Our push address once the socket is up. A Trouter prepared earlier may have reconnected
+/// meanwhile: the newest connection counts, not one that dropped since.
+async fn connected_surl(events: &mut mpsc::UnboundedReceiver<Event>) -> Result<String> {
+    let mut surl = None;
+    loop {
+        match events.recv().await {
+            Some(Event::Connected { surl: s }) => surl = Some(s),
+            Some(Event::Disconnected(_)) => surl = None,
+            Some(Event::SignedOut(e)) => return Err(e),
+            Some(_) => {}
+            None => return Err("calling Trouter stopped".to_string()),
+        }
+        if events.is_empty() {
+            if let Some(s) = surl.take() {
+                return Ok(s);
             }
         }
     }
@@ -2358,7 +2436,7 @@ mod tests {
             drop(done_tx);
         });
         let start = std::time::Instant::now();
-        CallHandle { cmd, done, video: teams_media::video::VideoFrames::new(|| {}), endpoint_id: String::new(), preview: Default::default() }.leave_blocking();
+        CallHandle { cmd, done, video: teams_media::video::VideoFrames::new(|| {}), endpoint_id: String::new(), preview: Default::default(), audio: Default::default() }.leave_blocking();
         assert!(start.elapsed() < LEAVE_TIMEOUT);
         task.join().unwrap();
     }
@@ -2369,13 +2447,34 @@ mod tests {
         let (cmd, _cmds) = mpsc::unbounded_channel();
         let (_done_tx, done) = std::sync::mpsc::channel::<()>();
         let start = std::time::Instant::now();
-        CallHandle { cmd, done, video: teams_media::video::VideoFrames::new(|| {}), endpoint_id: String::new(), preview: Default::default() }.leave_blocking();
+        CallHandle { cmd, done, video: teams_media::video::VideoFrames::new(|| {}), endpoint_id: String::new(), preview: Default::default(), audio: Default::default() }.leave_blocking();
         let waited = start.elapsed();
         assert!(waited >= LEAVE_TIMEOUT && waited < LEAVE_TIMEOUT + std::time::Duration::from_secs(1));
     }
 
     fn folders(json: &str) -> ConversationFolders {
         serde_json::from_str(json).unwrap()
+    }
+
+    /// A Trouter prepared on the pre-join screen that reconnected since: the call uses the newest
+    /// address, and waits while the socket is down.
+    #[test]
+    fn a_call_takes_the_newest_trouter_connection() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let connected = |s: &str| Event::Connected { surl: s.into() };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for ev in [connected("old"), Event::Disconnected("x".into()), connected("new"), Event::MessageLoss] {
+            tx.send(ev).unwrap();
+        }
+        assert_eq!(rt.block_on(connected_surl(&mut rx)).unwrap(), "new");
+        tx.send(connected("a")).unwrap();
+        tx.send(Event::Disconnected("x".into())).unwrap();
+        let waiting = rt.block_on(async { tokio::time::timeout(std::time::Duration::from_millis(50), connected_surl(&mut rx)).await });
+        assert!(waiting.is_err(), "down: still waiting");
+        tx.send(connected("b")).unwrap();
+        assert_eq!(rt.block_on(connected_surl(&mut rx)).unwrap(), "b");
+        drop(tx);
+        assert!(rt.block_on(connected_surl(&mut rx)).is_err());
     }
 
     /// Reactions and edits arrive as `MessageUpdate` (checked live): not new messages.
