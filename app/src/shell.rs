@@ -2238,8 +2238,8 @@ impl Shell {
                 theme,
             ))
             .child(setting(
-                "Play sound when muting",
-                "A short sound when you mute or unmute your microphone in a call. Only you hear it.",
+                "Call sounds",
+                "A short sound when you join or leave a call and when you mute or unmute your microphone. Only you hear it.",
                 Switch::new("mute-sound")
                     .checked(self.settings.mute_sound)
                     .on_change(cx.listener(|shell, v: &bool, _, cx| shell.update_settings(cx, |s| s.mute_sound = *v)))

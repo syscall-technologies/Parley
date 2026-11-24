@@ -27,7 +27,8 @@ pub struct Settings {
     pub noise_suppression: bool,
     /// Call speaker volume in percent (the Mic menu's slider).
     pub speaker_volume: u8,
-    /// A short local sound when the mic is muted or unmuted (Teams' default: on).
+    /// Short local sounds when we join or leave a call and when the mic is muted or unmuted
+    /// (Settings › Call sounds; Teams' default: on).
     pub mute_sound: bool,
     /// Screen sharing caps; `Auto` is what Teams sends (1080p, up to 30 fps).
     pub share_resolution: ShareResolution,

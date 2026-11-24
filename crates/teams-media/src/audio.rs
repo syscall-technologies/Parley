@@ -242,6 +242,49 @@ pub fn mute_cue(muted: bool) -> Vec<f32> {
         .collect()
 }
 
+/// The join (rising) or leave (falling) chime at 48 kHz: three soft bell-like notes (a major
+/// triad, each struck 90 ms after the last and ringing out), peaking near the mute cue's
+/// level. Our own synthesized tones.
+pub fn call_chime(joined: bool) -> Vec<f32> {
+    const RATE: f32 = opus::RATE as f32;
+    const STEP: usize = opus::RATE as usize * 90 / 1000;
+    const RING: usize = opus::RATE as usize * 300 / 1000;
+    const ATTACK: f32 = opus::RATE as f32 * 0.005;
+    let notes = if joined { [523.25f32, 659.25, 783.99] } else { [783.99, 659.25, 523.25] };
+    let mut out = vec![0.0f32; STEP * (notes.len() - 1) + RING];
+    for (n, hz) in notes.iter().enumerate() {
+        for i in 0..RING {
+            let t = i as f32 / RATE;
+            // A 5 ms attack, an exponential ring-out, and a linear fade over the last 20 % so it
+            // ends at zero (no click).
+            let env = (i as f32 / ATTACK).min(1.0) * (-t * 12.0).exp() * ((RING - i) as f32 / (RING as f32 * 0.2)).min(1.0);
+            out[n * STEP + i] += 0.04 * env * (t * hz * std::f32::consts::TAU).sin();
+        }
+    }
+    out
+}
+
+/// Plays a 48 kHz cue once on a speaker (cpal id, `None` = the system default) at a volume
+/// percent, on a thread of its own: it outlives the call (the leave chime). A speaker that will
+/// not open is logged and the cue skipped.
+pub fn play_cue(cue: Vec<f32>, speaker: Option<String>, volume: u8) {
+    std::thread::spawn(move || {
+        let (stream, queue, rate, _) = match open_output(speaker.as_deref()) {
+            Ok(o) => o,
+            Err(e) => return log::warn!("cue: speaker: {e}"),
+        };
+        let gain = volume_gain(volume);
+        let mut out = Vec::with_capacity(cue.len() * 2);
+        Resampler::new(opus::RATE, rate).process(&cue, &mut out);
+        let len = out.len();
+        log::info!("cue: {len} samples at {rate} Hz to {:?}, volume {volume}", speaker.as_deref().unwrap_or("default"));
+        queue.lock().unwrap().extend(out.into_iter().map(|s| s * gain));
+        // Played out (plus the 40 ms prime and some slack), then the stream closes.
+        std::thread::sleep(std::time::Duration::from_millis(len as u64 * 1000 / rate as u64 + 200));
+        drop(stream);
+    });
+}
+
 /// One queue between a device callback and the media thread (mono, device rate).
 pub(crate) type Queue = Arc<Mutex<VecDeque<f32>>>;
 
@@ -807,6 +850,25 @@ mod tests {
             assert!(cue.iter().all(|s| s.abs() <= 0.05) && cue[0] == 0.0 && cue.last().unwrap().abs() < 0.001);
             let (a, b) = cue.split_at(cue.len() / 2);
             assert_eq!(crossings(a) > crossings(b), muted);
+        }
+    }
+
+    #[test]
+    fn call_chime_rises_on_join_falls_on_leave() {
+        for joined in [true, false] {
+            let chime = call_chime(joined);
+            // About half a second, quiet (near the mute cue's 0.05 peak), silent at both ends.
+            assert!((0.45..0.5).contains(&(chime.len() as f32 / opus::RATE as f32)), "{}", chime.len());
+            let peak = chime.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            assert!((0.03..=0.06).contains(&peak), "peak {peak}");
+            assert_eq!(chime[0], 0.0);
+            assert!(chime.last().unwrap().abs() < 1e-4);
+            // The pitch of the first and the last 60 ms by zero crossings: rising or falling.
+            let hz = |part: &[f32]| part.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count() as f32 / 2.0 / (part.len() as f32 / opus::RATE as f32);
+            let n = opus::RATE as usize * 60 / 1000;
+            let (first, last) = (hz(&chime[..n]), hz(&chime[chime.len() - n..]));
+            assert!((first - if joined { 523.0 } else { 784.0 }).abs() < 40.0, "{first}");
+            assert_eq!(last > first, joined, "{first} → {last}");
         }
     }
 
