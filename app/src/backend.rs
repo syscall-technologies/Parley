@@ -254,11 +254,10 @@ impl Backend {
                 }
             }
             html.push_str(&draft.html);
-            // A pasted Teams message link we have goes out as Teams sends it: "Sender: preview...".
-            html = teams_core::richtext::pretty_message_links(&html, &|url| {
-                let pasted = draft.links.iter().find(|(_, u)| u == url).map(|(label, _)| label.clone());
-                pasted.or_else(|| crate::links::label(url, |c, id| store.lock().unwrap().message(c, id).ok().flatten()))
-            });
+            // A pasted Teams message link goes out as Teams sends it: "Sender: preview...".
+            // Only links pasted into this draft, whose text the sender saw: a typed URL never gains a
+            // preview of a (maybe private) cached message the sender didn't see.
+            html = teams_core::richtext::pretty_message_links(&html, &|url| draft.links.iter().find(|(_, u)| u == url).map(|(label, _)| label.clone()));
             // Dev aid for private instances: log what would be posted, post (and upload) nothing.
             if std::env::var_os("PARLEY_DEBUG_SEND_DRY").is_some() {
                 log::info!("send (dry run) to {conv}: {html} ({} images, {} files)", draft.images.len(), out.files.len());
