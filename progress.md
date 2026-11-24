@@ -124,6 +124,42 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-24: Parley on Linux, milestone 1 (branch 0xSeb/linux)
+**Goal:** chat on Ubuntu: it builds, signs in, the chat list loads, and messages read and send. Calls only need to compile.
+
+**Tested on** Boss's ThinkPad X270 (Ubuntu 24.04.5, X11, Intel HD 520 on Mesa Vulkan, 4 cores, 7 GB RAM).
+
+**What it took:**
+- **gpui `x11` + `wayland` features** (`gpui-platform`, Linux only). Without them gpui on Linux silently runs headless: the app starts and idles, and no window ever shows.
+- **Login webview:** wry's raw-handle `build` is X11-only on Linux, so it uses `build_gtk` on tao's GTK vbox (WebKitGTK). The rest of the flow (separate `--login` process, PKCE, navigation handler) is unchanged.
+- **Token storage:** no change needed. `keyring` 4 already uses the Secret Service on Linux (GNOME Keyring here), and the session survives a restart.
+- **libopus:** `.cargo/config.toml` points `OPUS_LIB_DIR` at Homebrew, so Linux exports `OPUS_LIB_DIR=/usr/lib/x86_64-linux-gnu` (`libopus-dev`). An environment variable overrides cargo's `[env]`.
+- The rest of the macOS-only code (AppKit, VideoToolbox, ScreenCaptureKit, AVFoundation, CoreAudio VPIO, tray, dock badge) was already behind `cfg(target_os = "macos")` with stubs. The 11 dead-code warnings that only show on Linux are gated the same way.
+- Apt packages are in README › Linux.
+
+**Verified live (screenshots in `target/tmp/linux/`):**
+- Sign-in window (`01-login.png`); Boss signed in on the laptop.
+- Chat list with sections, avatars and presence (`02-chat-list.png`).
+- Self-chat history (`03-conversation.png`).
+- One message sent to the self-chat, "Parley on Linux: send test (Ubuntu 24.04, X11)" (`04-sent.png`).
+- Desktop notifications show up.
+- Restart keeps the session.
+- Release build, signed in, idle (`05-release-idle.png`).
+
+**Numbers (release, signed in, chat list, idle 120 s):** 1.0 % of one core, RSS 198 MB (66 MB anonymous). Debug idles at 6.7 % and 186 MB. A release build on the laptop takes 20 min at `-j3`.
+
+**Tests:** `cargo test --workspace` passes on Linux (101 + 142 + 72 + 10) and on macOS (105 + 142 + 73 + 10). There are no warnings on Linux, and none new on macOS.
+
+**Not working or not checked on Linux:**
+- Calls: camera and screen sharing show "not on this platform yet"; call audio (cpal on ALSA) is untested. No calls were made.
+- No tray icon or unread badge.
+- The notification's app name shows as "Unknown".
+- An empty client-side title bar sits above the toolbar row (gpui CSD).
+- Font warnings: `.SystemUIFont` and "DejaVu Sans Mono" fall back.
+- The first launch drew dark and later launches light; the cause was not checked.
+- Wayland was not tried.
+- Release builds keep the session under the `parley` keyring service and debug under `parley-dev`, as on macOS. For the release measurement the dev session was copied across (python `gi.Secret`).
+
 ## 2026-11-24: Join takes one click; the first pre-join opens at once (joinspeed 2)
 **Why:** Boss, testing 1a1e04f: later joins are fast, but the first join after launch is slow, and the header Join needs 1–4 clicks before the pre-join screen opens.
 
