@@ -161,16 +161,23 @@ pub fn picture(frame: Frame, fit: ObjectFit) -> AnyElement {
 }
 
 /// Each frame is a new image in gpui's atlas: the one it replaces (same stream) is dropped from
-/// the atlas once the new one is drawn, or the textures would pile up at 30 per second.
+/// the atlas once the new one is drawn, or the textures would pile up at 30 per second. Painted
+/// by hand: gpui's `img` gives itself the picture's aspect ratio, so at 100% width a share
+/// overflowed the stage instead of fitting in it.
 #[cfg(not(target_os = "macos"))]
 pub fn picture(frame: Frame, fit: ObjectFit) -> AnyElement {
     let image = images::image_for(&frame);
-    div()
-        .absolute()
-        .inset_0()
-        .child(gpui::img(image).object_fit(fit).size_full())
-        .child(gpui::canvas(|_, _, _| {}, |_, _, window, cx| images::drop_replaced(window, cx)).absolute().size_0())
-        .into_any_element()
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, cx| {
+            let fitted = fit.get_bounds(bounds, image.size(0));
+            let _ = window.paint_image(bounds, fitted, Default::default(), image, 0, false);
+            images::drop_replaced(window, cx);
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
 }
 
 #[cfg(not(target_os = "macos"))]

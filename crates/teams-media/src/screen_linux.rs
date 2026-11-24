@@ -14,6 +14,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
+use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, ImageFormat, Window};
@@ -155,6 +156,38 @@ fn region(conn: &RustConnection, root: Window, source: &Source) -> Option<(Windo
     }
 }
 
+/// A window's own pixels (Composite's off-screen copy), never the screen where it sits: a
+/// window covering the shared one must not show in the share. Freed on drop.
+struct WindowPixmap<'a>(&'a RustConnection, u32);
+
+impl<'a> WindowPixmap<'a> {
+    fn new(conn: &'a RustConnection, window: Window) -> Option<Self> {
+        // Automatic: the server still paints it on screen as before (a compositing window
+        // manager has redirected it already, and this changes nothing).
+        conn.composite_redirect_window(window, Redirect::AUTOMATIC).ok()?;
+        let pixmap = conn.generate_id().ok()?;
+        conn.composite_name_window_pixmap(window, pixmap).ok()?.check().ok()?;
+        Some(Self(conn, pixmap))
+    }
+}
+
+impl Drop for WindowPixmap<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.free_pixmap(self.1);
+    }
+}
+
+/// What to read for `source`: the root's monitor rectangle, or the window's own pixmap. `None`
+/// when that isn't available (gone, unmapped): a window is never read off the screen instead.
+fn readable<'a>(conn: &'a RustConnection, root: Window, source: &Source) -> Option<((Window, i16, i16, u16, u16), Option<WindowPixmap<'a>>)> {
+    let r = region(conn, root, source)?;
+    if source.kind == SourceKind::Display {
+        return Some((r, None));
+    }
+    let pixmap = WindowPixmap::new(conn, r.0)?;
+    Some(((pixmap.1, 0, 0, r.3, r.4), Some(pixmap)))
+}
+
 /// One image of `region` by plain `GetImage` (BGRX, 32 bits per pixel).
 fn get_image(conn: &RustConnection, (d, x, y, w, h): (Window, i16, i16, u16, u16)) -> Option<Vec<u8>> {
     let reply = conn.get_image(ImageFormat::Z_PIXMAP, d, x, y, w, h, !0).ok()?.reply().ok()?;
@@ -166,7 +199,7 @@ pub fn thumbnails(sources: &[Source], max: u32) -> Vec<Option<Thumbnail>> {
     sources
         .iter()
         .map(|s| {
-            let r = region(&conn, root, s)?;
+            let (r, _pixmap) = readable(&conn, root, s)?;
             let bgrx = get_image(&conn, r)?;
             let (sw, sh) = (r.3 as usize, r.4 as usize);
             let (w, h) = share::fit(sw as u32, sh as u32, max, max);
@@ -371,7 +404,15 @@ fn run_x11(source: Source, mut p: Pipeline, quit: Arc<AtomicBool>, stopped: Arc<
     let mut previous: Vec<u8> = Vec::new();
     while !quit.load(Ordering::Relaxed) {
         let started = Instant::now();
-        let Some(r) = region(&conn, root, &source) else { return stop(format!("{} is no longer available", source.title)) };
+        if region(&conn, root, &source).is_none() {
+            return stop(format!("{} is no longer available", source.title));
+        }
+        // A minimized window has no pixmap: wait for it to come back.
+        let Some((r, _pixmap)) = readable(&conn, root, &source) else {
+            std::thread::sleep(p.interval());
+            p.maybe_encode(Instant::now());
+            continue;
+        };
         let len = r.3 as usize * r.4 as usize * 4;
         if shm.as_ref().is_none_or(|s| s.len < len) {
             drop(shm.take());

@@ -28,7 +28,7 @@ cpal = { version = "0.18", default-features = false, features = ["pipewire"] }
 v4l = "0.14"
 zune-jpeg = "0.5"
 # Screen sharing on X11: MIT-SHM and RandR monitors (gpui's own X11 client already pulls it in).
-x11rb = { version = "0.13", features = ["shm", "randr"] }
+x11rb = { version = "0.13", features = ["shm", "randr", "composite"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
