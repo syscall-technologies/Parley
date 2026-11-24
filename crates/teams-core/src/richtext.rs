@@ -293,7 +293,12 @@ pub struct EditParts {
     pub images: Vec<String>,
     /// The quoted-reply block, unchanged.
     pub quote: Option<String>,
+    /// Teams message links with their own text ("Sender: preview..."), as the URL in `text`:
+    /// (text, URL), in order of appearance.
+    pub links: Vec<(String, String)>,
 }
+
+re!(MESSAGE_LINK, r#"<a\b[^>]*\bhref="(https://[^"]*/l/message/[^"]*)"[^>]*>(.*?)</a>"#);
 
 pub fn edit_parts(html: &str) -> EditParts {
     let mut parts = EditParts::default();
@@ -307,6 +312,14 @@ pub fn edit_parts(html: &str) -> EditParts {
     };
     let html = MENTION.replace_all(&html, &mut mention).into_owned();
     let html = MENTION_ID_FIRST.replace_all(&html, &mut mention).into_owned();
+    let html = MESSAGE_LINK.replace_all(&html, |c: &regex::Captures| {
+        let (href, label) = (c[1].to_string(), html_to_plain(&c[2]));
+        let url = href.replace("&amp;", "&");
+        if !label.is_empty() && label != url {
+            parts.links.push((label, url));
+        }
+        href
+    });
     parts.images = IMG.find_iter(&html).map(|m| m.as_str().to_string()).collect();
     parts.text = html_to_plain(&html);
     parts
@@ -1020,6 +1033,13 @@ mod tests {
         assert_eq!(parts.images.len(), 1);
         assert!(parts.images[0].contains("AMSImage"));
         assert!(parts.quote.as_deref().is_some_and(|q| q.starts_with("<blockquote") && q.contains("8:orgid:b")));
+        // A Teams message link (as Teams sends it) edits as its URL, its text kept aside.
+        let url = "https://teams.microsoft.com/l/message/19:c@thread.tacv2/5?tenantId=t&amp;groupId=g";
+        let html = format!(r#"<p>see <a href="{url}" rel="noreferrer noopener" title="{url}" target="_blank">Ann: a &lt; b</a> now</p>"#);
+        let parts = edit_parts(&html);
+        let plain = url.replace("&amp;", "&");
+        assert_eq!(parts.text, format!("see {plain} now"));
+        assert_eq!(parts.links, vec![("Ann: a < b".to_string(), plain)]);
     }
 
     #[test]

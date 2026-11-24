@@ -14,7 +14,7 @@ use gpui::{
 };
 use gpui_component::attachment::{Attachment, AttachmentContent, AttachmentDescription, AttachmentMedia, AttachmentStatus, AttachmentTitle};
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{InputEvent, MoveUp, Position, Textarea, TextareaState};
+use gpui_component::input::{InlineToken, InputContent, InputEvent, MoveUp, Position, Textarea, TextareaState};
 use gpui_component::popover::Popover;
 use gpui_component::{ActiveTheme, Icon, Sizable};
 use gpui_kit_assets::IconName as Lucide;
@@ -48,7 +48,8 @@ pub struct Composer {
     groups: Vec<Mention>,
     input: Entity<TextareaState>,
     mentions: Vec<Mention>,
-    /// Pasted Teams message links, shown as their "Sender: preview" text: (text, URL).
+    /// Teams message links in the text, shown as their "Sender: preview" text (atomic tokens
+    /// whose text is the URL): (text, URL).
     links: Vec<(String, String)>,
     /// Current `@query` being typed, if any.
     mention_query: Option<String>,
@@ -71,6 +72,43 @@ pub struct Composer {
 
 impl EventEmitter<Sent> for Composer {}
 impl EventEmitter<EditLast> for Composer {}
+
+/// `text` with each message link's URL (first unclaimed occurrence) as a token showing its text.
+fn with_links(text: &str, links: &[(String, String)]) -> InputContent {
+    let mut spans: Vec<(std::ops::Range<usize>, InlineToken)> = Vec::new();
+    for (i, (label, url)) in links.iter().enumerate() {
+        let mut from = 0;
+        while let Some(at) = text[from..].find(url.as_str()).map(|p| p + from) {
+            let range = at..at + url.len();
+            if !spans.iter().any(|(r, _)| r.start < range.end && range.start < r.end) {
+                spans.push((range, InlineToken::new(format!("msglink-{i}"), url.clone()).with_label(label.clone())));
+                break;
+            }
+            from = range.end;
+        }
+    }
+    spans.sort_by_key(|(r, _)| r.start);
+    spans.into_iter().fold(InputContent::new(text.to_string()), |content, (range, token)| {
+        let fallback = content.clone();
+        content.with_token(range, token).unwrap_or(fallback)
+    })
+}
+
+/// A message link in the composer: its "Sender: preview" text, coloured and underlined like a
+/// link in a message; atomic (Backspace removes it whole).
+fn link_token(token: &gpui_component::input::InlineTokenContext, _: &mut Window, cx: &mut gpui::App) -> gpui::AnyElement {
+    let theme = cx.theme();
+    div()
+        .h(token.line_height())
+        .max_w(token.available_width())
+        .flex()
+        .items_center()
+        .text_color(theme.link)
+        .underline()
+        .when(token.is_selected(), |d| d.bg(theme.selection))
+        .child(div().min_w_0().text_ellipsis().child(token.token().label().clone()))
+        .into_any_element()
+}
 
 /// What was in the composer when Send was pressed.
 struct Kept {
@@ -201,13 +239,15 @@ impl Composer {
 
     /// Switches to editing one of our messages (a thread reply in progress resumes afterwards).
     pub fn start_edit(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
-        let text = richtext::edit_parts(&message.content).text;
+        let parts = richtext::edit_parts(&message.content);
+        let text = parts.text;
         // The cursor goes at the end, like Teams.
         let last = text.rsplit('\n').next().unwrap_or_default().chars().count() as u32;
         let end = Position::new(text.matches('\n').count() as u32, last);
         self.editing = Some(message);
+        self.links = parts.links;
         self.input.update(cx, |input, cx| {
-            input.set_value(text, window, cx);
+            input.set_value(with_links(&text, &self.links), window, cx);
             input.set_cursor_position(end, window, cx);
         });
         cx.notify();
@@ -291,10 +331,18 @@ impl Composer {
         if let Some(url) = item.text().map(|t| t.trim().to_string()).filter(|t| crate::links::target(t).is_some_and(|t| t.message.is_some())) {
             let label = crate::platform::clipboard_html().and_then(|h| crate::links::anchor_text(&h, &url)).or_else(|| self.backend.link_label(&url));
             if let Some(label) = label {
-                self.links.push((label.clone(), url));
+                self.links.push((label.clone(), url.clone()));
+                // An atomic token: shown as the label, its text the URL; a space ends the URL.
                 // After the paste action returns: the text area is still busy with it.
-                let input = self.input.clone();
-                window.defer(cx, move |window, cx| input.update(cx, |input, cx| input.insert(label, window, cx)));
+                let (input, id) = (self.input.clone(), format!("msglink-{}", self.links.len()));
+                window.defer(cx, move |window, cx| {
+                    input.update(cx, |input, cx| {
+                        if input.replace_with_token(InlineToken::new(id, url.clone()).with_label(label), window, cx).is_err() {
+                            input.insert(url, window, cx);
+                        }
+                        input.insert(" ", window, cx);
+                    })
+                });
                 return true;
             }
         }
@@ -458,7 +506,7 @@ impl Composer {
         if !self.input.read(cx).value().is_empty() || !self.images.is_empty() || !self.files.is_empty() || self.editing.is_some() {
             return;
         }
-        self.input.update(cx, |input, cx| input.set_value(kept.text, window, cx));
+        self.input.update(cx, |input, cx| input.set_value(with_links(&kept.text, &kept.links), window, cx));
         self.mentions = kept.mentions;
         self.links = kept.links;
         self.images = kept.images;
@@ -708,7 +756,7 @@ impl Render for Composer {
                     .border_color(theme.input)
                     .bg(theme.background)
                     .when(self.editing.is_some() || self.reply_to.is_some() || self.quote.is_some(), |d| d.border_color(theme.primary))
-                    .child(div().flex_1().min_w_0().child(Textarea::new(&self.input).appearance(false).on_paste(move |item, window, cx| {
+                    .child(div().flex_1().min_w_0().child(Textarea::new(&self.input).appearance(false).token(link_token).on_paste(move |item, window, cx| {
                         paste_target.upgrade().is_some_and(|c| c.update(cx, |c, cx| c.paste(item, window, cx)))
                     })))
                     .child(
@@ -892,6 +940,17 @@ mod tests {
         assert_eq!(pick(&channel, true, Some("10")).as_deref(), Some("11"), "a reply in that thread, not its post");
         assert_eq!(pick(&channel, true, Some("20")).as_deref(), Some("21"));
         assert_eq!(pick(&channel, true, Some("30")), None);
+    }
+
+    #[test]
+    fn links_become_tokens() {
+        let (a, b) = ("https://teams.microsoft.com/l/message/19:a@thread.v2/1", "https://teams.microsoft.com/l/message/19:a@thread.v2/2");
+        let text = format!("see {a} and {b} and {a}");
+        let links = vec![("Ann: hi".to_string(), a.to_string()), ("Bob: yo".to_string(), b.to_string()), ("Ann: hi".to_string(), a.to_string()), ("Gone".into(), "https://x/l/message/9".into())];
+        let content = with_links(&text, &links);
+        assert_eq!(content.text().as_ref(), text);
+        let spans: Vec<_> = content.tokens().iter().map(|t| (&text[t.range()], t.token().label().to_string())).collect();
+        assert_eq!(spans, vec![(a, "Ann: hi".to_string()), (b, "Bob: yo".to_string()), (a, "Ann: hi".to_string())]);
     }
 
     #[test]
