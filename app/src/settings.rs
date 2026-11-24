@@ -44,11 +44,43 @@ pub struct Settings {
     pub call_window: bool,
     /// The call window's last frame (x, y, width, height in points).
     pub call_window_bounds: Option<[f32; 4]>,
+    /// The Camera menu's settings, applied live.
+    pub camera_effects: CameraEffects,
+}
+
+/// Our camera's look (Teams' Camera menu and video effects). The mirror is only our self
+/// view; the rest is in what others see too.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraEffects {
+    pub mirror: bool,
+    pub brightness: bool,
+    pub soft_focus: bool,
+    /// 1–100.
+    pub soft_focus_strength: u8,
+    pub background: CameraBackground,
+}
+
+impl Default for CameraEffects {
+    fn default() -> Self {
+        Self { mirror: true, brightness: false, soft_focus: false, soft_focus_strength: 50, background: CameraBackground::None }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub enum CameraBackground {
+    #[default]
+    None,
+    Blur,
+    /// One of ours, by name (`self_view::BACKGROUNDS`).
+    Bundled(String),
+    /// A picture file the user picked.
+    File(String),
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { show_hidden_chats: false, theme: ThemePref::default(), show_resource_bar: true, notifications: true, notify_mentions_only: false, message_layout: MessageLayout::default(), mic_device: None, speaker_device: None, camera_device: None, echo_cancellation: false, noise_suppression: false, speaker_volume: 100, mute_sound: true, share_resolution: ShareResolution::default(), share_frame_rate: ShareFrameRate::default(), zoom: 100, accent: Accent::default(), backdrop: Backdrop::default(), animations: false, call_window: true, call_window_bounds: None }
+        Self { show_hidden_chats: false, theme: ThemePref::default(), show_resource_bar: true, notifications: true, notify_mentions_only: false, message_layout: MessageLayout::default(), mic_device: None, speaker_device: None, camera_device: None, echo_cancellation: false, noise_suppression: false, speaker_volume: 100, mute_sound: true, share_resolution: ShareResolution::default(), share_frame_rate: ShareFrameRate::default(), zoom: 100, accent: Accent::default(), backdrop: Backdrop::default(), animations: false, call_window: true, call_window_bounds: None, camera_effects: CameraEffects::default() }
     }
 }
 
@@ -269,6 +301,17 @@ mod tests {
         s.noise_suppression = true;
         let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.audio_processing(), Processing { echo_cancellation: true, noise_suppression: true });
+    }
+
+    #[test]
+    fn camera_effects_are_off_and_mirrored_by_default() {
+        let old: Settings = serde_json::from_str(r#"{"mic_device":null}"#).unwrap();
+        assert_eq!(old.camera_effects, CameraEffects::default());
+        let fx = CameraEffects::default();
+        assert!(fx.mirror && !fx.brightness && !fx.soft_focus && fx.background == CameraBackground::None);
+        let s = Settings { camera_effects: CameraEffects { soft_focus: true, background: CameraBackground::File("/tmp/a.jpg".into()), ..fx }, ..Settings::default() };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.camera_effects, s.camera_effects);
     }
 
     #[test]

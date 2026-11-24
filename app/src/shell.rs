@@ -513,6 +513,7 @@ impl Shell {
                 (s.mic_device, s.speaker_device, s.camera_device) = (new.mic_device.clone(), new.speaker_device.clone(), new.camera_device.clone());
                 (s.echo_cancellation, s.noise_suppression) = (new.echo_cancellation, new.noise_suppression);
                 s.speaker_volume = new.speaker_volume;
+                s.camera_effects = new.camera_effects.clone();
             })
         })
         .detach();
@@ -657,6 +658,7 @@ impl Shell {
         })
         .detach();
         self.settings = backend.settings();
+        crate::self_view::apply_effects(&crate::self_view::debug_effects().unwrap_or_else(|| self.settings.camera_effects.clone()));
         // `PARLEY_DEBUG_ZOOM=<percent>` overrides the saved zoom (screenshots).
         let zoom = std::env::var("PARLEY_DEBUG_ZOOM").ok().and_then(|z| z.parse().ok()).unwrap_or(self.settings.zoom);
         Zoom(zoom).apply(cx);
@@ -1912,7 +1914,11 @@ impl Shell {
     }
 
     fn update_settings(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
+        let effects = self.settings.camera_effects.clone();
         f(&mut self.settings);
+        if self.settings.camera_effects != effects {
+            crate::self_view::apply_effects(&self.settings.camera_effects);
+        }
         if let Some(backend) = self.backend() {
             backend.save_settings(&self.settings);
         }

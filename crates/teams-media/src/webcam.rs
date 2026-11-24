@@ -27,7 +27,7 @@ use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFStr
 use objc2_core_media::{CMSampleBuffer, CMTime, kCMTimeInvalid};
 use objc2_core_video::{
     CVImageBuffer, CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight,
-    CVPixelBufferGetHeightOfPlane, CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
     CVPixelBufferPool, CVPixelBufferUnlockBaseAddress, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey,
     kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
@@ -38,6 +38,7 @@ use objc2_video_toolbox::{
 };
 
 use crate::camera::{self, PreviewSlot};
+use crate::effects;
 use crate::decode::{Frame, surface_attributes};
 use crate::screen::{CaptureStats, SendBox, configure_h264, create_session, dictionary, not_sync, parameter_sets, set_property};
 use crate::camera::Controls;
@@ -105,6 +106,9 @@ struct State {
     size: (u32, u32),
     last_encode: Option<Instant>,
     mirror: Option<Mirror>,
+    /// The effects' state and the buffers they write (only while one is on).
+    effects: effects::Processor,
+    processed: Option<Mirror>,
     bitrate: u32,
     fps: u32,
     /// The frame rate and bitrate last logged.
@@ -152,9 +156,18 @@ impl Shared {
         let now = Instant::now();
         let mut st = self.state.lock().unwrap();
         let st = &mut st.0;
+        // Effects go into a copy that both the preview and the encoder use; off, nothing is copied.
+        let fx = effects::current();
+        let processed = if fx.any() {
+            with_effects(&mut st.effects, &mut st.processed, &fx, buffer)
+        } else {
+            st.processed = None;
+            None
+        };
+        let buffer: &CVImageBuffer = processed.as_ref().map_or(buffer, |f| &f.0);
         // The UI takes each preview; until it has, copying a newer one is wasted (minimized).
         if self.preview.lock().unwrap().is_none() {
-            let p = mirrored(&mut st.mirror, buffer);
+            let p = mirrored(&mut st.mirror, buffer, fx.mirror);
             *self.preview.lock().unwrap() = p;
         }
         // Nobody watches yet: the MP asks before it forwards anything (and so does the web
@@ -217,6 +230,7 @@ impl Shared {
 struct Mirror {
     pool: CFRetained<CVPixelBufferPool>,
     size: (u32, u32),
+    format: u32,
 }
 
 /// One plane of pixels, for vImage.
@@ -234,21 +248,64 @@ unsafe extern "C" {
     fn vImageHorizontalReflect_Planar16U(src: &VImageBuffer, dest: &VImageBuffer, flags: u32) -> isize;
 }
 
-/// A mirrored copy of an NV12 frame (like Teams' self view), full size, in a full-range
-/// IOSurface gpui draws without a conversion. vImage reflects the luma plane by bytes and the
-/// interleaved chroma plane by 16-bit pairs, so Cb and Cr stay together.
-fn mirrored(mirror: &mut Option<Mirror>, buffer: &CVImageBuffer) -> Option<Frame> {
+/// A buffer the size of `buffer` from `pool` (made again for a new size or pixel format):
+/// IOSurfaces gpui and VideoToolbox take as they are.
+fn pooled(pool: &mut Option<Mirror>, buffer: &CVImageBuffer, format: u32) -> Option<Frame> {
     let size = (CVPixelBufferGetWidth(buffer) as u32, CVPixelBufferGetHeight(buffer) as u32);
-    if mirror.as_ref().is_none_or(|m| m.size != size) {
-        let (w, h) = (CFNumber::new_i32(size.0 as i32), CFNumber::new_i32(size.1 as i32));
-        let attrs = surface_attributes(&[(unsafe { kCVPixelBufferWidthKey }, &w), (unsafe { kCVPixelBufferHeightKey }, &h)]);
-        let mut pool: *mut CVPixelBufferPool = null_mut();
-        let status = unsafe { CVPixelBufferPool::create(None, None, Some(attrs.as_opaque()), NonNull::from(&mut pool)) };
-        *mirror = NonNull::new(pool).filter(|_| status == 0).map(|p| Mirror { pool: unsafe { CFRetained::from_raw(p) }, size });
+    if pool.as_ref().is_none_or(|m| (m.size, m.format) != (size, format)) {
+        let (w, h, f) = (CFNumber::new_i32(size.0 as i32), CFNumber::new_i32(size.1 as i32), CFNumber::new_i32(format as i32));
+        let attrs = surface_attributes(&[(unsafe { kCVPixelBufferWidthKey }, &w), (unsafe { kCVPixelBufferHeightKey }, &h), (unsafe { kCVPixelBufferPixelFormatTypeKey }, &f)]);
+        let mut raw: *mut CVPixelBufferPool = null_mut();
+        let status = unsafe { CVPixelBufferPool::create(None, None, Some(attrs.as_opaque()), NonNull::from(&mut raw)) };
+        *pool = NonNull::new(raw).filter(|_| status == 0).map(|p| Mirror { pool: unsafe { CFRetained::from_raw(p) }, size, format });
     }
     let mut out: *mut CVPixelBuffer = null_mut();
-    let status = unsafe { CVPixelBufferPool::create_pixel_buffer(None, &mirror.as_ref()?.pool, NonNull::from(&mut out)) };
-    let out = Frame(unsafe { CFRetained::from_raw(NonNull::new(out).filter(|_| status == 0)?) });
+    let status = unsafe { CVPixelBufferPool::create_pixel_buffer(None, &pool.as_ref()?.pool, NonNull::from(&mut out)) };
+    Some(Frame(unsafe { CFRetained::from_raw(NonNull::new(out).filter(|_| status == 0)?) }))
+}
+
+/// `buffer` with the camera effects applied ([`effects::Processor`]), in a buffer of the same
+/// format; `None` if it can't be read or written (the frame then goes as captured).
+fn with_effects(processor: &mut effects::Processor, pool: &mut Option<Mirror>, fx: &effects::Effects, buffer: &CVImageBuffer) -> Option<Frame> {
+    let format = CVPixelBufferGetPixelFormatType(buffer);
+    let full_range = match format {
+        f if f == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange => true,
+        f if f == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange => false,
+        _ => return None,
+    };
+    let out = pooled(pool, buffer, format)?;
+    unsafe {
+        if CVPixelBufferLockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly) != 0 {
+            return None;
+        }
+        let ok = CVPixelBufferLockBaseAddress(&out.0, CVPixelBufferLockFlags(0)) == 0;
+        let plane = |b: &CVPixelBuffer, i| (CVPixelBufferGetBaseAddressOfPlane(b, i) as *mut u8, CVPixelBufferGetBytesPerRowOfPlane(b, i), CVPixelBufferGetHeightOfPlane(b, i));
+        let (sy, suv, dy, duv) = (plane(buffer, 0), plane(buffer, 1), plane(&out.0, 0), plane(&out.0, 1));
+        let ok = ok && [sy, suv, dy, duv].iter().all(|p| !p.0.is_null());
+        if ok {
+            let src = effects::Planes {
+                y: std::slice::from_raw_parts(sy.0, sy.1 * sy.2),
+                y_stride: sy.1,
+                uv: std::slice::from_raw_parts(suv.0, suv.1 * suv.2),
+                uv_stride: suv.1,
+                width: CVPixelBufferGetWidth(buffer),
+                height: CVPixelBufferGetHeight(buffer),
+                full_range,
+            };
+            let mut dst = effects::PlanesMut { y: std::slice::from_raw_parts_mut(dy.0, dy.1 * dy.2), y_stride: dy.1, uv: std::slice::from_raw_parts_mut(duv.0, duv.1 * duv.2), uv_stride: duv.1 };
+            processor.process(fx, &src, &mut dst);
+        }
+        CVPixelBufferUnlockBaseAddress(&out.0, CVPixelBufferLockFlags(0));
+        CVPixelBufferUnlockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly);
+        ok.then_some(out)
+    }
+}
+
+/// A copy of an NV12 frame for the self view, full size, in a full-range IOSurface gpui draws
+/// without a conversion, mirrored (`flip`, Teams' default) or not. vImage reflects the luma
+/// plane by bytes and the interleaved chroma plane by 16-bit pairs, so Cb and Cr stay together.
+fn mirrored(mirror: &mut Option<Mirror>, buffer: &CVImageBuffer, flip: bool) -> Option<Frame> {
+    let out = pooled(mirror, buffer, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)?;
     unsafe {
         if CVPixelBufferLockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly) != 0 {
             return None;
@@ -263,12 +320,24 @@ fn mirrored(mirror: &mut Option<Mirror>, buffer: &CVImageBuffer) -> Option<Frame
         let (src, dst) = ([plane(buffer, 0), plane(buffer, 1)], [plane(&out.0, 0), plane(&out.0, 1)]);
         let ok = ok
             && src.iter().chain(&dst).all(|p| !p.data.is_null())
-            && vImageHorizontalReflect_Planar8(&src[0], &dst[0], 0) == 0
-            && vImageHorizontalReflect_Planar16U(&src[1], &dst[1], 0) == 0;
+            && if flip {
+                vImageHorizontalReflect_Planar8(&src[0], &dst[0], 0) == 0 && vImageHorizontalReflect_Planar16U(&src[1], &dst[1], 0) == 0
+            } else {
+                src.iter().zip(&dst).all(|(s, d)| copy_plane(s, d))
+            };
         CVPixelBufferUnlockBaseAddress(&out.0, CVPixelBufferLockFlags(0));
         CVPixelBufferUnlockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly);
         ok.then_some(out)
     }
+}
+
+/// Copies the plane's rows (strides may differ).
+unsafe fn copy_plane(src: &VImageBuffer, dst: &VImageBuffer) -> bool {
+    let row = src.row_bytes.min(dst.row_bytes);
+    for r in 0..src.height.min(dst.height) {
+        unsafe { std::ptr::copy_nonoverlapping((src.data as *const u8).add(r * src.row_bytes), (dst.data as *mut u8).add(r * dst.row_bytes), row) };
+    }
+    true
 }
 
 /// VideoToolbox's output callback: AVCC with SPS and PPS in front of keyframes, as the share.
@@ -389,7 +458,7 @@ pub struct Capture {
 impl Capture {
     pub fn start(source: &Source, controls: Arc<Controls>, out: share::FrameTx, preview: PreviewSlot) -> Result<Capture, String> {
         let shared = Arc::new(Shared {
-            state: Mutex::new(SendBox(State { session: None, size: (0, 0), last_encode: None, mirror: None, bitrate: 0, fps: 0, logged: (0, 0) })),
+            state: Mutex::new(SendBox(State { session: None, size: (0, 0), last_encode: None, mirror: None, effects: Default::default(), processed: None, bitrate: 0, fps: 0, logged: (0, 0) })),
             controls,
             out,
             start: Instant::now(),
@@ -516,13 +585,15 @@ mod tests {
             CVPixelBufferUnlockBaseAddress(&src.0, CVPixelBufferLockFlags(0));
         }
         let mut mirror = None;
-        let out = mirrored(&mut mirror, &src.0).unwrap();
+        let out = mirrored(&mut mirror, &src.0, true).unwrap();
         assert_eq!(out.size(), (w, h), "full size");
         let (y, uv) = planes(&out);
         assert_eq!(y[3], vec![7, 6, 5, 4, 3, 2, 1, 0]);
         assert_eq!(uv[1], vec![13, 23, 12, 22, 11, 21, 10, 20], "Cb before Cr, pairs reversed");
         // The pool is kept for the next frame of the same size.
-        assert!(mirrored(&mut mirror, &src.0).is_some());
+        assert!(mirrored(&mut mirror, &src.0, true).is_some());
+        let (y, uv) = planes(&mirrored(&mut mirror, &src.0, false).unwrap());
+        assert_eq!((y[3][0], uv[1][0]), (0, 10), "unmirrored: a plain copy");
         assert_eq!(mirror.as_ref().map(|m| m.size), Some((w, h)));
     }
 }
