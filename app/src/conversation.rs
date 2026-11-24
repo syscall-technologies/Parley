@@ -161,6 +161,8 @@ struct Displays(
     HashMap<String, (Option<String>, String, Display, Vec<ImagePreview>, Arc<[Card]>)>,
     Vec<(String, String)>,
     HashMap<String, String>,
+    /// Bare message links (e.g. sent by Parley) show Teams' "Sender: preview..." text.
+    Option<Arc<Backend>>,
 );
 
 impl Displays {
@@ -181,7 +183,10 @@ impl Displays {
             return (display.clone(), images.clone(), cards.clone());
         }
         let names = &self.1;
-        let display = richtext::display(m, &|mri| names.iter().find(|(m, _)| m == mri).map(|(_, n)| n.clone()));
+        let display = match richtext::display(m, &|mri| names.iter().find(|(m, _)| m == mri).map(|(_, n)| n.clone())) {
+            Display::Html(html) if html.contains("/l/message/") => Display::Html(richtext::pretty_message_links(&html, &|u| self.3.as_ref()?.link_label(u))),
+            display => display,
+        };
         let images: Vec<_> = richtext::attachments(m).into_iter().filter_map(|a| a.image).collect();
         let cards: Arc<[Card]> = cards::cards(m).into();
         self.0.insert(m.id.clone(), (m.version.clone(), m.content.clone(), display.clone(), images.clone(), cards.clone()));
@@ -268,6 +273,8 @@ pub struct ConversationView {
     viewer_focus: FocusHandle,
     /// Short status line, e.g. where an image was saved.
     notice: Option<SharedString>,
+    /// "Copied to clipboard", over the messages' top right like Teams' toast.
+    toast: Option<SharedString>,
     /// Inline image under the mouse, and the one whose "…" menu is open (thumbnail URLs):
     /// either shows its Share / "…" overlay.
     image_hover: Option<String>,
@@ -324,7 +331,7 @@ impl ConversationView {
             members: members.clone(),
             messages: Vec::new(),
             rows: Vec::new(),
-            displays: Displays(HashMap::new(), members, HashMap::new()),
+            displays: Displays(HashMap::new(), members, HashMap::new(), Some(backend.clone())),
             list,
             limit: VISIBLE_MESSAGES,
             loading_older: false,
@@ -364,6 +371,7 @@ impl ConversationView {
             viewer: None,
             viewer_focus: cx.focus_handle(),
             notice: None,
+            toast: None,
             image_hover: None,
             image_menu: None,
             reacting: None,
@@ -1909,6 +1917,30 @@ impl ConversationView {
         .detach();
     }
 
+    /// Teams' "Copy link": the URL as text and a "Sender: preview" anchor as HTML (pasted in
+    /// Teams or Parley it shows as that text), then a toast.
+    fn copy_link(&mut self, id: &str, link: String, cx: &mut Context<Self>) {
+        let channel = self.channel_names.as_ref().map(|c| c.channel.as_str());
+        let label = self.message(id).and_then(|m| crate::links::message_label(m, channel));
+        let rich = label.is_some_and(|l| crate::platform::copy_rich(&link, &crate::links::clipboard_html(&link, &l)));
+        if !rich {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
+        }
+        let toast: SharedString = "Copied to clipboard".into();
+        self.toast = Some(toast.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_TIMEOUT).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.toast.as_ref() == Some(&toast) {
+                    view.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn set_notice(&mut self, notice: SharedString, cx: &mut Context<Self>) {
         self.notice = Some(notice.clone());
         cx.notify();
@@ -2271,11 +2303,10 @@ fn message_menu(
             .item(item(if state.saved { "Unsave this message" } else { "Save this message" }, |v, m, _, cx| v.toggle_saved(m, cx)))
             .item(item("Forward", |v, m, _, cx| v.forward(m, cx)))
             .item({
-                let (view, link) = (view.clone(), link.clone());
+                let (view, id, link) = (view.clone(), id.clone(), link.clone());
                 PopupMenuItem::new("Copy link").on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()));
                     if let Some(v) = view.upgrade() {
-                        v.update(cx, |v, cx| v.set_notice("Link copied".into(), cx));
+                        v.update(cx, |v, cx| v.copy_link(&id, link.clone(), cx));
                     }
                 })
             });
@@ -2849,6 +2880,26 @@ impl Render for ConversationView {
             .children(manage_buttons.map(|b| div().when(self.join.is_none(), |d| d.ml_auto()).child(b)));
         let error = self.error.clone().map(|e| div().px(theme::PANE_KEYLINE).py(SPACE_1).text_xs().text_color(theme.danger).child(e));
         let notice = self.notice.clone().map(|n| div().px(theme::PANE_KEYLINE).py(SPACE_1).text_xs().text_color(theme.muted_foreground).child(n));
+        let toast = self.toast.clone().map(|t| {
+            div()
+                .absolute()
+                .top(SPACE_4)
+                .right(SPACE_6)
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .px(SPACE_4)
+                .py(SPACE_2)
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.popover)
+                .shadow_md()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(Icon::new(Lucide::Copy).size_4())
+                .child(t)
+        });
         let seeking = self.jump.as_ref().filter(|j| j.pages > 0).map(|_| {
             div().px(theme::PANE_KEYLINE).py(SPACE_1).text_xs().text_color(theme.muted_foreground).child("Finding the message in older history…")
         });
@@ -2903,7 +2954,8 @@ impl Render for ConversationView {
                             .flex()
                             .flex_col()
                             .child(list(self.list.clone(), cx.processor(Self::render_row)).flex_1().pb(SPACE_4))
-                            .children(jump_button),
+                            .children(jump_button)
+                            .children(toast),
                     )
                     .child(composer)
             })

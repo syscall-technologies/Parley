@@ -143,6 +143,8 @@ pub struct Draft {
     pub reply_to: Option<String>,
     /// Message quoted in a chat reply.
     pub quote: Option<chat::Quote>,
+    /// Pasted Teams message links shown by their "Sender: preview" text: (text, URL).
+    pub links: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -235,7 +237,13 @@ impl Backend {
         let (session, store) = (self.session.clone(), self.store.clone());
         self.spawn(async move {
             let mut out = chat::Outgoing { reply_to: draft.reply_to.clone(), quote: draft.quote.clone(), files: draft.files, ..Default::default() };
-            let mut html = teams_core::richtext::compose_html(&draft.text);
+            // A pasted message link shows as its "Sender: preview" text: the URL goes back in for the
+            // HTML, which then gets that text as its anchor (below), like Teams.
+            let mut text = draft.text.clone();
+            for (label, url) in &draft.links {
+                text = text.replacen(label.as_str(), &format!("{url} "), 1); // the space ends the URL
+            }
+            let mut html = teams_core::richtext::compose_html(&text);
             // Picked people whose `@Name` is still in the text become mentions; item ids
             // are numbered by what's actually present so they stay contiguous.
             for m in draft.mentions {
@@ -246,6 +254,11 @@ impl Backend {
                 }
             }
             html.push_str(&draft.html);
+            // A pasted Teams message link we have goes out as Teams sends it: "Sender: preview...".
+            html = teams_core::richtext::pretty_message_links(&html, &|url| {
+                let pasted = draft.links.iter().find(|(_, u)| u == url).map(|(label, _)| label.clone());
+                pasted.or_else(|| crate::links::label(url, |c, id| store.lock().unwrap().message(c, id).ok().flatten()))
+            });
             // Dev aid for private instances: log what would be posted, post (and upload) nothing.
             if std::env::var_os("PARLEY_DEBUG_SEND_DRY").is_some() {
                 log::info!("send (dry run) to {conv}: {html} ({} images, {} files)", draft.images.len(), out.files.len());
@@ -936,6 +949,11 @@ impl Backend {
             let sidebar = sync::sync_sidebar(&session, &store).await?;
             Ok(with_names(&store.lock().unwrap(), sidebar))
         })
+    }
+
+    /// Teams' anchor text for a message link, when the message is in the local cache.
+    pub fn link_label(&self, url: &str) -> Option<String> {
+        crate::links::label(url, |c, id| self.store.lock().unwrap().message(c, id).ok().flatten())
     }
 
     /// Instant, from the local cache. Oldest first.
