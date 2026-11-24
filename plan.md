@@ -252,6 +252,7 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
 For each platform, the verify step is the full parity checklist passing on that OS.
 
 - [ ] **M14 Linux**
+- 2026-11-24, milestone 1 done (branch `0xSeb/linux`): builds on Ubuntu 24.04, sign-in (wry on WebKitGTK), chat list, conversations and sending work; session in the Secret Service via `keyring`. Calls compile; camera and sharing show "not on this platform yet". Build steps in README › Linux.
 - Screen capture with the PipeWire and xdg portal.
 - Hardware encoding with VA-API.
 - Secret Service for token storage.

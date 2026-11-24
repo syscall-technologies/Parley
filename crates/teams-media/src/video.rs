@@ -36,6 +36,7 @@ pub struct VideoFrames {
     visible: Mutex<HashSet<String>>,
     dirty: AtomicBool,
     /// Called from the decode thread when a frame lands and the UI has none pending.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     wake: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -101,6 +102,8 @@ struct Line {
     stats: VideoStats,
 }
 
+// Built only by the macOS decode path (VideoToolbox).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct Job {
     mid: String,
     au: AccessUnit,

@@ -873,6 +873,7 @@ async fn in_call(
     // With real or test audio, stay unmuted (an ear test should not go silent for 4 s).
     let toggle_mute = audio == teams_media::audio::AudioConfig::default() && share.is_none() && camera == 0;
     let mut sharing = false;
+    #[cfg(target_os = "macos")]
     let mut camera_on = false;
     let (mut hand, mut hand_step) = (None::<String>, 0u32);
     use std::time::Duration;
@@ -1172,7 +1173,7 @@ impl Watch {
                 log(format!("video: mid {mid} frame {:?} (csrc {:?}, {} decoded) -> {} {r:?}", slot.frame.size(), slot.csrc, slot.decoded, path.display()));
             }
             #[cfg(not(target_os = "macos"))]
-            let _ = (&dir, tag, mid, slot);
+            let _ = (&dir, tag, mid, slot, log);
         }
     }
 }

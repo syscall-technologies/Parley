@@ -5,7 +5,9 @@
 //! is no session, so only Open and Quit are left. Menu clicks reach gpui through a channel.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-use gpui::{App, Entity, Global};
+#[cfg(target_os = "macos")]
+use gpui::Global;
+use gpui::{App, Entity};
 use teams_core::presence::{self, Availability};
 
 use crate::shell::Shell;

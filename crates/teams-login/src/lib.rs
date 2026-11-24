@@ -33,9 +33,16 @@ pub fn webview_login(authorize_url: &str) -> Option<Redirect> {
                 false
             }
             None => true,
-        })
-        .build(&window)
-        .expect("login webview");
+        });
+    #[cfg(not(target_os = "linux"))]
+    let _webview = _webview.build(&window).expect("login webview");
+    // wry's raw-handle `build` is X11-only on Linux; the GTK container works on X11 and Wayland.
+    #[cfg(target_os = "linux")]
+    let _webview = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        _webview.build_gtk(window.default_vbox().expect("tao gtk vbox")).expect("login webview")
+    };
 
     event_loop.run_return(|event, _, control_flow| {
         *control_flow = ControlFlow::Wait;

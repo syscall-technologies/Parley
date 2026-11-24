@@ -34,5 +34,9 @@ objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
 raw-window-handle = "0.6"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Without a backend feature gpui on Linux runs headless: no window at all.
+gpui-platform = { workspace = true, features = ["x11", "wayland"] }
+
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

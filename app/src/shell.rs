@@ -457,6 +457,7 @@ impl Shell {
     }
 
     /// What the menu bar icon shows.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn tray_state(&self, cx: &App) -> crate::tray::State {
         crate::tray::State {
             status: matches!(self.state, State::Ready(_)).then(|| self.my_presence.as_ref().map(|(a, _)| *a)).flatten(),
