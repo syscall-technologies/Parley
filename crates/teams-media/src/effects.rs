@@ -1,7 +1,11 @@
-//! Camera effects (portable Rust, any platform): brightness and soft focus. They work on the captured NV12 planes between the capture and the
+//! Camera effects (portable Rust, any platform): brightness, soft focus, background blur and
+//! background image. They work on the captured NV12 planes between the capture and the
 //! encoder, so the self view and what we send both show them; the mirror is the self view's
 //! alone. The capture asks [`current`] every frame, and [`Processor`] does nothing (not even
 //! a copy) while every effect is off. docs/calling.md §27.
+//!
+//! The person mask comes from MediaPipe's selfie segmenter (landscape, 256×144, Apache-2.0,
+//! `assets/README.md`), run on the CPU by our own small runtime ([`crate::segment`]).
 
 use std::sync::{Arc, Mutex};
 
@@ -14,19 +18,35 @@ pub struct Effects {
     pub brightness: bool,
     /// Soft focus strength, 0 (off) to 100.
     pub soft_focus: u8,
+    pub background: Background,
 }
 
 impl Default for Effects {
     fn default() -> Self {
-        Self { mirror: true, brightness: false, soft_focus: 0 }
+        Self { mirror: true, brightness: false, soft_focus: 0, background: Background::None }
     }
 }
 
 impl Effects {
     /// Whether the frames need processing at all (the mirror is the preview's own copy).
     pub fn any(&self) -> bool {
-        self.brightness || self.soft_focus > 0
+        self.brightness || self.soft_focus > 0 || self.background != Background::None
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Background {
+    None,
+    Blur,
+    Image(Arc<Rgb>),
+}
+
+/// A decoded picture, 8-bit RGB rows without padding.
+#[derive(Debug, PartialEq)]
+pub struct Rgb {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
 }
 
 static CURRENT: Mutex<Option<Arc<Effects>>> = Mutex::new(None);
@@ -59,14 +79,27 @@ pub struct PlanesMut<'a> {
     pub uv_stride: usize,
 }
 
-/// The effects' state across frames: the brightness gain and scratch buffers.
+use crate::segment::{self, H as MASK_H, W as MASK_W};
+
+/// The effects' state across frames: the brightness gain, the segmenter and its last mask,
+/// the scaled background picture and scratch buffers.
 #[derive(Default)]
 pub struct Processor {
     /// Smoothed brightness gamma (1 = none) and its lookup table.
     gamma: f32,
     lut: Vec<u8>,
+    model: Option<Result<segment::Net, ()>>,
+    /// The person mask at the model's size, smoothed over frames (0 background, 255 person).
+    mask: Vec<u8>,
+    /// The mask at luma and chroma size.
+    mask_y: Vec<u8>,
+    mask_uv: Vec<u8>,
+    /// The background image scaled and converted for one frame size: Y, Cb, Cr planes.
+    picture: Option<(Arc<Rgb>, usize, usize, bool, Vec<u8>, Vec<u8>, Vec<u8>)>,
+    input: Vec<f32>,
     scratch: Vec<u8>,
     small: Vec<u8>,
+    planes: [Vec<u8>; 2],
 }
 
 impl Processor {
@@ -87,6 +120,15 @@ impl Processor {
         }
         if fx.soft_focus > 0 {
             soft_focus(dst.y, dst.y_stride, w, h, fx.soft_focus, &mut self.small, &mut self.scratch);
+        }
+        if fx.background != Background::None && self.segment(src) {
+            upscale(&self.mask, MASK_W, MASK_H, &mut self.mask_y, w, h);
+            upscale(&self.mask, MASK_W, MASK_H, &mut self.mask_uv, w / 2, h / 2);
+            match &fx.background {
+                Background::Blur => self.blur_background(dst, w, h),
+                Background::Image(rgb) => self.image_background(rgb, dst, w, h, src.full_range),
+                Background::None => {}
+            }
         }
     }
 
@@ -118,12 +160,81 @@ impl Processor {
         }
         Some(&self.lut)
     }
+
+    /// Runs the segmenter on `src` and blends its answer into [`Self::mask`]; false if the
+    /// model can't run (logged once, the background stays).
+    fn segment(&mut self, src: &Planes) -> bool {
+        let model = self.model.get_or_insert_with(|| segment::Net::load().inspect_err(|e| log::warn!("effects: {e}")).map_err(|_| ()));
+        let Ok(model) = model else { return false };
+        model_input(src, &mut self.input);
+        let person = model.run(&self.input);
+        let fresh = self.mask.len() != MASK_W * MASK_H;
+        self.mask.resize(MASK_W * MASK_H, 0);
+        for (m, &p) in self.mask.iter_mut().zip(person) {
+            let p = mask_curve(p);
+            // Half the old mask: less flicker at the edges, little lag.
+            *m = if fresh { p } else { ((*m as u16 + p as u16 + 1) / 2) as u8 };
+        }
+        true
+    }
+
+    fn blur_background(&mut self, dst: &mut PlanesMut, w: usize, h: usize) {
+        // Each plane shrunk 8× (luma) or 4× (chroma), blurred there and blown back up: a wide,
+        // cheap blur.
+        let (cw, ch) = (w / 2, h / 2);
+        deinterleave(dst.uv, dst.uv_stride, cw, ch, &mut self.planes);
+        blur_plane(dst.y, dst.y_stride, w, h, 8, &mut self.small, &mut self.scratch);
+        composite(dst.y, dst.y_stride, 1, 0, &self.scratch, w, h, &self.mask_y);
+        for (c, plane) in self.planes.iter().enumerate() {
+            blur_plane(plane, cw, cw, ch, 4, &mut self.small, &mut self.scratch);
+            composite(dst.uv, dst.uv_stride, 2, c, &self.scratch, cw, ch, &self.mask_uv);
+        }
+    }
+
+    fn image_background(&mut self, rgb: &Arc<Rgb>, dst: &mut PlanesMut, w: usize, h: usize, full_range: bool) {
+        if !self.picture.as_ref().is_some_and(|p| Arc::ptr_eq(&p.0, rgb) && (p.1, p.2, p.3) == (w, h, full_range)) {
+            let (y, cb, cr) = picture_planes(rgb, w, h, full_range);
+            self.picture = Some((rgb.clone(), w, h, full_range, y, cb, cr));
+        }
+        let Some((_, _, _, _, y, cb, cr)) = &self.picture else { return };
+        composite(dst.y, dst.y_stride, 1, 0, y, w, h, &self.mask_y);
+        composite(dst.uv, dst.uv_stride, 2, 0, cb, w / 2, h / 2, &self.mask_uv);
+        composite(dst.uv, dst.uv_stride, 2, 1, cr, w / 2, h / 2, &self.mask_uv);
+    }
 }
 
 /// The gamma that brings a mean luma of `mean` (0–1) up to 45 %: between 0.55 (a very dark
 /// room) and 1 (already bright enough).
 fn brightness_gamma(mean: f32) -> f32 {
     if mean >= 0.45 { 1.0 } else { (0.45f32.ln() / mean.ln()).clamp(0.55, 1.0) }
+}
+
+/// The model's probability to a mask value with firmer edges: below 0.25 background, above
+/// 0.75 person, a smooth ramp between.
+fn mask_curve(p: f32) -> u8 {
+    let t = ((p - 0.25) / 0.5).clamp(0.0, 1.0);
+    (t * t * (3.0 - 2.0 * t) * 255.0).round() as u8
+}
+
+/// `src` shrunk to the model's 256×144 as planar RGB in 0–1 (BT.709), nearest sample.
+fn model_input(src: &Planes, out: &mut Vec<f32>) {
+    out.resize(3 * MASK_W * MASK_H, 0.0);
+    let (lo, span) = if src.full_range { (0.0, 255.0) } else { (16.0, 219.0) };
+    let cspan = if src.full_range { 255.0 } else { 224.0 };
+    let n = MASK_W * MASK_H;
+    for my in 0..MASK_H {
+        let y = (my * 2 + 1) * src.height / (MASK_H * 2);
+        for mx in 0..MASK_W {
+            let x = (mx * 2 + 1) * src.width / (MASK_W * 2);
+            let l = (src.y[y * src.y_stride + x] as f32 - lo) / span;
+            let at = (y / 2) * src.uv_stride + (x & !1);
+            let (cb, cr) = ((src.uv[at] as f32 - 128.0) / cspan, (src.uv[at + 1] as f32 - 128.0) / cspan);
+            let i = my * MASK_W + mx;
+            out[i] = (l + 1.5748 * cr).clamp(0.0, 1.0);
+            out[n + i] = (l - 0.1873 * cb - 0.4681 * cr).clamp(0.0, 1.0);
+            out[2 * n + i] = (l + 1.8556 * cb).clamp(0.0, 1.0);
+        }
+    }
 }
 
 /// Soft focus: the luma pulled towards a 4×-shrunk blur of itself where they differ a little
@@ -143,6 +254,16 @@ fn soft_focus(y: &mut [u8], stride: usize, w: usize, h: usize, strength: u8, sma
             *v = (*v as i32 + (d * s * edge >> 16)) as u8;
         }
     }
+}
+
+/// `plane` blurred wide into `out` (`w`×`h`, no padding): shrunk by `factor`, two box passes,
+/// scaled back up.
+fn blur_plane(plane: &[u8], stride: usize, w: usize, h: usize, factor: usize, small: &mut Vec<u8>, out: &mut Vec<u8>) {
+    let (sw, sh) = (w / factor, h / factor);
+    shrink(plane, stride, w, h, factor, small);
+    box_blur(small, sw, sh, 2);
+    box_blur(small, sw, sh, 2);
+    upscale(small, sw, sh, out, w, h);
 }
 
 /// Averages each `factor`×`factor` block of `src` into `out` (`w / factor` × `h / factor`).
@@ -217,6 +338,63 @@ fn upscale(src: &[u8], sw: usize, sh: usize, out: &mut Vec<u8>, w: usize, h: usi
     }
 }
 
+/// Splits the interleaved CbCr plane into two planes of `cw`×`ch`.
+fn deinterleave(uv: &[u8], stride: usize, cw: usize, ch: usize, out: &mut [Vec<u8>; 2]) {
+    for (c, plane) in out.iter_mut().enumerate() {
+        plane.clear();
+        plane.extend((0..ch).flat_map(|row| uv[row * stride..][..cw * 2].iter().skip(c).step_by(2).copied()));
+    }
+}
+
+/// Mixes `bg` (`w`×`h`, no padding) under the picture where the mask says background:
+/// `dst[x * step + offset]` keeps `mask / 255` of itself.
+#[allow(clippy::too_many_arguments)]
+fn composite(dst: &mut [u8], stride: usize, step: usize, offset: usize, bg: &[u8], w: usize, h: usize, mask: &[u8]) {
+    for row in 0..h {
+        let line = &mut dst[row * stride..][..w * step];
+        let (bg, mask) = (&bg[row * w..][..w], &mask[row * w..][..w]);
+        for ((v, &b), &m) in line.iter_mut().skip(offset).step_by(step).zip(bg).zip(mask) {
+            let m = m as u32;
+            *v = ((*v as u32 * m + b as u32 * (255 - m) + 127) / 255) as u8;
+        }
+    }
+}
+
+/// The picture scaled to cover `w`×`h` (cropped to the middle) as Y, Cb and Cr planes (BT.709),
+/// chroma at half size.
+fn picture_planes(rgb: &Rgb, w: usize, h: usize, full_range: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let (pw, ph) = (rgb.width as usize, rgb.height as usize);
+    let (mut y, mut cb, mut cr) = (vec![0u8; w * h], vec![128u8; w / 2 * (h / 2)], vec![128u8; w / 2 * (h / 2)]);
+    if pw == 0 || ph == 0 || rgb.pixels.len() < pw * ph * 3 {
+        return (y, cb, cr);
+    }
+    // Cover: the scale that fills both sides, centred.
+    let scale = (pw as f32 / w as f32).min(ph as f32 / h as f32);
+    let (ox, oy) = ((pw as f32 - w as f32 * scale) / 2.0, (ph as f32 - h as f32 * scale) / 2.0);
+    let (lo, span, cspan) = if full_range { (0.0, 255.0, 255.0) } else { (16.0, 219.0, 224.0) };
+    let px = |x: usize, yy: usize| {
+        let sx = ((ox + (x as f32 + 0.5) * scale) as usize).min(pw - 1);
+        let sy = ((oy + (yy as f32 + 0.5) * scale) as usize).min(ph - 1);
+        let p = &rgb.pixels[(sy * pw + sx) * 3..][..3];
+        (p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0)
+    };
+    for row in 0..h {
+        for x in 0..w {
+            let (r, g, b) = px(x, row);
+            let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            y[row * w + x] = (lo + l * span).round() as u8;
+            if row % 2 == 0 && x % 2 == 0 {
+                let i = row / 2 * (w / 2) + x / 2;
+                if i < cb.len() {
+                    cb[i] = (128.0 + (b - l) / 1.8556 * cspan).round().clamp(0.0, 255.0) as u8;
+                    cr[i] = (128.0 + (r - l) / 1.5748 * cspan).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+    (y, cb, cr)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +430,7 @@ mod tests {
         assert!(Effects::default().mirror, "the self view is mirrored, as in Teams");
         assert!(!Effects { mirror: false, ..Effects::default() }.any(), "the mirror needs no processing");
         assert!(Effects { soft_focus: 1, ..Effects::default() }.any());
+        assert!(Effects { background: Background::Blur, ..Effects::default() }.any());
         set(Effects { brightness: true, ..Effects::default() });
         assert!(current().brightness);
         set(Effects::default());
@@ -302,6 +481,39 @@ mod tests {
         let mut p = vec![0, 0, 90, 0, 0];
         box_blur(&mut p, 5, 1, 1);
         assert_eq!(p, [0, 30, 30, 30, 0]);
+        let mut uv = [Vec::new(), Vec::new()];
+        deinterleave(&[1, 2, 3, 4, 9, 9, 5, 6, 7, 8, 9, 9], 6, 2, 2, &mut uv);
+        assert_eq!(uv, [vec![1, 3, 5, 7], vec![2, 4, 6, 8]]);
+    }
+
+    #[test]
+    fn composite_follows_the_mask() {
+        let mut dst = vec![200, 1, 200, 1];
+        composite(&mut dst, 4, 2, 0, &[0, 100], 2, 1, &[255, 0]);
+        assert_eq!(dst, [200, 1, 100, 1], "person kept, background replaced, other channel untouched");
+        assert_eq!((mask_curve(0.1), mask_curve(0.5), mask_curve(0.9)), (0, 128, 255));
+    }
+
+    #[test]
+    fn picture_covers_the_frame() {
+        // A 4×1 picture, red | green | blue | white, covering 2×2: the middle two columns.
+        let rgb = Rgb { width: 4, height: 1, pixels: vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255] };
+        let (y, cb, cr) = picture_planes(&rgb, 2, 2, true);
+        assert_eq!(y, [182, 18, 182, 18], "green then blue");
+        assert_eq!((cb.len(), cr.len()), (1, 1));
+        let (y, ..) = picture_planes(&Rgb { width: 1, height: 1, pixels: vec![255, 255, 255] }, 2, 2, false);
+        assert_eq!(y, [235; 4], "video range white");
+    }
+
+    #[test]
+    fn segmenter_finds_nothing_in_a_flat_wall_and_runs() {
+        let mut p = Processor::default();
+        let wall = Frame::new(256, 144, |_, _| 128);
+        let image = Arc::new(Rgb { width: 1, height: 1, pixels: vec![0, 0, 0] });
+        let out = wall.run(&mut p, &Effects { background: Background::Image(image), ..Effects::default() });
+        assert!(matches!(p.model, Some(Ok(_))), "the bundled model loads");
+        assert_eq!(p.mask.len(), MASK_W * MASK_H);
+        assert!(mean(&out.y) < 64.0, "an empty room is all background: {}", mean(&out.y));
     }
 
     /// Per-frame cost of each effect at 720p and 1080p: `cargo test -p teams-media --release
@@ -309,10 +521,13 @@ mod tests {
     #[test]
     #[ignore]
     fn cost() {
+        let image = Arc::new(Rgb { width: 1920, height: 1080, pixels: (0..1920 * 1080 * 3).map(|i| (i % 251) as u8).collect() });
         let cases = [
             ("brightness", Effects { brightness: true, ..Effects::default() }),
             ("soft focus", Effects { soft_focus: 50, ..Effects::default() }),
-            ("both", Effects { brightness: true, soft_focus: 50, ..Effects::default() }),
+            ("blur", Effects { background: Background::Blur, ..Effects::default() }),
+            ("image", Effects { background: Background::Image(image), ..Effects::default() }),
+            ("all", Effects { brightness: true, soft_focus: 50, background: Background::Blur, ..Effects::default() }),
         ];
         for (w, h) in [(1280, 720), (1920, 1080)] {
             let f = Frame::new(w, h, |x, y| ((x ^ y) & 0xff) as u8);

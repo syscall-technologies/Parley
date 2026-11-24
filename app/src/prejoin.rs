@@ -297,6 +297,33 @@ impl PreJoinView {
         Switch::new(id).checked(on).on_change(cx.listener(move |view, v: &bool, _, cx| view.set_processing(|s| set(s, *v), cx))).into_any_element()
     }
 
+    /// None, Blur, our pictures, the picked one, and "Choose a picture…".
+    fn background_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.settings.camera_effects.background.clone();
+        let choices = crate::self_view::background_choices(&current);
+        let label = choices.iter().find(|(c, _)| *c == current).map_or_else(String::new, |(_, l)| l.clone());
+        let view = cx.entity().downgrade();
+        Button::new("prejoin-background")
+            .outline()
+            .small()
+            .label(label)
+            .dropdown_caret(true)
+            .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |mut menu, _, _| {
+                for (choice, name) in choices.clone() {
+                    let (view, checked) = (view.clone(), choice == current);
+                    menu = menu.item(PopupMenuItem::new(name).checked(checked).on_click(move |_, _, cx| {
+                        let choice = choice.clone();
+                        let _ = view.update(cx, |view, cx| view.set_processing(|s| s.camera_effects.background = choice, cx));
+                    }));
+                }
+                let view = view.clone();
+                menu.item(PopupMenuItem::new("Choose a picture…").on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |_, cx| crate::self_view::pick_picture(cx, |view: &mut Self, bg, cx| view.set_processing(|s| s.camera_effects.background = bg, cx)));
+                }))
+            })
+            .into_any_element()
+    }
+
     /// A Teams-style dropdown, as in Settings → Devices: the current device, the list on click.
     fn picker(&self, kind: &'static str, list: &[DeviceInfo], current: Option<&String>, cx: &mut Context<Self>) -> AnyElement {
         let mut choices = vec![(None, "System default".to_string())];
@@ -414,6 +441,7 @@ impl Render for PreJoinView {
                     .child(row("Mirror my video", self.effect_switch("prejoin-mirror", self.settings.camera_effects.mirror, |s, v| s.camera_effects.mirror = v, cx)))
                     .child(row("Adjust brightness", self.effect_switch("prejoin-brightness", self.settings.camera_effects.brightness, |s, v| s.camera_effects.brightness = v, cx)))
                     .child(row("Soft focus", self.effect_switch("prejoin-soft-focus", self.settings.camera_effects.soft_focus, |s, v| s.camera_effects.soft_focus = v, cx)))
+                    .child(row("Background", self.background_picker(cx)))
                     .child(row(
                         "Echo cancellation",
                         Switch::new("prejoin-echo-cancellation")

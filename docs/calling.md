@@ -957,6 +957,40 @@ Code: `camera::wants_keyframe` and `Layer::parse` (crates/teams-media), used by 
 - **Repro and result** (`PARLEY_DEBUG_SHARE_NO_REFRESH=1 probe call meetnow 95 --share "Parley share test"`: keyframes only at the start and on PLI/FIR; an early `--watch` probe; a late `--watch` probe or private app 30 s later): before, the late viewer received **no packet** on mid 11 for 45–50 s, 3 of 3 runs, while the early one decoded; after, the late viewer decoded 1640×1080 within ~7 s (probe) and the private app showed the share. Evidence: `target/tmp/shots-latejoin2/` (run2–4 before, run5–6 after, unified log).
 - **Boss's direction not reproduced:** with Boss sharing from the official Mac client in the dev meeting, a private Parley and a probe joining late both decoded within 5–12 s (0 keyframe requests: the official sender keyframes on the MP's request). What differs in the friend's call is unknown (another tenant or guest, the friend's platform, the network); the receiver code is unchanged. Next: know the friend's client and OS, or retry with that friend.
 
+## 27. Camera effects: mirror, brightness, soft focus, background blur and image (2026-11-24)
+Code: `teams_media::effects` (portable: the NV12 image ops, the live settings `effects::set`/`current`), `teams_media::segment` (the person segmenter's runtime), `webcam` (applies them between capture and encode), `app/src/self_view.rs` (Settings → effects, background pictures), the Camera menu (`call/bar.rs`) and the pre-join rows (`prejoin.rs`); `Settings::camera_effects`. Tools: `tools/segmodel/` (model conversion, the bundled backgrounds).
+
+**What it does (as in Teams' Camera menu and video effects):** *Mirror my video* (on by default; only our self view, never what others see, as before), *Adjust brightness* (on/off), *Soft focus* (on/off + a strength slider in the call menu), *Background*: None, Blur, three bundled pictures (Dusk, Studio, Forest: our own drawings, `tools/segmodel/backgrounds.py`), or *Choose a picture…* (open panel, any PNG/JPEG/…, decoded off the UI thread, downscaled to ≤ 1920×1080, covered and centred). Saved in Settings, applied live to a running camera (call or pre-join) through one process-wide `effects::set`. `PARLEY_DEBUG_CAMERA_FX=brightness,soft:60,blur|image:dusk|image:<path>,nomirror` overrides them for a run without saving.
+
+**Pipeline (cross-platform):** the capture hands each NV12 frame (full or video range) to `effects::Processor` on the capture's own queue (not the UI thread), which writes a processed copy into a pooled buffer of the same format; the self view (mirrored or not) and the encoder both use that copy, so others see the effects. With every effect off nothing is copied or computed (`Effects::any`). Everything is plain Rust on byte planes; nothing is tied to AVFoundation/Vision/Core Image (on macOS only the buffer pool and locking are CoreVideo, as the capture already is). No platform acceleration was needed, so there is no acceleration trait.
+- Brightness: mean luma (every 8th pixel), a gamma that brings it to 45 % (0.55–1, never darkens), eased 10 % per frame, through a 256-entry LUT on luma.
+- Soft focus: the luma shrunk 4×, box-blurred, scaled back up; each pixel pulled towards it by up to 60 % × strength, weighted down where they differ by more than 8 levels and not at all from 32 (edges, eyes, hair stay).
+- Background: the frame shrunk to 256×144 RGB → segmenter → person mask (smoothstep 0.25–0.75 for firmer edges, averaged with the previous mask against flicker) → upscaled to luma and chroma size → blend. Blur: each plane shrunk 8× (luma) / 4× (chroma), two box passes, scaled up. Image: converted once per (picture, size, range) to Y/Cb/Cr (BT.709).
+
+**Segmentation choice:** MediaPipe **selfie segmenter, landscape** (256×144 input, f16, 250 KB, Apache-2.0, `crates/teams-media/assets/README.md`); 16:9 input fits the camera. Runtimes measured on this Mac (M-series, single thread, release):
+| runtime | per mask | binary (stripped Parley) | notes |
+|---|---|---|---|
+| tract-tflite | — | — | can't load the model's custom `Convolution2DTransposeBias` |
+| tract-onnx (via our tflite→ONNX converter) | 11 ms (loaded Mac) | +18.5 MB (standalone test binary) | |
+| tract-nnef | 4–5 ms | **+14.2 MB** (40.1 → 54.3 MB) | 11.8 MB with fat LTO, 11.9 MB at opt-level "s": the size is tract itself |
+| **ours (`segment.rs`, ~250 lines)** | **5.2 ms** | **+1.6 MB in all** (40.1 → 41.7 MB, incl. the 218 KB model, backgrounds and effects) | chosen (Boss asked to shrink the 14 MB) |
+ort/onnxruntime was not tried (a native library of tens of MB). Our runtime runs the 10 op kinds the model uses (conv incl. depthwise and strided, 2×2 transposed conv, add/mul with channel broadcast, ReLU, hard-swish, sigmoid, mean, bilinear resize) on NCHW f32 with contiguous inner loops; ~33 M MACs per mask. The model goes tflite → ONNX (`tools/segmodel/tflite2onnx.py`, checked against LiteRT: max difference 3e-4 on real pictures) → our file (`export.py`); `segment::tests::matches_onnxruntime` compares our output with onnxruntime's on a test figure (max difference < 2e-3) and checks the figure is found.
+
+**Cost per frame** (`effects::tests::cost`, release, synthetic frames, segmenter included): 720p: brightness 0.4 ms, soft focus 2.0, blur 10.2, image 7.5; 1080p: 1.1, 4.5, 18.1, 10.6.
+
+**Measured in a call** (release build with teams-core debug assertions for the dev Keychain; app in the dev meeting with the synthetic 1280×720 camera at 30 fps, our probe `--watch` as the viewer asking for 720p; whole-process CPU from `ps` over 30 s, `footprint` at the end; single runs on a loaded Mac, ±2–4 points):
+| | CPU (one core = 100 %) | footprint |
+|---|---|---|
+| main (65674b5), camera on, no effects | 12.6 % | 96 MB |
+| this branch, effects off | 12.9 % | 97 MB |
+| Adjust brightness | 15.0 % | 98 MB |
+| Soft focus 60 | 24.2 % | 98 MB |
+| Background blur | 37.8 % | 116 MB |
+| Background image (Dusk) | 35.7 % | 120 MB |
+Real camera (Logitech C920, captured at 1920×1080): effects off 19.9–20.8 % (4 runs), brightness 28.8 %; blur at 1080p would cost about 18 ms a frame (more than half a core at 30 fps). The probe decoded 1280×720 at ~27 fps with 0 lost in every run; its frames (`target/tmp/callvideo/shots/<run>/mid2-*.pgm`) show the bars blurred or replaced by the picture (the bars are no person), and the real dark room lifted from mean luma 3.8 to 21.6 with brightness on.
+
+**Not verified / open:** segmentation quality on a real person (the runs were at night with nobody in front of the camera; the unit test uses a drawn figure); the menu and the self view by screenshot (the screen was locked: `screencapture` failed); the open panel for a picture; effects on Linux/Windows (no capture there yet, but the code is portable). Cheaper later: process at the encoded size instead of the 1080p capture, or segment every other frame.
+
 ## How to refetch the bundles (tooling, gitignored)
 1. Read the current `runtime-<hash>.js` URL from `https://teams.cloud.microsoft/v2/` (unauthenticated GET).
 2. In it, `a.u = id => (a.un[id]||id) + "-" + a.uh[id] + ".js"`: `un` maps chunk ids to names (for example `432148:"calling-pluginless"`) and `uh` maps ids to hashes.

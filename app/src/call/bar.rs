@@ -288,7 +288,7 @@ impl CallView {
     }
 
     /// Camera's menu, as in Teams: the camera, then its look (applied live to the self view and
-    /// to what we send; the mirror only to our self view).
+    /// to what we send; the mirror only to our self view) and the background.
     fn camera_menu(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let fx = &self.settings.camera_effects;
         let mut items = vec![Self::heading("Camera")];
@@ -300,6 +300,27 @@ impl CallView {
         if let Some(slider) = self.menus.soft_focus.as_ref().filter(|_| fx.soft_focus) {
             items.push(div().px(SPACE_4).pb(SPACE_2).child(Slider::new(slider).accessibility_label("Soft focus strength")).into_any_element());
         }
+        items.push(Self::rule());
+        items.push(Self::heading("Background"));
+        for (i, (choice, label)) in crate::self_view::background_choices(&fx.background).into_iter().enumerate() {
+            let on = choice == fx.background;
+            items.push(Self::radio_row(SharedString::from(format!("call-camera-bg-{i}")), label, on, cx.listener(move |view, _, _, cx| {
+                let choice = choice.clone();
+                view.change_settings(|s| s.camera_effects.background = choice, cx)
+            })));
+        }
+        items.push(
+            div()
+                .id("call-camera-bg-pick")
+                .px(SPACE_4)
+                .py(SPACE_2)
+                .cursor_pointer()
+                .hover(|d| d.bg(gpui::white().opacity(0.12)))
+                .text_color(rgb(MUTED_TEXT))
+                .child("Choose a picture…")
+                .on_click(cx.listener(|_, _, _, cx| crate::self_view::pick_picture(cx, |view: &mut Self, bg, cx| view.change_settings(|s| s.camera_effects.background = bg, cx))))
+                .into_any_element(),
+        );
         items
     }
 

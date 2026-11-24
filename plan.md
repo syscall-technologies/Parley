@@ -95,11 +95,11 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
   - [ ] Joining: from link, calendar or chat; pre-join screen with device check; lobby and admit.
   - [ ] Audio, video and screenshare (whole screen or one window, with computer sound).
   - [ ] Roster, mute others, raise hand, reactions, meeting chat.
-  - [ ] Background blur and replace, PowerPoint Live viewing.
+  - [ ] Background blur and replace, PowerPoint Live viewing. (Blur and replace done 2026-11-24, portable, docs/calling.md §27; PowerPoint Live open.)
   - [ ] Recording and transcription controls and consent; viewing captions; breakout rooms.
   - [ ] Spotlight and pin, gallery and speaker layouts.
   - [ ] Present and give or take control.
-  - [ ] In-call device controls (Boss, 2026-11-19), as in Teams' Mic and Camera dropdowns: switch speaker and microphone mid-call, speaker volume slider, live mic level meter, noise suppression toggle; switch camera mid-call and camera settings (brightness adjust, soft focus, mirror, background).
+  - [ ] In-call device controls (Boss, 2026-11-19), as in Teams' Mic and Camera dropdowns: switch speaker and microphone mid-call, speaker volume slider, live mic level meter, noise suppression toggle; switch camera mid-call and camera settings (brightness adjust, soft focus, mirror, background). Camera settings done 2026-11-24 (Camera menu and pre-join, docs/calling.md §27); the Mic side is the callaudio branch.
   - [x] Meeting in its own window (Boss, 2026-11-19; done 2026-11-23, setting on by default): a call can run in a separate window, so you can Cmd-Tab between the call and your chats and keep reading messages during a meeting.
 - [ ] **Calls:**
   - [ ] 1:1 and group VoIP calls.
@@ -237,7 +237,7 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
   - Give or take control.
   - Call in a separate window, next to the main window (Cmd-Tab between them).
   - In-call Mic and Camera dropdowns: hot-switch speaker, mic and camera, speaker volume, mic level meter, noise suppression, camera settings.
-  - Background blur and replace (Apple Vision or Core ML segmentation on macOS).
+  - Background blur and replace: done 2026-11-24, portable Rust with our own segmenter runtime (no Apple Vision/Core ML), docs/calling.md §27.
 - Calls:
   - 1:1 and group calls, incoming call UI, call history, voicemail.
   - Hold and transfer, plus PSTN if your tenant has it.

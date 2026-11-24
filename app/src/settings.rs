@@ -54,12 +54,24 @@ pub struct CameraEffects {
     pub soft_focus: bool,
     /// 1–100.
     pub soft_focus_strength: u8,
+    pub background: CameraBackground,
 }
 
 impl Default for CameraEffects {
     fn default() -> Self {
-        Self { mirror: true, brightness: false, soft_focus: false, soft_focus_strength: 50 }
+        Self { mirror: true, brightness: false, soft_focus: false, soft_focus_strength: 50, background: CameraBackground::None }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub enum CameraBackground {
+    #[default]
+    None,
+    Blur,
+    /// One of ours, by name (`self_view::BACKGROUNDS`).
+    Bundled(String),
+    /// A picture file the user picked.
+    File(String),
 }
 
 impl Default for Settings {
@@ -292,8 +304,8 @@ mod tests {
         let old: Settings = serde_json::from_str(r#"{"mic_device":null}"#).unwrap();
         assert_eq!(old.camera_effects, CameraEffects::default());
         let fx = CameraEffects::default();
-        assert!(fx.mirror && !fx.brightness && !fx.soft_focus);
-        let s = Settings { camera_effects: CameraEffects { soft_focus: true, ..fx }, ..Settings::default() };
+        assert!(fx.mirror && !fx.brightness && !fx.soft_focus && fx.background == CameraBackground::None);
+        let s = Settings { camera_effects: CameraEffects { soft_focus: true, background: CameraBackground::File("/tmp/a.jpg".into()), ..fx }, ..Settings::default() };
         let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.camera_effects, s.camera_effects);
     }
