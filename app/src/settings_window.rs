@@ -51,6 +51,7 @@ pub fn open(cx: &mut App) {
             // settings.md › Desktop: no need to minimise or zoom a settings window.
             is_resizable: false,
             is_minimizable: false,
+            app_id: Some(crate::APP_ID.into()),
             ..Default::default()
         },
         |window, cx| {

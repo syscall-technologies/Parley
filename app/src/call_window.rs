@@ -42,6 +42,7 @@ pub fn open(call: Entity<CallView>, shell: WeakEntity<Shell>, saved: Option<[f32
             // The main window's unified toolbar; the title names the window in the Window menu and Mission Control.
             titlebar: Some(TitlebarOptions { title: Some(title), appears_transparent: true, traffic_light_position: Some(point(px(crate::TRAFFIC_LIGHTS.x), px(crate::TRAFFIC_LIGHTS.y))) }),
             window_min_size: Some(size(px(640.), px(420.))),
+            app_id: Some(crate::APP_ID.into()),
             ..Default::default()
         },
         |window, cx| {

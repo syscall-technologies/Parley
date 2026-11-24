@@ -67,11 +67,31 @@ fn phys_footprint() -> Option<u64> {
     ok.then(|| unsafe { info.assume_init() }.ri_phys_footprint)
 }
 
-// Elsewhere RSS for now; on Linux PSS or RssAnon from /proc/self/smaps_rollup would be the
-// honest number (M14).
-#[cfg(not(target_os = "macos"))]
+/// Linux's closest to `phys_footprint`: our private memory (`RssAnon` + `RssShmem`). VmRSS also
+/// counts the mapped binary and shared libraries (~600 MB of a debug build).
+#[cfg(target_os = "linux")]
+fn phys_footprint() -> Option<u64> {
+    private_memory(&std::fs::read_to_string("/proc/self/status").ok()?)
+}
+
+#[cfg(target_os = "linux")]
+fn private_memory(status: &str) -> Option<u64> {
+    let kb = |key: &str| status.lines().find_map(|l| l.strip_prefix(key)?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok());
+    Some((kb("RssAnon:")? + kb("RssShmem:").unwrap_or(0)) * 1024)
+}
+
+// Elsewhere RSS for now.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn phys_footprint() -> Option<u64> {
     None
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn linux_memory_is_anonymous_plus_shared_memory() {
+    let status = "VmRSS:\t  873000 kB\nRssAnon:\t  274000 kB\nRssFile:\t  598000 kB\nRssShmem:\t    1000 kB\n";
+    assert_eq!(private_memory(status), Some(275_000 * 1024));
+    assert!(phys_footprint().is_some_and(|b| b > 0));
 }
 
 /// Status-bar view; refreshes on its own so the rest of the window doesn't re-render.

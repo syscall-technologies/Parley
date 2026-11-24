@@ -38,6 +38,9 @@ use teams_core::session::{Session, http_client};
 
 /// The app's name as macOS shows it (app identity, menu bar, tray).
 const APP_NAME: &str = "Parley";
+/// The app id: macOS bundle id, and on Linux the windows' class, which the desktop matches to
+/// `rs.parley.app.desktop` for the dock icon and the notifications' name and icon.
+pub const APP_ID: &str = "rs.parley.app";
 
 actions!(parley, [About, Quit, Hide, HideOthers, ShowAll, ZoomIn, ZoomOut, ZoomReset, OpenSettings, CloseWindow, Minimize, ZoomWindow, BringAllToFront, ShowCallWindow]);
 // The shell's menu commands (handled on its root, so they reach it from any focus in the main window).
@@ -71,7 +74,7 @@ fn main() {
     // Clicking the Dock icon with no window open brings the main window back.
     app.on_reopen(show_main_window);
     app.run(|cx: &mut App| {
-        cx.set_app_identity("rs.parley.app", APP_NAME);
+        cx.set_app_identity(APP_ID, APP_NAME);
         platform::set_app_icon();
         gpui_component::init(cx);
         app_menu(cx);
@@ -107,11 +110,13 @@ fn show_main_window(cx: &mut App) {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             // A unified toolbar: no title bar, the traffic lights inline in the app's toolbar row.
-            titlebar: Some(TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(point(px(TRAFFIC_LIGHTS.x), px(TRAFFIC_LIGHTS.y))) }),
+            // Linux: the window manager's title bar names the window ("Parley", not an empty strip).
+            titlebar: Some(TitlebarOptions { title: if cfg!(target_os = "linux") { Some(APP_NAME.into()) } else { None }, appears_transparent: true, traffic_light_position: Some(point(px(TRAFFIC_LIGHTS.x), px(TRAFFIC_LIGHTS.y))) }),
             // No `app_owns_titlebar_drag`: on macOS 27 it makes `start_window_move` a no-op, so the window can't be dragged.
             // The sidebar shows the desktop through (unless Reduce Transparency is on).
             window_background: if theme::vibrant() { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Opaque },
             window_min_size: Some(size(px(760.), px(480.))),
+            app_id: Some(APP_ID.into()),
             ..Default::default()
         },
         |window, cx| {
