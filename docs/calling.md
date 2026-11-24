@@ -999,6 +999,7 @@ Code: `teams_media::audio::Opening`, `Running::camera_start`, `Backend::prepare_
   - The audio devices open from Join on, on their own thread (0.5–3.8 s; Voice Processing IO is the slowest). Media only takes them over when they are ready.
   - The camera opens on a blocking thread, so the roster isn't held behind it.
 - **Result:** in the call 2.0 s → 1.2–1.7 s; first roster 3.8–4.1 s → 1.5–1.9 s (dev meeting, 3 runs each, `progress.md`).
+- **Cold launch:** the call path isn't cold. A process's first camera and audio device listing is: 1 s, and the pre-join screen did it on the UI thread. `prejoin::warm_up_devices` does it at launch, off the UI (pre-join open 1134 → ~100 ms).
 
 ## How to refetch the bundles (tooling, gitignored)
 1. Read the current `runtime-<hash>.js` URL from `https://teams.cloud.microsoft/v2/` (unauthenticated GET).

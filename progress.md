@@ -124,6 +124,32 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-24: Join takes one click; the first pre-join opens at once (joinspeed 2)
+**Why:** Boss, testing 1a1e04f: later joins are fast, but the first join after launch is slow, and the header Join needs 1–4 clicks before the pre-join screen opens.
+
+**Lost clicks (cause):** the join guard (`call::join_activation`) took a mouse click only while gpui reported the pointer over the button. While a button is held, gpui's hover listener reports **every mouse move as "not hovered"** (`has_mouse_down` in `Interactivity`), so a 1 px move between press and release, which is common on a trackpad or mouse, cleared `join_hovered`, and the release was refused (`Join ignored`). **Fix:** the guard reads the hover state **at mouse down** (`join_armed`, meeting chat and calendar Join). A real press comes after the pointer moved onto the button. gpui's accessibility press is a down/up with no move first, so it is still refused. Test `join_click_with_a_jitter_is_taken` (press, 1 px move, release: gpui says not hovered, and the click is taken); `join_click_survives_a_rerender` still refuses the accessibility-style press.
+
+**Cold first join (cause):** the pre-join screen lists cameras (AVFoundation) and audio devices (CoreAudio) on the UI thread when it opens. A process's first listing loads the device plug-ins and took **1020 ms** for cameras (cold launch, Boss's devices: C920, Wave Link virtual devices, JDS DAC, Teams Audio). The window froze right after the Join click, which also looks like a lost click. The call path itself was not cold: the cold-launch join was in the call at 1.64 s (1.24–1.70 s warm, next entry). **Fix:** `prejoin::warm_up_devices` lists them once on a background thread at launch (613–675 ms, off the UI), so the first pre-join only reads warm lists.
+
+**Before / after** (debug, private instance, dev meeting only, ms):
+
+| | before (cold launch) | after (cold launch, 2 runs) |
+|---|---|---|
+| pre-join open on the UI thread: cameras listed | 1020 | 0 / 0 |
+| … audio devices listed | 1035 | 14 / 12 |
+| … mic meter open (screen shown) | **1134** | **106 / 93** |
+| Join now → in the call | 1637 | 1369 |
+| Join now → first roster | 1864 | 1621 |
+
+Live click check: `PARLEY_DEBUG_CLICKS="wait:12;move:1170,78;drag:1170,78,1171,78"` (press, 1 px move, release) on the dev meeting chat's Join logged `join requested by meeting chat Join, mouse click`, and pre-join opened 93 ms later. The old code refuses that exact sequence (unit test). Logs are in `target/tmp/joinspeed/cold*.log` and `click1.log`.
+
+**Not verified:**
+- A first join with real audio devices, since the runs use silence. The probe's cold open of Boss's devices was 1.5 s; since the earlier fix it overlaps the 1.1–1.4 s of signalling.
+- The release build.
+- The calendar Join (same change, the dev meeting isn't a calendar event).
+- Pre-join Cancel unregistering: the click run was killed with pre-join open, so its calling registration expires on its TTL.
+- Whether gpui's accessibility press, which moves gpui's pointer to the centre, could arm a second press after a frame. That gap is unchanged from before.
+
 ## 2026-11-24: call polish: speaking mic, pre-join preview, Stop sharing, join and leave sounds (branch 0xSeb/callpolish)
 - **Speaking mic** (Boss: the toolbar Mic button, not the tile label): unmuted, the Mic button's glyph fills from the bottom in the speaking blue with our voice, in 4 steps (`bar::mic_step`: -40 dBFS lights the first, -10 dBFS fills it), on top of the tile's blue speaking border. `bar::MicLevel` is a view of its own: it reads `Controls::mic_level` at 20 Hz and redraws only when the step changes (nothing while quiet or muted; muted shows mic-off as before).
 - **Pre-join preview:** it was a fixed 270 pt high box in a column stretched to the window's height, so flex shrank it into a strip in a normal window (the picture cropped). Now the column keeps its content height (`items_start`, the page scrolls) and the preview is 16:9 (`prejoin::preview_size`): the column's width, smaller in a short window so the camera and mic toggles stay in view, never under 192 × 108.
