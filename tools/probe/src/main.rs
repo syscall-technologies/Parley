@@ -940,7 +940,9 @@ async fn in_call(
                                 video.frames = Some(frames);
                                 video.stream_ids = answer.media.iter().filter_map(|l| Some((l.mid.clone(), l.stream_id?))).collect();
                             }
-                            *running = Some(m.start(&answer, audio.clone(), Default::default(), move |ev| {
+                            let controls = std::sync::Arc::new(teams_media::audio::Controls::default());
+                            let opening = teams_media::audio::Opening::start(audio.clone(), controls.clone());
+                            *running = Some(m.start(&answer, opening, controls, move |ev| {
                                 let _ = tx.send(ev);
                             }).map_err(teams_core::Error::Other)?);
                             log(format!("media: started, {} MP candidates, setup {}", answer.candidates.len(), answer.setup));

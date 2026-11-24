@@ -462,6 +462,31 @@ pub(crate) struct PlaybackState {
     underruns: std::sync::atomic::AtomicU64,
 }
 
+/// The devices opening on their own thread. It takes 0.5–3.5 s on macOS (longest with Voice
+/// Processing IO), so a call starts it at Join, beside the signalling, and ICE and DTLS never
+/// wait for it.
+pub struct Opening(std::thread::JoinHandle<Result<(Pipeline, Vec<String>), String>>);
+
+impl Opening {
+    pub fn start(config: AudioConfig, controls: Arc<Controls>) -> Self {
+        Self(std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let r = Pipeline::new(&config, controls);
+            log::info!(target: "join", "audio: devices open in {} ms", started.elapsed().as_millis());
+            r
+        }))
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.0.is_finished()
+    }
+
+    /// Waits for the devices (at once when [`Self::is_ready`]).
+    pub fn finish(self) -> Result<(Pipeline, Vec<String>), String> {
+        self.0.join().unwrap_or_else(|_| Err("audio devices: opening them crashed".into()))
+    }
+}
+
 impl Pipeline {
     /// Opens the devices. A device that fails to open is reported in the error list and
     /// left out (the call goes on: silence instead of the mic, nothing on the speaker).
@@ -716,6 +741,21 @@ fn open_output(id: Option<&str>) -> Result<(cpal::Stream, Queue, u32, Arc<Playba
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The devices open on their own thread and hand over the pipeline with the shared controls.
+    #[test]
+    fn devices_open_in_the_background() {
+        let controls = Arc::new(Controls::default());
+        let config = AudioConfig { source: Source::Silence, sink: Sink::Discard, processing: Processing { echo_cancellation: false, noise_suppression: true } };
+        let opening = Opening::start(config, controls.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !opening.is_ready() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (_pipeline, errors) = opening.finish().unwrap();
+        assert!(errors.is_empty());
+        assert!(controls.noise_suppression.load(Ordering::Relaxed), "the config's processing reached the shared controls");
+    }
 
     #[test]
     fn resampler_identity_and_rates() {

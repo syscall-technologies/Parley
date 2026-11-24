@@ -991,6 +991,15 @@ Real camera (Logitech C920, captured at 1920×1080): effects off 19.9–20.8 % (
 
 **Not verified / open:** segmentation quality on a real person (the runs were at night with nobody in front of the camera; the unit test uses a drawn figure); the menu and the self view by screenshot (the screen was locked: `screencapture` failed); the open panel for a picture; effects on Linux/Windows (no capture there yet, but the code is portable). Cheaper later: process at the encoded size instead of the 1080p capture, or segment every other frame.
 
+## 28. Join speed (2026-11-24)
+Code: `teams_media::audio::Opening`, `Running::camera_start`, `Backend::prepare_call`, `connected_surl` (`app/src/backend.rs`). Timing log: `RUST_LOG=join=info`.
+- **The join is serial on the wire:** calling Trouter registered → epconv (needs our callback URL, from the Trouter `surl`) → conversationController join with the offer (needs epconv's controller link) → `call/acceptance` with the MP's answer → ICE + DTLS (we have only one host candidate, so there is no gathering to wait for) → rosterUpdate. Measured server time is 1.1–1.4 s, and ICE + DTLS take 0.15–0.3 s.
+- **Taken off that path:**
+  - The calling Trouter now connects while the pre-join screen shows. It has to be registered before epconv, and Teams keeps one registered at all times anyway.
+  - The audio devices open from Join on, on their own thread (0.5–3.8 s; Voice Processing IO is the slowest). Media only takes them over when they are ready.
+  - The camera opens on a blocking thread, so the roster isn't held behind it.
+- **Result:** in the call 2.0 s → 1.2–1.7 s; first roster 3.8–4.1 s → 1.5–1.9 s (dev meeting, 3 runs each, `progress.md`).
+
 ## How to refetch the bundles (tooling, gitignored)
 1. Read the current `runtime-<hash>.js` URL from `https://teams.cloud.microsoft/v2/` (unauthenticated GET).
 2. In it, `a.u = id => (a.un[id]||id) + "-" + a.uh[id] + ".js"`: `un` maps chunk ids to names (for example `432148:"calling-pluginless"`) and `uh` maps ids to hashes.
