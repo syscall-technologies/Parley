@@ -35,7 +35,7 @@ Sign in with your normal work account, MFA included. Your session stays in the s
 - A Microsoft Teams work or school account
 - To build: Rust (pinned in [`rust-toolchain.toml`](rust-toolchain.toml)) and Xcode with the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`)
 
-Linux and Windows come later.
+Linux works for chat (see [Linux](#linux)); calls on Linux and Windows come later.
 
 ## Run
 
@@ -54,6 +54,22 @@ cargo run -p parley --release
 ```
 
 </details>
+
+## Linux
+
+Chat works on Linux: sign-in, chat list, conversations, sending, notifications. Calls do not yet: no camera, no screen sharing, and call audio is untested. Tested on Ubuntu 24.04 (X11, Intel HD 520 on Vulkan).
+
+```sh
+sudo apt install -y build-essential pkg-config cmake clang libssl-dev libasound2-dev libopus-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev mesa-vulkan-drivers \
+  libx11-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libzstd-dev libxdo-dev \
+  libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
+curl -sSf https://sh.rustup.rs | sh   # the toolchain in rust-toolchain.toml installs on first build
+export OPUS_LIB_DIR=/usr/lib/x86_64-linux-gnu   # overrides the Homebrew path in .cargo/config.toml
+cargo run -p parley --release
+```
+
+The sign-in window is WebKitGTK. The session is stored in the desktop keyring (Secret Service, e.g. GNOME Keyring).
 
 ## Good to know
 

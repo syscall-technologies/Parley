@@ -752,6 +752,7 @@ impl Requests {
 }
 
 enum ShareCmd {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Start(Box<Sharing>),
     Stop,
     /// The MP's `controlVideoStreaming` for our share.
@@ -858,6 +859,7 @@ fn send_h264(rtc: &mut Rtc, ssrc: u32, rtp: &mut share::RtpClock, frame: &share:
 }
 
 enum CameraCmd {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Start(Box<Camera>),
     Stop,
     /// The MP's `controlVideoStreaming` for our camera.
@@ -891,6 +893,7 @@ pub struct Running {
     stop: Arc<AtomicBool>,
     controls: Arc<audio::Controls>,
     share: Sender<ShareCmd>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     share_ok: bool,
     /// Routes the MP's requests for our share and camera.
     requests: Requests,

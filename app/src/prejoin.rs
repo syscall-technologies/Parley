@@ -66,6 +66,7 @@ impl Choices {
 struct Starts(u64);
 
 impl Starts {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn begin(&mut self) -> u64 {
         self.0 += 1;
         self.0
@@ -75,6 +76,7 @@ impl Starts {
         self.0 += 1;
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn current(&self, n: u64) -> bool {
         self.0 == n
     }
