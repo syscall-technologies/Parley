@@ -23,6 +23,11 @@ use crate::video_tile;
 /// The preview's background, the call stage's (dark in both themes).
 const PREVIEW: u32 = 0x141414;
 const PREVIEW_TEXT: u32 = 0xadadad;
+/// The column's width.
+const COLUMN_W: f32 = 520.;
+/// What sits above and just under the preview (padding, title, the camera and mic toggles), kept
+/// in view under it.
+const AROUND_PREVIEW: f32 = 300.;
 /// Bars in the mic level meter.
 const METER_BARS: usize = 12;
 
@@ -94,6 +99,13 @@ pub fn meter(fill: f32, lit: Hsla, unlit: Hsla) -> AnyElement {
         .h(px(14.))
         .children((0..METER_BARS).map(|i| div().w(px(4.)).h(px(6. + i as f32 * 0.7)).rounded(px(1.)).bg(if i < lit_bars { lit } else { unlit })))
         .into_any_element()
+}
+
+/// The preview's size: 16:9 (the camera's shape, never stretched), the column's width, smaller
+/// in a short window so the toggles under it stay in view, never under 192 × 108.
+pub fn preview_size(column_w: f32, window_h: f32) -> (f32, f32) {
+    let h = (column_w * 9. / 16.).min((window_h - AROUND_PREVIEW).max(108.));
+    (h * 16. / 9., h)
 }
 
 /// Join now was pressed.
@@ -361,17 +373,20 @@ impl PreJoinView {
             .into_any_element()
     }
 
-    fn render_preview(&self) -> AnyElement {
+    fn render_preview(&self, window_h: f32) -> AnyElement {
         let frame = self.self_view.frame().filter(|_| self.choices.camera);
         let note = match (&self.camera_error, self.choices.camera) {
             (Some(e), _) => format!("Camera: {e}"),
             (None, true) => "Starting your camera…".to_string(),
             (None, false) => "Your camera is off".to_string(),
         };
+        let (w, h) = preview_size(COLUMN_W, window_h);
         div()
             .relative()
-            .w_full()
-            .h(px(270.))
+            .flex_none()
+            .self_center()
+            .w(px(w))
+            .h(px(h))
             .rounded(px(6.))
             .overflow_hidden()
             .bg(rgb(PREVIEW))
@@ -394,8 +409,9 @@ impl PreJoinView {
 }
 
 impl Render for PreJoinView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let window_h = f32::from(window.viewport_size().height);
         let row = |label: &'static str, control: AnyElement| {
             div().py(SPACE_2).flex().items_center().justify_between().gap(SPACE_4).border_b_1().border_color(theme.border).child(div().text_sm().child(label)).child(control)
         };
@@ -410,16 +426,18 @@ impl Render for PreJoinView {
             .bg(theme.background)
             .flex()
             .justify_center()
+            // Not stretched to the window's height: a short window scrolls instead of squeezing.
+            .items_start()
             .child(
                 div()
-                    .w(px(520.))
+                    .w(px(COLUMN_W))
                     .py(SPACE_8)
                     .flex()
                     .flex_col()
                     .gap(SPACE_3)
                     .child(div().text_xl().font_weight(FontWeight::BOLD).child(self.title.clone()))
                     .child(div().text_sm().text_color(theme.muted_foreground).child("Choose your video and audio options"))
-                    .child(self.render_preview())
+                    .child(self.render_preview(window_h))
                     .child(
                         div()
                             .flex()
@@ -503,6 +521,19 @@ mod tests {
         s.cancel();
         let third = s.begin();
         assert!(s.current(third) && !s.current(second));
+    }
+
+    #[test]
+    fn preview_keeps_16_9() {
+        for window_h in [200., 500., 600., 839., 1200., 2000.] {
+            let (w, h) = preview_size(COLUMN_W, window_h);
+            assert!((w / h - 16. / 9.).abs() < 1e-4, "{w}×{h} at {window_h}");
+            assert!(w <= COLUMN_W + 1e-3 && h >= 108.);
+        }
+        // A normal window: the column's full width. A short one: smaller, the toggles in view.
+        assert_eq!(preview_size(COLUMN_W, 839.), (COLUMN_W, COLUMN_W * 9. / 16.));
+        assert_eq!(preview_size(COLUMN_W, 500.).1, 200.);
+        assert_eq!(preview_size(COLUMN_W, 200.).1, 108.);
     }
 
     #[test]
