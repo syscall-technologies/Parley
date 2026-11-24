@@ -483,7 +483,11 @@ impl CallView {
     #[cfg(target_os = "macos")]
     fn share_button(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.sharing.is_some() {
+            // As tall as its neighbours, as wide as its label on one line.
             return Self::bar_button_unhovered("call-share", "icons/screen-share-off.svg", "Stop sharing", true)
+                .w_auto()
+                .px(SPACE_2)
+                .whitespace_nowrap()
                 .bg(rgb(LEAVE))
                 .hover(|d| d.bg(rgb(LEAVE)).opacity(0.9))
                 .on_click(cx.listener(|view, _, _, cx| view.stop_sharing(cx)))
