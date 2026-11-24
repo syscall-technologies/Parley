@@ -3,8 +3,31 @@
 
 use gpui::App;
 use teams_media::camera::PreviewSlot;
+use teams_media::effects::{self, Effects};
 
+use crate::settings::CameraEffects;
 use crate::video_tile::Frame;
+
+/// Hands the camera settings to the capture (live, any running camera).
+pub fn apply_effects(fx: &CameraEffects) {
+    effects::set(Effects { mirror: fx.mirror, brightness: fx.brightness, soft_focus: if fx.soft_focus { fx.soft_focus_strength.clamp(1, 100) } else { 0 } });
+}
+
+/// `PARLEY_DEBUG_CAMERA_FX=brightness,soft:60,nomirror` replaces the
+/// saved camera effects without saving (private instances, screenshots).
+pub fn debug_effects() -> Option<CameraEffects> {
+    let spec = std::env::var("PARLEY_DEBUG_CAMERA_FX").ok()?;
+    let mut fx = CameraEffects::default();
+    for item in spec.split(',').map(str::trim) {
+        match item.split_once(':') {
+            None if item == "brightness" => fx.brightness = true,
+            None if item == "nomirror" => fx.mirror = false,
+            Some(("soft", n)) => (fx.soft_focus, fx.soft_focus_strength) = (true, n.parse().unwrap_or(50)),
+            _ => log::warn!("PARLEY_DEBUG_CAMERA_FX: {item}?"),
+        }
+    }
+    Some(fx)
+}
 
 /// The Camera button. A press while it starts is ignored, so on/off requests never overlap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -70,6 +93,15 @@ impl SelfView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effects_follow_the_settings() {
+        let fx = CameraEffects { brightness: true, soft_focus: true, soft_focus_strength: 30, mirror: false };
+        apply_effects(&fx);
+        assert_eq!(*effects::current(), Effects { mirror: false, brightness: true, soft_focus: 30 });
+        apply_effects(&CameraEffects::default());
+        assert!(!effects::current().any());
+    }
 
     #[test]
     fn camera_button_states() {

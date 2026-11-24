@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px, rgb};
 use gpui_component::Icon;
+use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::switch::Switch;
 use teams_media::audio::DeviceInfo;
 
@@ -45,6 +46,8 @@ pub struct Menus {
     inputs: Vec<DeviceInfo>,
     outputs: Vec<DeviceInfo>,
     cameras: Vec<DeviceInfo>,
+    /// Soft focus strength, while the Camera menu is open.
+    soft_focus: Option<gpui::Entity<SliderState>>,
 }
 
 fn cameras() -> Vec<DeviceInfo> {
@@ -98,7 +101,21 @@ impl CallView {
         self.menus.open = (self.menus.open != Some(menu)).then_some(menu);
         match self.menus.open {
             Some(Menu::Mic) => (self.menus.inputs, self.menus.outputs) = (teams_media::audio::input_devices(), teams_media::audio::output_devices()),
-            Some(Menu::Camera) => self.menus.cameras = cameras(),
+            Some(Menu::Camera) => {
+                self.menus.cameras = cameras();
+                let strength = self.settings.camera_effects.soft_focus_strength as f32;
+                let slider = cx.new(|_| SliderState::new().min(1.).max(100.).default_value(strength));
+                cx.subscribe(&slider, |view, _, e: &SliderEvent, cx| {
+                    if let SliderEvent::Change(v) = e {
+                        let v = v.start().round().clamp(1., 100.) as u8;
+                        if v != view.settings.camera_effects.soft_focus_strength {
+                            view.change_settings(|s| s.camera_effects.soft_focus_strength = v, cx);
+                        }
+                    }
+                })
+                .detach();
+                self.menus.soft_focus = Some(slider);
+            }
             _ => {}
         }
         cx.notify();
@@ -209,35 +226,40 @@ impl CallView {
             .enumerate()
             .map(|(i, (device, name))| {
                 let on = device.as_ref() == current;
-                div()
-                    .id(SharedString::from(format!("{id}-{i}")))
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_3)
-                    .px(SPACE_4)
-                    .py(SPACE_2)
-                    .cursor_pointer()
-                    .hover(|d| d.bg(gpui::white().opacity(0.12)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(16.))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(rgb(if on { TALKING } else { MUTED_TEXT }))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(on, |d| d.child(div().size(px(8.)).rounded_full().bg(rgb(TALKING)))),
-                    )
-                    .child(div().min_w_0().truncate().child(name))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        let device = device.clone();
-                        view.change_settings(|s| pick(s, device), cx)
-                    }))
-                    .into_any_element()
+                Self::radio_row(SharedString::from(format!("{id}-{i}")), name, on, cx.listener(move |view, _, _, cx| {
+                    let device = device.clone();
+                    view.change_settings(|s| pick(s, device), cx)
+                }))
             })
             .collect()
+    }
+
+    /// One radio row: the dot, the label, a click handler.
+    fn radio_row(id: SharedString, name: String, on: bool, click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static) -> AnyElement {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap(SPACE_3)
+            .px(SPACE_4)
+            .py(SPACE_2)
+            .cursor_pointer()
+            .hover(|d| d.bg(gpui::white().opacity(0.12)))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(16.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(if on { TALKING } else { MUTED_TEXT }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(on, |d| d.child(div().size(px(8.)).rounded_full().bg(rgb(TALKING)))),
+            )
+            .child(div().min_w_0().truncate().child(name))
+            .on_click(click)
+            .into_any_element()
     }
 
     fn toggle(id: &'static str, label: &'static str, on: bool, set: fn(&mut Settings, bool), cx: &mut Context<Self>) -> AnyElement {
@@ -265,9 +287,19 @@ impl CallView {
         items
     }
 
+    /// Camera's menu, as in Teams: the camera, then its look (applied live to the self view and
+    /// to what we send; the mirror only to our self view).
     fn camera_menu(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let fx = &self.settings.camera_effects;
         let mut items = vec![Self::heading("Camera")];
         items.extend(self.radios("call-camera-device", &self.menus.cameras, self.settings.camera_device.as_ref(), |s, d| s.camera_device = d, cx));
+        items.push(Self::rule());
+        items.push(Self::toggle("call-camera-mirror", "Mirror my video", fx.mirror, |s, v| s.camera_effects.mirror = v, cx));
+        items.push(Self::toggle("call-camera-brightness", "Adjust brightness", fx.brightness, |s, v| s.camera_effects.brightness = v, cx));
+        items.push(Self::toggle("call-camera-soft-focus", "Soft focus", fx.soft_focus, |s, v| s.camera_effects.soft_focus = v, cx));
+        if let Some(slider) = self.menus.soft_focus.as_ref().filter(|_| fx.soft_focus) {
+            items.push(div().px(SPACE_4).pb(SPACE_2).child(Slider::new(slider).accessibility_label("Soft focus strength")).into_any_element());
+        }
         items
     }
 

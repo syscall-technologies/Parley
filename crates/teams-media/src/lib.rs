@@ -23,6 +23,7 @@ pub mod screen;
 pub mod share;
 #[cfg(target_os = "macos")]
 pub mod decode;
+pub mod effects;
 pub mod speakers;
 pub mod video;
 #[cfg(target_os = "macos")]

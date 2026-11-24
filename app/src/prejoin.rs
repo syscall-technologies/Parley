@@ -292,6 +292,11 @@ impl PreJoinView {
         cx.notify();
     }
 
+    /// A camera effect's switch, applied live like the call's Camera menu.
+    fn effect_switch(&self, id: &'static str, on: bool, set: fn(&mut Settings, bool), cx: &mut Context<Self>) -> AnyElement {
+        Switch::new(id).checked(on).on_change(cx.listener(move |view, v: &bool, _, cx| view.set_processing(|s| set(s, *v), cx))).into_any_element()
+    }
+
     /// A Teams-style dropdown, as in Settings → Devices: the current device, the list on click.
     fn picker(&self, kind: &'static str, list: &[DeviceInfo], current: Option<&String>, cx: &mut Context<Self>) -> AnyElement {
         let mut choices = vec![(None, "System default".to_string())];
@@ -406,6 +411,9 @@ impl Render for PreJoinView {
                     .child(row("Microphone", self.picker("mic", &self.inputs, self.settings.mic_device.as_ref(), cx)))
                     .child(row("Speaker", self.picker("speaker", &self.outputs, self.settings.speaker_device.as_ref(), cx)))
                     .child(row("Camera", self.picker("camera", &self.cameras, self.settings.camera_device.as_ref(), cx)))
+                    .child(row("Mirror my video", self.effect_switch("prejoin-mirror", self.settings.camera_effects.mirror, |s, v| s.camera_effects.mirror = v, cx)))
+                    .child(row("Adjust brightness", self.effect_switch("prejoin-brightness", self.settings.camera_effects.brightness, |s, v| s.camera_effects.brightness = v, cx)))
+                    .child(row("Soft focus", self.effect_switch("prejoin-soft-focus", self.settings.camera_effects.soft_focus, |s, v| s.camera_effects.soft_focus = v, cx)))
                     .child(row(
                         "Echo cancellation",
                         Switch::new("prejoin-echo-cancellation")
