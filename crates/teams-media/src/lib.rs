@@ -23,6 +23,9 @@ pub mod screen;
 pub mod share;
 #[cfg(target_os = "macos")]
 pub mod decode;
+#[cfg(not(target_os = "macos"))]
+#[path = "decode_sw.rs"]
+pub mod decode;
 pub mod effects;
 pub mod segment;
 pub mod speakers;

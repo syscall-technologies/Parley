@@ -17,6 +17,8 @@ str0m = { version = "0.25.0", default-features = false, features = ["aws-lc-rs"]
 # Echo cancellation where macOS uses Voice Processing IO: WebRTC's AEC3, pure Rust (BSD-3).
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 sonora = "0.3"
+# H.264 where macOS uses VideoToolbox: OpenH264 (BSD-2), built from its bundled source.
+openh264 = "0.9"
 
 # PulseAudio's protocol (pure Rust; PipeWire speaks it): named devices instead of raw ALSA PCMs.
 [target.'cfg(target_os = "linux")'.dependencies]

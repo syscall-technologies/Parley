@@ -23,7 +23,6 @@ const DECODE_QUEUE: usize = 4;
 /// The latest decoded frame of a line.
 #[derive(Clone, Debug)]
 pub struct Slot {
-    #[cfg(target_os = "macos")]
     pub frame: crate::decode::Frame,
     /// The RTP CSRC of the frame's packets: the sender's roster `sourceId` (§16).
     pub csrc: Option<u32>,
@@ -36,7 +35,6 @@ pub struct VideoFrames {
     visible: Mutex<HashSet<String>>,
     dirty: AtomicBool,
     /// Called from the decode thread when a frame lands and the UI has none pending.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     wake: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -67,7 +65,6 @@ impl VideoFrames {
         self.slots.lock().unwrap().remove(mid);
     }
 
-    #[cfg(target_os = "macos")]
     fn put(&self, mid: &str, frame: crate::decode::Frame, csrc: Option<u32>) {
         {
             let mut slots = self.slots.lock().unwrap();
@@ -102,8 +99,6 @@ struct Line {
     stats: VideoStats,
 }
 
-// Built only by the macOS decode path (VideoToolbox).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct Job {
     mid: String,
     au: AccessUnit,
@@ -213,7 +208,6 @@ impl Receive {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn decode_thread(
     jobs: Receiver<Job>,
     frames: Arc<VideoFrames>,
@@ -236,9 +230,4 @@ fn decode_thread(
             }
         }
     }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn decode_thread(jobs: Receiver<Job>, _: Arc<VideoFrames>, _: Arc<Mutex<HashSet<String>>>, _: Arc<Mutex<HashMap<String, (u32, u32, u64)>>>) {
-    while jobs.recv().is_ok() {}
 }

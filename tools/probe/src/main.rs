@@ -1166,14 +1166,9 @@ impl Watch {
     fn dump(&self, tag: &str, log: &impl Fn(String)) {
         let (Some(dir), Some(frames)) = (std::env::var_os("PROBE_VIDEO_DUMP"), &self.frames) else { return };
         for (mid, slot) in frames.take() {
-            #[cfg(target_os = "macos")]
-            {
-                let path = std::path::Path::new(&dir).join(format!("mid{mid}{tag}.pgm"));
-                let r = std::fs::write(&path, slot.frame.luma_pgm());
-                log(format!("video: mid {mid} frame {:?} (csrc {:?}, {} decoded) -> {} {r:?}", slot.frame.size(), slot.csrc, slot.decoded, path.display()));
-            }
-            #[cfg(not(target_os = "macos"))]
-            let _ = (&dir, tag, mid, slot, log);
+            let path = std::path::Path::new(&dir).join(format!("mid{mid}{tag}.pgm"));
+            let r = std::fs::write(&path, slot.frame.luma_pgm());
+            log(format!("video: mid {mid} frame {:?} (csrc {:?}, {} decoded) -> {} {r:?}", slot.frame.size(), slot.csrc, slot.decoded, path.display()));
         }
     }
 }
