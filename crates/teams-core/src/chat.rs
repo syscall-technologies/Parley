@@ -733,6 +733,17 @@ pub async fn set_message_read(session: &Session, conversation_id: &str, message_
     check(resp, "chatsvc set isread").await
 }
 
+/// The user's own chat-service properties (`readReceiptsEnabled`, `locale`, …).
+pub async fn user_properties(session: &Session) -> Result<serde_json::Value> {
+    let (base, token) = chat_base(session).await?;
+    let resp = session.http().get(format!("{base}/v1/users/ME/properties")).header("Authentication", format!("skypetoken={token}")).send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(Error::Status("chatsvc user properties", status.as_u16(), resp.text().await?));
+    }
+    Ok(resp.json().await?)
+}
+
 /// A conversation's own properties (horizon, bookmark, …).
 pub async fn conversation_properties(session: &Session, conversation_id: &str) -> Result<serde_json::Value> {
     let (base, token) = chat_base(session).await?;

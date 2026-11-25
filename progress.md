@@ -1835,3 +1835,11 @@ The official Teams figure is uncontrolled: we don't know what Teams was doing (i
 - **Verified by Boss by hand (optimized build of 3072d96):** dragging the top strip and the lower toolbar, double-click zoom, and clicks in the strip all work.
 - **Not verified:** the call window and pre-join pages (no call joined; same code).
 
+
+## 2026-11-25: Sent / Seen status icons like Teams (readrcpt)
+
+- **What:** our messages in chats get Teams' status mark at the row's right edge, level with its last line, in the accent colour: an eye ("Seen", or "Seen by everyone" in a group) on the newest of ours that every other member has read, and a circled check ("Sent") on our newest message while it is unread. It replaces the old "Seen / Seen by N" text under our newest message, and its slide animation. Pure logic: `status_marks` in `app/src/conversation.rs`; worked out when the rows or horizons change, not per frame.
+- **Rules kept:** chats only, not channels; only "Sent" above 20 members, or when read receipts are off by tenant policy (`readReceiptsEnabledType: None`) or, under `UserPreference`, by the user's own `readReceiptsEnabled` (`funstuff::Policy::read_receipts`; docs/protocol.md).
+- **Live:** the `ThreadActivity/MemberConsumptionHorizonUpdate` push, dropped before, now re-fetches the open chat's horizons at once. The 20 s re-fetch while in front stays: a push for someone else's read wasn't observed.
+- **Verified** (debug build, private instance, Boss's account): the 1:1 from Boss's screenshot shows the eye on the 17:45 message and the check on "thanks", like Teams (`target/tmp/readrcpt/parley-1to1.png` next to `teams-ref.png`); in Notes to self, a message sent by the probe appeared with the check, which moved off the older one without reopening (`notes-0-crop.png` → `notes-1-crop.png`; the test message was deleted).
+- **Not verified:** the eye moving when the other person reads (nobody read during the test), the tooltips on screen, group chats, the receipts-off path. **Not done:** a "Sending" circle: Parley has no local echo, a message only shows once the server has it, so there is nothing to put the circle on. Failed sends unchanged.

@@ -245,8 +245,10 @@ pub struct ConversationView {
     profile_card: Option<ProfileCard>,
     /// Channel threads the user expanded.
     expanded: std::collections::HashSet<String>,
-    /// Members' read positions, for "Seen" under our latest message (chats only).
+    /// Members' read positions, for "Seen" on our messages (chats only).
     horizons: Vec<Horizon>,
+    /// Our message with Teams' "Seen" eye, and our newest one with its "Sent" check (ids).
+    status: (Option<String>, Option<String>),
     /// Our read position when the chat opened (`None` until fetched), and whether the first sync landed.
     my_horizon: Option<i64>,
     synced: bool,
@@ -256,8 +258,6 @@ pub struct ConversationView {
     read_line_placed: bool,
     /// Messages appended live, sliding in: when their entrance started (on first paint).
     appearing: HashMap<String, Option<Instant>>,
-    /// The message "Seen" was last drawn under, and when it moved there (`None`: no animation).
-    receipt_at: Option<(String, Option<Instant>)>,
     /// A message arrived while scrolled up: the "New messages" pill.
     new_below: bool,
     /// The pill or arrow was clicked: easing down to the newest message.
@@ -364,7 +364,7 @@ impl ConversationView {
             read_line: None,
             read_line_placed: false,
             appearing: HashMap::new(),
-            receipt_at: None,
+            status: (None, None),
             new_below: false,
             scrolling_to_end: false,
             error: None,
@@ -464,8 +464,8 @@ impl ConversationView {
         cx.notify();
     }
 
-    /// Re-fetches who has read what (on open, resync and new messages; there is no push for it).
-    fn load_horizons(&mut self, cx: &mut Context<Self>) {
+    /// Re-fetches who has read what (on open, resync, new messages and horizon pushes).
+    pub fn load_horizons(&mut self, cx: &mut Context<Self>) {
         if !shows_receipts(self.is_channel, self.members.len()) {
             return;
         }
@@ -475,6 +475,7 @@ impl ConversationView {
             this.update(cx, |view, cx| match result {
                 Ok(horizons) => {
                     view.horizons = horizons;
+                    view.update_status();
                     cx.notify();
                 }
                 Err(e) => log::debug!("read horizons: {e}"),
@@ -483,49 +484,39 @@ impl ConversationView {
         .detach();
     }
 
-    /// "Seen" / "Seen by N" under our newest message, with who in a tooltip.
-    fn render_receipt(&mut self, msg: usize, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let me = self.backend.me.as_str();
-        let newest_mine = self.rows.iter().rev().find(|r| r.mine && matches!(r.display, Display::Html(_)))?;
-        if newest_mine.msg != msg {
-            return None;
-        }
-        let message = self.messages.get(msg)?;
-        // `members` only lists people with known names; the horizons are the full roster.
-        if self.horizons.len() > READ_RECEIPT_MAX_MEMBERS {
-            return None;
-        }
-        let others = self.horizons.iter().filter(|h| !h.mri.ends_with(me)).count();
-        let seen = chat::seen_by(&self.horizons, &message.id, me);
-        let label = receipt_label(seen.len(), others)?;
-        let names: Vec<String> = seen
+    /// Places Teams' status marks (after the rows or the horizons change, not per frame).
+    fn update_status(&mut self) {
+        let mine: Vec<&str> = self
+            .rows
             .iter()
-            .map(|mri| self.members.iter().find(|(m, _)| m == mri).map_or("Unknown".into(), |(_, n)| n.clone()))
+            .filter(|r| r.mine && r.expand.is_none() && matches!(r.display, Display::Html(_)))
+            .map(|r| self.messages[r.msg].id.as_str())
             .collect();
-        let tip = format!("Seen by {}", names.join(", "));
-        // Moving down to a newer message slides down and fades in, like a live message appears;
-        // with Animations or Reduce Motion off it just jumps. The first one drawn doesn't move.
-        if let Some(moved) = receipt_moved(self.receipt_at.as_ref().map(|(id, _)| id.as_str()), &message.id) {
-            log::debug!("seen: under {} (moved: {moved})", message.id);
-            self.receipt_at = Some((message.id.clone(), moved.then(Instant::now)));
-        }
-        let elapsed = self.receipt_at.as_ref().and_then(|(_, at)| *at).map(|at| at.elapsed());
-        let entrance = elapsed.and_then(|e| appear(e, Animations::on(cx) && !crate::platform::reduce_motion(), false));
-        if entrance.is_some() {
-            window.request_animation_frame();
-        }
+        // Like Teams: only Sent above 20 members (`members` only lists named people; horizons are
+        // the roster) or with read receipts off by policy or by the user.
+        let receipts = self.horizons.len() <= READ_RECEIPT_MAX_MEMBERS && self.backend.policy().read_receipts;
+        let horizons = if receipts { &self.horizons[..] } else { &[][..] };
+        let (seen, sent) = status_marks(&mine, horizons, &self.backend.me);
+        self.status = (seen.map(str::to_string), sent.map(str::to_string));
+    }
+
+    /// Teams' status mark at the right of our message: the "Sent" check or the "Seen" eye.
+    fn render_status(&self, message_id: &str, cx: &App) -> Option<AnyElement> {
+        let (icon, tip) = if self.status.0.as_deref() == Some(message_id) {
+            let others = self.horizons.iter().filter(|h| !h.mri.ends_with(self.backend.me.as_str())).count();
+            (Lucide::Eye, if others > 1 { "Seen by everyone" } else { "Seen" })
+        } else if self.status.1.as_deref() == Some(message_id) {
+            (Lucide::CircleCheck, "Sent")
+        } else {
+            return None;
+        };
         Some(
             div()
-                .id(SharedString::from(format!("seen-{}", message.id)))
-                .flex()
-                .items_center()
-                .gap(SPACE_1)
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(Icon::new(IconName::Eye).size_3())
-                .child(label)
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .when_some(entrance, |d, (rise, opacity)| d.relative().top(px(-rise)).opacity(opacity))
+                .id(SharedString::from(format!("status-{message_id}")))
+                .flex_none()
+                .text_color(cx.theme().primary.opacity(0.8))
+                .child(Icon::new(icon).size_3p5())
+                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                 .into_any_element(),
         )
     }
@@ -807,6 +798,7 @@ impl ConversationView {
         } else {
             chat_rows(&self.messages, &self.backend.me, &mut self.displays)
         };
+        self.update_status();
         if let Some(row) = self.read_line.as_ref().and_then(|id| self.rows.iter_mut().find(|r| r.expand.is_none() && self.messages[r.msg].id == *id)) {
             row.read_line = true;
             row.show_header = true;
@@ -1242,7 +1234,7 @@ impl ConversationView {
             return self.card_frame(link, card, None, None, cx);
         }
         let deleted = matches!(row.display, Display::Deleted);
-        let receipt = if row.mine { self.render_receipt(row.msg, window, cx) } else { None };
+        let receipt = if row.mine && !self.is_channel { self.render_status(&self.messages[row.msg].id, cx) } else { None };
         let thumbnails = self
             .rows
             .get(ix)
@@ -1633,9 +1625,10 @@ impl ConversationView {
                     .min_w_0()
                     .children(header)
                     .child(bubble)
-                    .children(reactions)
-                    .children(receipt.map(|r| div().flex().justify_end().child(r))),
+                    .children(reactions),
             )
+            // Teams: the status mark at the row's right edge, level with its last line.
+            .children(receipt.map(|r| div().flex_none().self_end().pb(SPACE_1).child(r)))
             // Teams: the bar pinned to the row's top-right, over its top edge, on the content's
             // trailing edge. Last child, so it paints over the row's content (a code block's box).
             .children(row_bar.map(|bar| div().absolute().top(-SPACE_4).right(side).child(bar)))
@@ -2403,15 +2396,6 @@ fn appear(elapsed: Duration, animations: bool, reduce_motion: bool) -> Option<(f
     Some((if reduce_motion { 0. } else { APPEAR_RISE * (1. - eased) }, eased))
 }
 
-/// "Seen" drawn under `now` after `prev`: `None` when it stays put, else whether it moved
-/// (from an older message) rather than appearing for the first time.
-fn receipt_moved(prev: Option<&str>, now: &str) -> Option<bool> {
-    match prev {
-        Some(id) if id == now => None,
-        prev => Some(prev.is_some()),
-    }
-}
-
 /// At (or within `AT_BOTTOM_SLACK` of) the end; `None` (heights not measured yet, or everything
 /// fits) counts as at the end. `below`: how far the end is under the viewport, in pt.
 fn at_bottom(below: f32, scrolled_to_end: Option<bool>) -> bool {
@@ -2581,14 +2565,14 @@ fn set_card(rows: &mut [Row]) {
     }
 }
 
-/// Read receipt text for our message, given how many of the `others` members have read it.
-fn receipt_label(seen: usize, others: usize) -> Option<String> {
-    match (seen, others) {
-        (0, _) => None,
-        (_, 1) => Some("Seen".into()),
-        (s, o) if s >= o => Some("Seen by everyone".into()),
-        (s, _) => Some(format!("Seen by {s}")),
-    }
+/// Teams' status marks on our messages (`mine`: their ids, oldest first): the "Seen" eye on the
+/// newest one every other member has read, the "Sent" check on the newest one when it isn't
+/// read yet. No other member's horizon (receipts off, or none known): only "Sent".
+fn status_marks<'a>(mine: &[&'a str], horizons: &[Horizon], me: &str) -> (Option<&'a str>, Option<&'a str>) {
+    let read = horizons.iter().filter(|h| !h.mri.ends_with(me)).map(|h| h.read_up_to).min().unwrap_or(0);
+    let seen = mine.iter().rev().find(|id| id.parse::<i64>().is_ok_and(|id| id <= read)).copied();
+    let sent = mine.last().copied().filter(|&newest| Some(newest) != seen);
+    (seen, sent)
 }
 
 /// Tint of a jumped-to message `elapsed` after the jump: held, then fading out; `None` once gone.
@@ -3007,13 +2991,6 @@ mod tests {
     }
 
     #[test]
-    fn receipt_moves_only_between_messages() {
-        assert_eq!(receipt_moved(None, "2"), Some(false), "first drawn: no animation");
-        assert_eq!(receipt_moved(Some("2"), "2"), None);
-        assert_eq!(receipt_moved(Some("1"), "2"), Some(true));
-    }
-
-    #[test]
     fn at_bottom_allows_a_few_pt() {
         assert!(at_bottom(0., Some(true)));
         assert!(at_bottom(500., None), "heights unknown: treated as at the end");
@@ -3062,11 +3039,19 @@ mod tests {
     }
 
     #[test]
-    fn receipt_labels() {
-        assert_eq!(receipt_label(0, 1), None);
-        assert_eq!(receipt_label(1, 1).as_deref(), Some("Seen"));
-        assert_eq!(receipt_label(2, 5).as_deref(), Some("Seen by 2"));
-        assert_eq!(receipt_label(5, 5).as_deref(), Some("Seen by everyone"));
+    fn status_marks_like_teams() {
+        let h = |mri: &str, read_up_to| Horizon { mri: mri.into(), read_up_to };
+        let mine = ["100", "200", "300"];
+        // 1:1, Bob read up to 250 (someone's message between ours): eye on 200, check on 300.
+        assert_eq!(status_marks(&mine, &[h("8:orgid:me", 300), h("8:orgid:bob", 250)], "me"), (Some("200"), Some("300")));
+        // All read: only the eye, on the newest.
+        assert_eq!(status_marks(&mine, &[h("8:orgid:bob", 300)], "me"), (Some("300"), None));
+        // Group: the eye waits for the slowest reader.
+        assert_eq!(status_marks(&mine, &[h("8:orgid:bob", 300), h("8:orgid:eve", 150)], "me"), (Some("100"), Some("300")));
+        // Nothing read, or no horizons (receipts off / unknown): only Sent.
+        assert_eq!(status_marks(&mine, &[h("8:orgid:bob", 50)], "me"), (None, Some("300")));
+        assert_eq!(status_marks(&mine, &[], "me"), (None, Some("300")));
+        assert_eq!(status_marks(&[], &[h("8:orgid:bob", 50)], "me"), (None, None));
     }
 
     /// Each thread is one card: the post on top, a divider under it, the "Reply" footer on its last row.

@@ -14,6 +14,9 @@ pub struct Policy {
     pub gif_rating: &'static str,
     pub stickers: bool,
     pub translation: bool,
+    /// Read receipts shown: the tenant's `readReceiptsEnabledType` (`Everyone`, `None`, or
+    /// `UserPreference`: the user's own `readReceiptsEnabled`, which Teams makes mutual).
+    pub read_receipts: bool,
 }
 
 #[derive(Deserialize)]
@@ -27,6 +30,8 @@ struct MessagingPolicy {
     allow_stickers: bool,
     #[serde(default)]
     allow_user_translation: bool,
+    #[serde(default)]
+    read_receipts_enabled_type: String,
 }
 
 /// Teams' mapping of the policy's `giphyRatingType` to the Giphy rating.
@@ -46,6 +51,7 @@ fn parse_policy(body: &serde_json::Value) -> Result<Policy> {
         gif_rating: gif_rating(&p.giphy_rating_type),
         stickers: p.allow_stickers,
         translation: p.allow_user_translation,
+        read_receipts: p.read_receipts_enabled_type != "None",
     })
 }
 
@@ -72,7 +78,12 @@ async fn mt_post(session: &Session, path: &str, body: &serde_json::Value) -> Res
 
 /// The user's effective messaging policy.
 pub async fn policy(session: &Session) -> Result<Policy> {
-    parse_policy(&mt_post(session, "/beta/users/effectivePolicies", &serde_json::json!(["teamsMessagingPolicy"])).await?)
+    let body = mt_post(session, "/beta/users/effectivePolicies", &serde_json::json!(["teamsMessagingPolicy"])).await?;
+    let mut policy = parse_policy(&body)?;
+    if body["teamsMessagingPolicy"]["value"]["readReceiptsEnabledType"] == "UserPreference" {
+        policy.read_receipts = crate::chat::user_properties(session).await?["readReceiptsEnabled"] != "false";
+    }
+    Ok(policy)
 }
 
 /// A Giphy search result.
@@ -307,7 +318,9 @@ mod tests {
         let body = serde_json::json!({"teamsMessagingPolicy": {"value": {
             "allowGiphy": true, "allowStickers": false, "allowUserTranslation": true, "giphyRatingType": "Moderate"}}});
         let p = parse_policy(&body).unwrap();
-        assert_eq!(p, Policy { gifs: true, gif_rating: "g", stickers: false, translation: true });
+        assert_eq!(p, Policy { gifs: true, gif_rating: "g", stickers: false, translation: true, read_receipts: true });
+        let off = serde_json::json!({"teamsMessagingPolicy": {"value": {"readReceiptsEnabledType": "None"}}});
+        assert!(!parse_policy(&off).unwrap().read_receipts);
         assert_eq!(gif_rating("Strict"), "y");
         assert!(parse_policy(&serde_json::json!({"teamsMessagingPolicy": {"errorType": "x"}})).is_err());
     }

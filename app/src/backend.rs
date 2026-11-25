@@ -172,6 +172,8 @@ pub enum UiEvent {
     Message { conv: String, message: Message, new: bool },
     /// Someone is typing (`None` = stopped).
     Typing { conv: String, who: Option<String> },
+    /// A member's read position moved: "Seen" may change.
+    Horizon { conv: String },
     /// Pushes may have been missed or a chat appeared/changed: resync over REST.
     Resync,
     Online(bool),
@@ -1722,6 +1724,10 @@ async fn handle_push(store: &Mutex<Store>, push: trouter::Push) -> Option<UiEven
             match message.message_type.as_str() {
                 "Control/Typing" => Some(UiEvent::Typing { conv, who: message.display_name.or(Some(String::new())) }),
                 "Control/ClearTyping" => Some(UiEvent::Typing { conv, who: None }),
+                "ThreadActivity/MemberConsumptionHorizonUpdate" => {
+                    log::debug!("horizon push {conv}: {}", message.content);
+                    Some(UiEvent::Horizon { conv })
+                }
                 _ if message.is_control() => None,
                 _ => {
                     if let Err(e) = store.lock().unwrap().upsert_messages(&conv, std::slice::from_ref(&message)) {

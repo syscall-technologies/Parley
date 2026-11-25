@@ -1882,6 +1882,11 @@ impl Shell {
                     view.update(cx, |view, cx| view.set_typing(who, cx));
                 }
             }
+            UiEvent::Horizon { conv } => {
+                if let Some(view) = self.conversation.as_ref().filter(|c| c.read(cx).conv() == conv) {
+                    view.update(cx, |view, cx| view.load_horizons(cx));
+                }
+            }
             UiEvent::Resync => {
                 self.sync(cx);
                 self.load_activity(cx);
