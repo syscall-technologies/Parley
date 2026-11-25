@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, Context, Div, Entity, FontWeight, Hsla, ListAlignment, ListState, Pixels,
-    PromptLevel, SharedString, SystemNotification, Window, deferred, div, list, prelude::*, pulsating_between, px, rems, rgb,
+    PromptLevel, SharedString, Window, deferred, div, list, prelude::*, pulsating_between, px, rems, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::menu::DropdownMenu;
@@ -139,6 +139,7 @@ enum State {
     Ready(Arc<Backend>),
 }
 
+#[derive(Clone)]
 struct ChatRow {
     id: String,
     name: SharedString,
@@ -269,6 +270,8 @@ pub struct Shell {
     suggestions_open: bool,
     /// Results page in the main area (`None` = normal view).
     search: Option<SearchResults>,
+    /// The message each conversation's banner is about (a click opens it there).
+    notified: HashMap<String, String>,
     /// Dev aid (`PARLEY_DEBUG_OPEN=jump:<q>`): open the first message hit once results arrive.
     debug_jump: bool,
     /// The open channel's Files tab (`None` = Posts).
@@ -366,19 +369,29 @@ impl Shell {
             forward: None,
             saved: None,
             search: None,
+            notified: HashMap::new(),
         };
-        // Clicking a notification opens its chat (the tag is the conversation id).
+        // Clicking a notification opens its chat or channel at the message (the tag is the
+        // conversation id), bringing the window back if it was closed to the menu bar.
         let weak = cx.entity().downgrade();
         cx.on_system_notification_response(move |response, cx| {
-            cx.activate(true);
+            crate::show_main_window(cx);
             if let Some(shell) = weak.upgrade() {
-                shell.update(cx, |shell, cx| {
-                    shell.tab = Tab::Chat;
-                    let title = shell.chats.iter().find(|r| r.id == *response.tag).map(|r| r.name.clone()).unwrap_or_default();
-                    shell.open(response.tag.to_string(), title, cx);
-                });
+                shell.update(cx, |shell, cx| shell.notification_clicked(response.tag.to_string(), cx));
             }
         });
+        #[cfg(target_os = "linux")]
+        if let Some(mut clicks) = crate::notify::clicks() {
+            cx.spawn(async move |this, cx| {
+                while let Some(conv) = clicks.recv().await {
+                    let _ = cx.update(crate::show_main_window);
+                    if this.update(cx, |shell, cx| shell.notification_clicked(conv, cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         // ⌘= / ⌘- / ⌘0 (main.rs) set the global zoom; keep it in the settings. A `PARLEY_DEBUG_ZOOM` run never saves it.
         cx.observe_global::<Zoom>(|shell, cx| {
             // Row heights were measured at the old size.
@@ -727,14 +740,25 @@ impl Shell {
             }
         })
         .detach();
-        // Dev aid: post one notification at startup to check bundle/permission plumbing.
-        if std::env::var_os("PARLEY_DEBUG_NOTIFY").is_some() {
-            cx.show_system_notification(SystemNotification {
-                tag: "48:notes".into(),
-                title: crate::APP_NAME.into(),
-                body: "Notifications are working.".into(),
-                actions: Vec::new(),
+        // Dev aid: `PARLEY_DEBUG_NOTIFY=1` posts the newest cached message from someone else as a
+        // real banner (a click opens it); `=<conversation id>` takes it from that chat.
+        if let Ok(which) = std::env::var("PARLEY_DEBUG_NOTIFY") {
+            let found = self.chats.iter().filter(|r| which == "1" || r.id == which).find_map(|r| {
+                let m = backend.cached_window(&r.id, 30).into_iter().rev().find(|m| {
+                    !m.sender_mri().ends_with(&backend.me) && !m.is_deleted() && m.message_type == "RichText/Html"
+                })?;
+                Some((r.clone(), m))
             });
+            match found {
+                // Later, so it isn't queued behind banners other apps show at launch.
+                Some((row, m)) => cx
+                    .spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(8)).await;
+                        let _ = this.update(cx, |shell, cx| shell.notify_message(&row, &m, cx));
+                    })
+                    .detach(),
+                None => log::warn!("PARLEY_DEBUG_NOTIFY: no cached message from someone else"),
+            }
         }
         self.state = State::Ready(backend);
         // Dev aid for screenshots without Accessibility access: real input events through gpui,
@@ -1140,6 +1164,83 @@ impl Shell {
         if let Some(id) = a.message_id.clone() {
             self.jump_to(&thread, id, None, cx);
         }
+    }
+
+    /// A banner was clicked: its chat or channel, scrolled to the message it was about.
+    fn notification_clicked(&mut self, conv: String, cx: &mut Context<Self>) {
+        log::debug!("notification clicked: {conv}");
+        self.search = None;
+        if conv == teams_core::calls::CALL_LOGS {
+            self.tab = Tab::Calls;
+            return cx.notify();
+        }
+        self.tab = Tab::Chat;
+        let title = self.thread_title(&conv).unwrap_or_default();
+        self.open(conv.clone(), title, cx);
+        if let Some(id) = self.notified.remove(&conv) {
+            self.jump_to(&conv, id, None, cx);
+        }
+        cx.notify();
+    }
+
+    /// Posts a banner for `message` in `conv` from `sender`, unless Do not disturb is on or the
+    /// conversation is open in the front window (callers check mute and settings).
+    fn post_notice(&mut self, conv: &str, message: &str, sender: (Option<&str>, &str), lines: [String; 3], cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else { return };
+        let dnd = self.my_presence.as_ref().is_some_and(|(a, _)| *a == Availability::DoNotDisturb);
+        let looking = self.window_active && self.conversation.as_ref().is_some_and(|c| c.read(cx).conv() == conv);
+        if dnd || looking || !self.settings.notifications {
+            return log::debug!("notification for {conv} held back (do not disturb {dnd}, open {looking}, on {})", self.settings.notifications);
+        }
+        let (mri, name) = sender;
+        let picture = mri.and_then(|m| backend.avatar_file(m, name));
+        match message {
+            "" => self.notified.remove(conv),
+            id => self.notified.insert(conv.to_string(), id.to_string()),
+        };
+        let image = picture.or_else(|| crate::notify::initials_png(name));
+        let [title, subtitle, body] = lines;
+        crate::notify::post(crate::notify::Notice { conv: conv.into(), title, subtitle, body, image }, cx);
+    }
+
+    /// A chat message's banner, laid out like Teams': a 1:1 chat as the sender and the text, a
+    /// group chat or meeting as its name and "First name: text".
+    fn notify_message(&mut self, row: &ChatRow, message: &teams_core::chat::Message, cx: &mut Context<Self>) {
+        let sender = message.display_name.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| row.name.to_string());
+        let names = self.data.as_ref().map(|d| &d.names);
+        let text = crate::notify::message_text(message, &|mri| names.and_then(|n| n.get(mri).cloned()));
+        let (title, body) = crate::notify::chat_lines(row.partner.is_none().then_some(row.name.as_ref()), &sender, &text);
+        self.post_notice(&row.id, &message.id, (Some(message.sender_mri()), &sender), [title, String::new(), body], cx);
+    }
+
+    /// Activity feed items that Teams shows as banners by default: reactions to our messages,
+    /// missed calls, and in channels @mentions, replies in threads we're in and followed posts
+    /// (chat messages, mentions included, already got their own banner).
+    fn notify_activity(&mut self, message: &teams_core::chat::Message, cx: &mut Context<Self>) {
+        let Some(a) = Activity::from_message(message) else { return };
+        let Some(backend) = self.backend() else { return };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        let (Some(thread), false) = (a.thread_id.clone(), a.is_read || now - a.at_ms > 120_000) else { return };
+        if a.actor_mri.as_deref().is_some_and(|m| m.ends_with(&backend.me)) {
+            return;
+        }
+        let chat = self.chats.iter().find(|r| r.id == thread && r.kind != RowKind::Channel);
+        let mention = matches!(a.kind, Kind::Mention | Kind::GroupMention | Kind::TagMention);
+        let wanted = match a.kind {
+            Kind::Reaction(_) | Kind::Call => true,
+            Kind::Mention | Kind::GroupMention | Kind::TagMention | Kind::Reply | Kind::Post => chat.is_none(),
+            Kind::Meeting | Kind::Other => false,
+        };
+        if !wanted || chat.is_some_and(|r| r.muted) || (self.settings.notify_mentions_only && !mention && a.kind != Kind::Call) {
+            return;
+        }
+        let title = crate::notify::activity_title(&a.kind, &a.actor, &a.summary);
+        let body = if a.kind == Kind::Call { "Missed call".to_string() } else { a.preview.clone() };
+        // Teams: "Team > Channel", or "Chat with …" for reactions in chats.
+        let subtitle = if a.kind == Kind::Call { String::new() } else { self.activity_location(&a).unwrap_or_default().replace(" › ", " > ") };
+        // Missed calls open the Calls page.
+        let (thread, id) = if a.kind == Kind::Call { (teams_core::calls::CALL_LOGS.to_string(), String::new()) } else { (thread, a.message_id.clone().unwrap_or_default()) };
+        self.post_notice(&thread, &id, (a.actor_mri.as_deref(), &a.actor), [title, subtitle, body], cx);
     }
 
     /// A chat's title or "Team › Channel"; `None` for a conversation we don't have.
@@ -1819,8 +1920,11 @@ impl Shell {
     fn on_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
         let Some(backend) = self.backend() else { return };
         match event {
-            UiEvent::Message { conv, .. } if conv == activity::FEED => {
+            UiEvent::Message { conv, message, new } if conv == activity::FEED => {
                 self.set_activities(&backend.cached_window(activity::FEED, 100));
+                if new {
+                    self.notify_activity(&message, cx);
+                }
             }
             UiEvent::Message { conv, .. } if conv == teams_core::calls::CALL_LOGS => {
                 if let Some(calls) = &self.calls {
@@ -1849,22 +1953,13 @@ impl Shell {
                         }
                         let looking = open.is_some() && self.window_active;
                         row.unread |= !looking && !mine;
-                        let dnd = self.my_presence.as_ref().is_some_and(|(a, _)| *a == Availability::DoNotDisturb);
                         let mentioned = message
                             .properties
                             .get("mentions")
                             .is_some_and(|m| m.to_string().contains(&backend.me));
-                        let wanted = self.settings.notifications
-                            && (!self.settings.notify_mentions_only || row.partner.is_some() || mentioned);
-                        if real && !mine && !row.muted && !looking && !dnd && wanted {
-                            let sender = message.display_name.clone().unwrap_or_default();
-                            let title = if row.partner.is_some() || sender.is_empty() { row.name.to_string() } else { format!("{sender} in {}", row.name) };
-                            cx.show_system_notification(SystemNotification {
-                                tag: conv.clone().into(),
-                                title: title.into(),
-                                body: row.preview.clone(),
-                                actions: Vec::new(),
-                            });
+                        let wanted = !self.settings.notify_mentions_only || row.partner.is_some() || mentioned;
+                        if real && !mine && !row.muted && wanted {
+                            self.notify_message(&row, &message, cx);
                         }
                         // Favorites keep their place; other chats move to the top of "Chats".
                         let at = if row.favorite { ix } else { self.chats.iter().take_while(|r| r.favorite).count() };
@@ -4060,7 +4155,7 @@ fn chat_name(c: &Chat, data: &SidebarData, me: &str) -> String {
 /// The chat list's one line for a message, as the conversation shows it: system events
 /// and recordings as their notice text, cards (a body with no text of its own, such as a
 /// Workflows post's empty `InputExtension` span) as their text: title, then summary.
-fn message_preview(m: &Message, name: &dyn Fn(&str) -> Option<String>) -> String {
+pub(crate) fn message_preview(m: &Message, name: &dyn Fn(&str) -> Option<String>) -> String {
     match richtext::display(m, name) {
         Display::Html(html) => match preview(&html) {
             text if text.is_empty() => cards::cards(m).first().map(cards::plain_text).map(|t| preview(&t)).unwrap_or_default(),
@@ -4074,22 +4169,26 @@ fn message_preview(m: &Message, name: &dyn Fn(&str) -> Option<String>) -> String
 /// One-line plain-text preview of a message's HTML.
 fn preview(html: &str) -> String {
     let mut out = String::with_capacity(html.len().min(200));
-    let mut in_tag = false;
+    let mut tag: Option<String> = None;
     for c in html.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' => {
-                in_tag = false;
-                out.push(' ');
+        match (c, &mut tag) {
+            ('<', _) => tag = Some(String::new()),
+            ('>', Some(t)) => {
+                // Block tags separate words; inline ones (a mention's link, bold) don't: "Hi Ann, …".
+                let name: String = t.trim_start_matches('/').chars().take_while(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+                if !matches!(name.as_str(), "a" | "b" | "i" | "u" | "s" | "em" | "strong" | "span" | "code" | "strike" | "del" | "sub" | "sup") {
+                    out.push(' ');
+                }
+                tag = None;
             }
-            _ if !in_tag => out.push(c),
-            _ => {}
+            (_, Some(t)) => t.push(c),
+            (_, None) => out.push(c),
         }
         if out.len() > 200 {
             break;
         }
     }
-    let out = out.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"");
+    let out = out.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'");
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

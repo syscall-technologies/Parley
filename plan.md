@@ -87,7 +87,7 @@ This checklist lives in `plan.md` as checkboxes. A feature is ticked only once i
 - [ ] **Files:** upload and download, inline previews (images, PDFs, Office files open in the browser or Office), OneDrive and SharePoint browser, Loop component display.
 - [ ] **Activity feed:** mentions, replies, reactions, missed calls, with filters.
 - [ ] **Notifications:** native OS notifications, per-chat and per-channel settings, Do Not Disturb, quiet hours, dock and tray badges.
-  - [ ] Rework macOS notifications (Boss, 2026-11-19): styled like Teams, with the Parley app icon, the sender's avatar, chat or channel name, a message preview, and click-through to the message.
+  - [x] Rework macOS notifications (Boss, 2026-11-19): styled like Teams, with the Parley app icon, the sender's avatar, chat or channel name, a message preview, and click-through to the message. Done 2026-11-25 (branch `0xSeb/notif`). Click-through to the message is not verified live; see progress.md.
 - [ ] **Presence:** status, status message with expiry, automatic Away and Busy (In a call / In a meeting), out-of-office display.
 - [ ] **People:** search, profile cards, org chart, contacts and favourites.
 - [ ] **Search:** messages, people and files across chats and channels.
