@@ -944,6 +944,13 @@ impl Backend {
         self.avatars.get(mri, teams_core::mt::Picture::Person { mri: mri.into(), name: name.into() })
     }
 
+    /// A person's picture file in the cache (notifications attach it); starts the download when
+    /// there is none yet. `None` for no picture or not downloaded yet.
+    pub fn avatar_file(&self, mri: &str, name: &str) -> Option<std::path::PathBuf> {
+        self.avatar(mri, name)?;
+        self.avatars.path(mri).filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() > 0))
+    }
+
     /// Merged picture of a group chat (cache key: the conversation id).
     pub fn group_avatar(&self, conv: &str, members: Vec<(String, String)>) -> Option<Arc<Image>> {
         (!members.is_empty()).then(|| self.avatars.get(conv, teams_core::mt::Picture::Group { members })).flatten()

@@ -6368,6 +6368,7 @@ dependencies = [
 name = "parley"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
  "chrono",
  "dirs 7.0.0",
  "env_logger",
@@ -6380,11 +6381,13 @@ dependencies = [
  "ksni",
  "libc",
  "log",
+ "notify-rust",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
  "raw-window-handle",
  "resvg 0.45.1",
  "serde",

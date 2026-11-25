@@ -52,7 +52,7 @@ Newest first. Every session ends with an entry here. Milestone checkboxes are in
 - Dev aids:
   - `PARLEY_DEBUG_OPEN=<n | conv id | tab:activity|teams|calendar|calls|settings | search:<q> | jump:<q> | activity:<n> | filter:<name>>`
   - `PARLEY_DEBUG_OPEN=call:dev` joins the dev meeting directly (no pre-join screen); `prejoin:dev` shows its pre-join screen; `prejoin:dev:join` turns the camera on and the mic off there, presses Join now after 8 s and leaves 60 s later.
-  - `PARLEY_DEBUG_NOTIFY=1`
+  - `PARLEY_DEBUG_NOTIFY=1|<conversation id>`: the newest cached message from someone else as a real banner, 8 s after start (needs the bundle started with `open`)
   - `PARLEY_DEBUG_THEME=light|dark` (overrides the saved theme, for screenshots)
   - `PARLEY_DEBUG_SIGNED_OUT=1` (the welcome screen; the session isn't read)
   - `RUST_LOG=…`
@@ -155,6 +155,43 @@ These are listed in `plan.md` under "Deferred checks":
 ## 2026-11-25: code-audit fixes, the 5 small real bugs (branch 0xSeb/audit)
 - The full code-audit scan found 0 critical or high findings, and these 5 are fixed. **Save to Downloads** (images and channel files) now goes through one `save_numbered` helper that claims the name with `create_new`, so two saves can't overwrite each other (new test `saves_never_overwrite`). **HEIC drop** converts through a random temp name claimed with `create_new`, and the temp file is cleaned up even when `sips` can't start. **VideoToolbox decode callback** no longer unwraps a lock. **macOS speaker callback** skips a null buffer. **Linux XShm** detaches the server side when our own attach fails. `cargo build` and `cargo test --workspace` pass on the Mac; `screen_linux.rs` isn't compiled here (no Linux target).
 - **Not done:** the 31 complexity refactors and the glib upgrade (other branches are editing those files, and glib needs upstream releases). Also found: `Shm`'s Drop never calls `shm_detach`, so the server keeps every outgrown segment until the share ends.
+
+---
+
+## 2026-11-25: Teams-style notifications (branch 0xSeb/notif)
+
+**What:** banners now use Teams' own wording, copied from the Teams banners in this Mac's Notification Center records:
+- **1:1 chat:** the sender, then the text.
+- **Group chat or meeting:** the chat's name, then "First name: text".
+- **From the Activity feed** (new: before this, only chat messages raised banners):
+  - "👍 Ann reacted to your message", with "Chat with …" or "Team > Channel" as the subtitle and the message as the body.
+  - In channels: "Ann @mentioned you", "Ann replied in a thread", "Ann posted a new message", with "Team > Channel" as the subtitle.
+  - Missed calls: the caller and "Missed call". A click opens Calls.
+  - Chat mentions aren't repeated, because the chat message already raised one.
+- **Banner text** (`notify::message_text`): mentions show as names, emoji are kept, HTML is stripped, cards show their text, files show "📎 name". A message that is only a picture, GIF or sticker shows "Sent an image", "Sent a GIF" or "Sent a sticker".
+- **Chat list previews:** they no longer put a space after inline tags ("Hi Ann, …", not "Hi Ann , …").
+- **Sender's picture:** the cached avatar is attached. Without one, an initials PNG in the app's avatar colours is rendered with resvg and cached in `~/Library/Caches/Parley/notify`. Teams itself attaches no picture.
+- **macOS:** posts through `UNUserNotificationCenter` itself (`app/src/notify.rs`), because gpui's notification has only a title and a body. It sets the subtitle, `threadIdentifier` = the conversation, the default sound and the avatar attachment. The identifier is still the conversation, so gpui's delegate reports the click, opening a chat still dismisses its banner, and a new message replaces the old banner after removing it, so it alerts again.
+- **Click:** brings the window back (also when it was closed to the menu bar), opens the chat or channel and scrolls to and highlights the message (`Shell::notified` remembers it per conversation).
+- **Rules:** no banner for our own messages, muted chats, the chat open in the active window, Do not disturb, notifications off, or anything older than 2 minutes or already read in the feed. "Mentions and 1:1 only" also lets reactions and channel replies through only when they are mentions. Missed calls always pass.
+- **Linux:** posts through `notify-rust` (the same version and zbus setup as gpui). The avatar goes in the image-path hint. A newer banner from the same conversation replaces the older one (`replaces_id`). The default action comes back on a channel, and `Shell` opens the message.
+- **Dev aid:** `PARLEY_DEBUG_NOTIFY=1` (or `=<conversation id>`) posts the newest cached message from someone else as a real banner, 8 s after start so it isn't queued behind banners other apps show at launch.
+
+**Verified:**
+- `cargo test -p parley`: 107 pass. New tests: `banner_text_like_teams` (mentions, emoji, HTML entities, image, GIF, sticker, file, card), `lines_like_teams` (title and body shapes from real Teams records), `initials_like_the_app`.
+- Linux (X270): `cargo check -p parley --tests` and the notify tests build and pass in `~/parley-notif`.
+- Live on the Mac with a debug bundle started with `open -n` (Townhall chat):
+  - The banner reads "Townhall" / "Christoph: There ain't no step challenge…" with the sender's photo on the right. Screenshot: `target/tmp/notif/banner-group-chat.png`.
+  - The delivered record in usernoted's database has the title, subtitle, body, `threadIdentifier` and a JPEG attachment.
+  - Parley is authorized with alert style Banner.
+
+**Not verified:**
+- **Click-through to the message, live.** Two other Parley instances (other worktrees) were running with the same bundle id, and macOS sent the click to one of them. My instance never logged `notification clicked`.
+- Reactions, replies, mentions and missed calls as real pushes: nobody was messaging, and colleagues weren't asked.
+- A Teams banner next to ours: no Teams banner could be triggered. The comparison uses Teams' stored records instead.
+- **Debug bundle icon:** the app icon square was blank on the debug bundle. LaunchServices has no icon for that path; the release bundle in /Applications should show it.
+- Banners from a binary started directly (not through `open`) were recorded but never shown on screen. One `open` run also didn't show its banner.
+- **Linux at runtime:** banners, the avatar hint and clicking a banner weren't run on Linux; only compile and unit tests.
 
 ---
 

@@ -22,6 +22,7 @@ mod settings_window;
 mod share_picker;
 mod conversation;
 mod links;
+mod notify;
 mod shell;
 mod stats;
 mod theme;
@@ -100,7 +101,7 @@ fn main() {
 }
 
 /// Brings the main window to the front, opening it if it was closed (menu bar icon, Dock).
-fn show_main_window(cx: &mut App) {
+pub(crate) fn show_main_window(cx: &mut App) {
     cx.activate(true);
     if let Some(window) = main_window(cx) {
         let _ = window.update(cx, |_, window, _| window.activate_window());
