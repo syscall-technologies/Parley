@@ -57,14 +57,14 @@ cargo run -p parley --release
 
 ## Linux
 
-Chat and calls work on Linux: sign-in, chats, notifications, the tray icon, and in calls audio with echo cancellation, cameras both ways, and screen sharing both ways. Screen sharing needs an X11 session for now (on Wayland, only receiving works). Codecs are in software (OpenH264). Tested on Ubuntu 24.04 (GNOME on X11, ThinkPad X270, Intel HD 520).
+Chat and calls work on Linux: sign-in, chats, notifications, the tray icon, and in calls audio with echo cancellation, cameras both ways, and screen sharing both ways. Screen sharing needs an X11 session for now (on Wayland, only receiving works). Video is encoded on the GPU with VA-API where the driver can (Intel, AMD), in software (OpenH264) elsewhere; libva is loaded at run time, so Parley starts without it. Tested on Ubuntu 24.04 (GNOME on X11, ThinkPad X270, Intel HD 520).
 
 ```sh
 sudo apt install -y build-essential pkg-config cmake clang libssl-dev libasound2-dev libopus-dev \
   libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev mesa-vulkan-drivers \
   libx11-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libzstd-dev libxdo-dev \
   libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
-  libpipewire-0.3-dev libspa-0.2-dev libclang-dev
+  libpipewire-0.3-dev libspa-0.2-dev libclang-dev libva-dev libturbojpeg0-dev
 curl -sSf https://sh.rustup.rs | sh   # the toolchain in rust-toolchain.toml installs on first build
 export OPUS_LIB_DIR=/usr/lib/x86_64-linux-gnu   # overrides the Homebrew path in .cargo/config.toml
 cargo run -p parley --release

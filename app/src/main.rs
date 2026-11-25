@@ -53,6 +53,9 @@ pub const TOOLBAR_H: f32 = 52.;
 pub const TRAFFIC_LIGHTS: gpui::Point<f32> = gpui::Point { x: theme::SIDEBAR_KEYLINE_PX, y: 18. };
 
 fn main() {
+    // The VA-API test encode's child process: this executable again, gone before anything starts.
+    #[cfg(target_os = "linux")]
+    teams_media::va_probe_child();
     env_logger::init();
     // The rename from msteams-rework: Keychain item and App Support folder, before anything opens them.
     // `PARLEY_DEBUG_MIGRATE_DRY=1` only logs it (private instances that must not move Boss's items).
