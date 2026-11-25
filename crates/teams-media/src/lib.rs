@@ -40,6 +40,10 @@ pub mod webcam;
 pub mod webcam;
 #[cfg(not(target_os = "macos"))]
 pub mod encode_sw;
+#[cfg(target_os = "linux")]
+mod hw;
+#[cfg(target_os = "linux")]
+pub use hw::probe_child as va_probe_child;
 #[cfg(target_os = "macos")]
 mod vpio;
 

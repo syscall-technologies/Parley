@@ -67,6 +67,9 @@ use teams_core::{Error, Result, funstuff};
 use teams_store::{Store, sync};
 
 fn main() {
+    // The VA-API test encode's child process: this executable again, gone before anything starts.
+    #[cfg(target_os = "linux")]
+    teams_media::va_probe_child();
     env_logger::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dry_run = args.first().is_some_and(|a| a == "migrate") && args.get(1).is_some_and(|a| a == "--dry-run");

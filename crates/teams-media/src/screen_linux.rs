@@ -418,7 +418,10 @@ fn run_x11(source: Source, mut p: Pipeline, quit: Arc<AtomicBool>, stopped: Arc<
         };
         let len = r.3 as usize * r.4 as usize * 4;
         if shm.as_ref().is_none_or(|s| s.len < len) {
-            drop(shm.take());
+            // The X server keeps an outgrown segment attached until told.
+            if let Some(old) = shm.take() {
+                let _ = conn.shm_detach(old.seg);
+            }
             shm = Shm::new(&conn, len);
         }
         let grabbed = match &shm {
@@ -506,34 +509,46 @@ impl Capture {
         };
         let (w, h) = share::fit(pw, ph, max_size.0, max_size.1);
         let (fps, bitrate) = (controls.fps.load(Ordering::Relaxed), controls.bitrate.load(Ordering::Relaxed));
-        let encoder = Encoder::new((w, h), bitrate.max(share::MIN_BITRATE), fps.max(share::MIN_FPS), Content::Screen)?;
         let stats = Arc::new(CaptureStats::default());
-        let pipeline = Pipeline {
-            controls,
-            out,
-            stats: stats.clone(),
-            no_refresh: std::env::var_os("PARLEY_DEBUG_SHARE_NO_REFRESH").is_some(),
-            encoder,
-            frame: Nv12::new(w as usize, h as usize, false),
-            dirty: false,
-            last_encode: None,
-            changes: Default::default(),
-            fps,
-            last_keyframe: None,
-            keyframe_bitrate: 0,
-            changed_since_keyframe: false,
-        };
         let quit = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(Mutex::new(None));
-        let (q, s, src) = (quit.clone(), stopped.clone(), source.clone());
-        let thread = if source.is_synthetic() {
-            log::info!("share: synthetic {w}x{h}, {fps} fps, {bitrate} bit/s");
-            std::thread::Builder::new().name("share-synthetic".into()).spawn(move || run_synthetic(pipeline, q))
+        let (q, s, src, st) = (quit.clone(), stopped.clone(), source.clone(), stats.clone());
+        // The encoder is made on the capture thread (a VA-API one stays on the thread that made it);
+        // the thread says whether that worked before it starts reading.
+        let (ready, started) = std::sync::mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name(if source.is_synthetic() { "share-synthetic" } else { "share" }.into())
+            .spawn(move || {
+                let encoder = match Encoder::new((w, h), bitrate.max(share::MIN_BITRATE), fps.max(share::MIN_FPS), Content::Screen) {
+                    Ok(e) => e,
+                    Err(e) => return drop(ready.send(Err(e))),
+                };
+                let kind = encoder.kind();
+                let _ = ready.send(Ok(kind));
+                let pipeline = Pipeline {
+                    controls,
+                    out,
+                    stats: st,
+                    no_refresh: std::env::var_os("PARLEY_DEBUG_SHARE_NO_REFRESH").is_some(),
+                    encoder,
+                    frame: Nv12::new(w as usize, h as usize, false),
+                    dirty: false,
+                    last_encode: None,
+                    changes: Default::default(),
+                    fps,
+                    last_keyframe: None,
+                    keyframe_bitrate: 0,
+                    changed_since_keyframe: false,
+                };
+                if src.is_synthetic() { run_synthetic(pipeline, q) } else { run_x11(src, pipeline, q, s) }
+            })
+            .map_err(|e| e.to_string())?;
+        let kind = started.recv().map_err(|_| "share: the capture thread ended".to_string())??;
+        if source.is_synthetic() {
+            log::info!("share: synthetic {w}x{h}, {fps} fps, {bitrate} bit/s ({kind})");
         } else {
-            log::info!("share: capturing {:?} {:?} ({pw}x{ph} px) at {w}x{h}, {fps} fps, {bitrate} bit/s (X11)", source.kind, source.title);
-            std::thread::Builder::new().name("share".into()).spawn(move || run_x11(src, pipeline, q, s))
+            log::info!("share: capturing {:?} {:?} ({pw}x{ph} px) at {w}x{h}, {fps} fps, {bitrate} bit/s (X11, {kind})", source.kind, source.title);
         }
-        .map_err(|e| e.to_string())?;
         Ok(Capture { stats, stopped, thread: Some((thread, quit)), size: (w, h) })
     }
 
