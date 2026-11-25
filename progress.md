@@ -124,6 +124,32 @@ These are listed in `plan.md` under "Deferred checks":
 
 ---
 
+## 2026-11-25: Linux hardware video (branch 0xSeb/linuxhw)
+**Goal:** cut "sending a 720p30 camera" on the X270 (138 % of a core) well below 50 %, use the GPU for screen sharing too, OpenH264 as the clean fallback. Then (Boss): Parley must start and work on any Linux machine.
+
+**Done (details, licences, numbers in docs/calling.md §30):**
+- **Profile first** (debug log per stage): OpenH264 ~73 % of a core, MJPEG decode ~26 %, conversions ~10 %, self view ~5 %.
+- **VA-API encode** with cros-codecs (BSD-3): Constrained Baseline with its SPS rewritten (constraint flags, colour description, no timing so live fps changes don't break decoders), a real IDR on PLI/FIR, live bitrate/fps, `EncSlice` or `EncSliceLP` by capability.
+- **Fallback to OpenH264**, logged once: `PARLEY_VIDEO_SW=1`, no libva, no device or encoder, a failed child-process test (i965's full encoder aborts on this Kaby Lake), an error at start or mid-stream.
+- **libva at run time**: hidden trampolines filled by dlopen, so `ldd` is the same as main's and Parley starts without libva (checked live with libva hidden: OpenH264, 0 lost).
+- **TurboJPEG** for MJPEG (static `libturbojpeg.a`, 2.x API), zune-jpeg for the rest; NV12 straight to the GPU path.
+- Screen share: encoder made on the capture thread; outgrown XShm segments detached (audit item).
+
+**Numbers** (release, % of one core / private RAM, X270 otherwise idle):
+
+| State | main | VA-API | `PARLEY_VIDEO_SW=1` |
+|---|---|---|---|
+| Sending a 720p30 camera | 138–143 % / 100 MB | 63.5 % / 107 MB | 135.9 % / 96 MB |
+| Sending the camera with blur | — | 132 % / 125 MB | 183 % / 114 MB |
+| share-bench, 1080p screen, moving | — | 60 % / 45 MB | 91.5 % / 68 MB |
+| Viewing a 720p camera | 38 % / 107 MB | 33.8 % / 116 MB (decode unchanged) | — |
+
+**Verified live** (dev meeting, each run < 2 min, left): camera 1280×720 30 fps on the Mac via VA-API and via OpenH264, 0 lost, picture right; PLI answered by an IDR; 1080p share via VA-API decoded on the Mac, 0 lost; libva hidden: started and sent via OpenH264.
+
+**Tests:** `cargo test --workspace` passes on macOS and Linux, no new warnings (clippy clean on the new code). New: VA-API encode → OpenH264 decode (Constrained Baseline flags, level, IDR on request, live rate changes; skipped without VA-API), TurboJPEG vs zune-jpeg, NV12 vs I420 scaling.
+
+**Not done:** the target "well under 50 %" (63.5 %: MJPEG decode ~19 %, media 11 %, UI 11 %, self view 6 %; VA-API JPEG decode is the next lever), VA-API decode, AMD/NVIDIA hardware (no machine), a VA surface pool.
+
 ## 2026-11-24: Parley on Linux, milestone 2: calls and polish (branch 0xSeb/linuxcalls)
 **Goal:** calls on Linux at parity with macOS, then polish (Boss: "full parity on calls, then polish").
 
@@ -163,7 +189,7 @@ These are listed in `plan.md` under "Deferred checks":
 
 **Not done:**
 - Wayland screen sharing (portal + PipeWire).
-- VA-API.
+- VA-API (done 2026-11-25, above).
 - The mic itself: the laptop's mic records digital silence system-wide, asked; the path was checked through the speaker monitor.
 - The shared-window outline.
 - Stable camera ids.

@@ -255,7 +255,8 @@ For each platform, the verify step is the full parity checklist passing on that 
 - 2026-11-24, milestone 1 done (branch `0xSeb/linux`): builds on Ubuntu 24.04, sign-in (wry on WebKitGTK), chat list, conversations and sending work; session in the Secret Service via `keyring`. Calls compile; camera and sharing show "not on this platform yet". Build steps in README › Linux.
 - 2026-11-24, milestone 2 (branch `0xSeb/linuxcalls`): calls on Linux. Audio on PipeWire with WebRTC AEC3 echo cancellation (sonora), OpenH264 decode and encode, V4L2 camera (MJPEG/YUYV) through the effects, X11 screen sharing (XShm + Composite), received shares and cameras, tray icon, notifications as Parley, bundle script. Details and CPU in docs/calling.md §29.
 - [ ] Screen capture on Wayland with the xdg portal ScreenCast and PipeWire.
-- [ ] Hardware encoding and decoding with VA-API (the camera at 720p30 costs ~1.4 cores in OpenH264).
+- [x] Hardware encoding with VA-API, OpenH264 as the fallback (2026-11-25, branch `0xSeb/linuxhw`): sending the 720p30 camera 138 % → 63.5 % of a core; MJPEG through static TurboJPEG; libva loaded at run time. docs/calling.md §30.
+- [ ] VA-API decode (kept OpenH264: a few % at best without a zero-copy surface) and VA-API JPEG decode (the largest cost left on the camera path).
 - [x] Secret Service for token storage.
 - [ ] Outline around the shared window; a stable camera id (by bus, not /dev node).
 

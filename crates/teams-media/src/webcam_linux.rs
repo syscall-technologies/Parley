@@ -457,9 +457,9 @@ mod turbo {
             for (row, uv) in nv12.uv.chunks_exact_mut(w).enumerate() {
                 let (b0, r0) = (&self.cb[row * pair * cw..][..cw], &self.cr[row * pair * cw..][..cw]);
                 let (b1, r1) = (&self.cb[(row * pair + pair - 1) * cw..][..cw], &self.cr[(row * pair + pair - 1) * cw..][..cw]);
-                for (x, d) in uv.chunks_exact_mut(2).enumerate() {
-                    d[0] = ((b0[x] as u16 + b1[x] as u16 + 1) / 2) as u8;
-                    d[1] = ((r0[x] as u16 + r1[x] as u16 + 1) / 2) as u8;
+                for (x, d) in uv.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    d[0] = (b0[x] as u16 + b1[x] as u16).div_ceil(2) as u8;
+                    d[1] = (r0[x] as u16 + r1[x] as u16).div_ceil(2) as u8;
                 }
             }
             nv12.full_range = true;

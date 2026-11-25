@@ -187,7 +187,7 @@ pub enum Content {
 enum Backend {
     Software(Box<OpenH264>),
     #[cfg(target_os = "linux")]
-    Hardware(crate::hw::Encoder),
+    Hardware(Box<crate::hw::Encoder>),
 }
 
 /// Set after the first VA-API failure (no device, no H.264 encode, an error mid-stream): later
@@ -222,7 +222,7 @@ impl Encoder {
         #[cfg(target_os = "linux")]
         if std::env::var_os("PARLEY_VIDEO_SW").is_none() && !HARDWARE_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
             match crate::hw::Encoder::new(size, bitrate, fps, content) {
-                Ok(hw) => return Ok(Self::with(Backend::Hardware(hw), size, bitrate, fps, content)),
+                Ok(hw) => return Ok(Self::with(Backend::Hardware(Box::new(hw)), size, bitrate, fps, content)),
                 Err(e) => hardware_failed(&e),
             }
         }

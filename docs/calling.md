@@ -1040,9 +1040,52 @@ The patent licence on Cisco's OpenH264 binaries does not cover a build from sour
 **Not verified / not done:**
 - The **mic**: the laptop's internal mic records digital silence for every app (hardware or the mic-mute key, asked). The mic path, meter and AEC were checked through the speaker monitor instead.
 - **Wayland** screen sharing (portal + PipeWire).
-- VA-API, and the outline around a shared window.
+- The outline around a shared window. (VA-API: §30.)
 - Packet loss: a heavy share (noise, ~2.4 Mbit/s keyframes over Wi-Fi) lost a few packets once; Linux caps the socket receive buffer at 208 KB unless the system's `rmem_max` is raised.
 - A camera's id is its `/dev/videoN` node, which can change between plug-ins.
+
+## 30. Hardware video on Linux: VA-API encode, TurboJPEG (2026-11-25)
+
+Code: `crates/teams-media/src/hw.rs` (VA-API encoder, run-time libva, the child-process test), `encode_sw.rs` (`Encoder` picks VA-API or OpenH264), `webcam_linux.rs` (`turbo`: MJPEG decode). macOS is untouched (`hw` is `cfg(target_os = "linux")`).
+
+**Where the 138 % went** (sending the X270's camera, 720p30, effects off, per frame, `RUST_LOG=teams_media::webcam=debug` prints it every 150 frames): OpenH264 encode 24.4 ms (~73 % of a core), MJPEG decode (zune-jpeg, to YCbCr 4:4:4) 8.7 ms (~26 %), 4:4:4 → NV12 1.8 ms, self view BGRA 1.7 ms, NV12 → I420 1.5 ms, copy for the encoder 0.3 ms.
+
+**Choices:**
+
+| What | Choice | Licence | Why |
+|---|---|---|---|
+| H.264 encode | **VA-API** through ChromeOS's stateless encoder, `cros-codecs` 0.0.6 over `cros-libva` | BSD-3 | Pure Rust over libva, maintained by ChromeOS, small (no GStreamer or ffmpeg runtime, both much bigger and LGPL with optional GPL parts). It builds the bitstream itself (SPS/PPS/slice headers), so the constraints are ours to set. |
+| Its stream | Constrained Baseline (`VAProfileH264ConstrainedBaseline`, CAVLC, no B frames), CBR, level 3.1 up to 720p and 4 above, keyframes only on request, bitrate and frame rate live (`tune`) | | What the OpenH264 path sends. Three fixes on cros-codecs's output: the SPS is rewritten with constraint_set0/1 (it set neither) and the VUI colour description (BT.601 camera, BT.709 screen, studio range), and without VUI timing: `tune` re-sends the SPS, and a changed one on a P frame is a new sequence to decoders (OpenH264 errored until the next IDR). A forced keyframe in cros-codecs is a plain I frame; a receiver that lost its references needs an IDR, so on PLI/FIR the encoder restarts (same display, the first frame is an IDR with SPS/PPS). |
+| Entrypoint | `EncSlice`, else `EncSliceLP`, from the device's entrypoints for Constrained Baseline | | By capability, not driver name: iHD and i965 (Intel), radeonsi (AMD) offer one of them; recent Intel GPUs only the low-power one. |
+| libva at run time | Parley defines the 24 libva functions cros-libva calls as hidden jumps through pointers that `dlopen("libva-drm.so.2")` fills | | cros-libva links libva at build time; with these, `--as-needed` drops it, so `ldd parley` lists no libva and Parley starts on a machine without it. Hidden, so a libva that something else in the process loads (GStreamer in WebKitGTK) never lands in them. A new libva call in cros-libva shows up as libva back in `ldd`. |
+| A driver that aborts | The first VA-API encoder of a process is tried in a child process (this executable with `PARLEY_VA_PROBE=1`, `teams_media::va_probe_child` at the top of `main`): a keyframe, a rate change, an IDR; 10 s timeout | | i965's full H.264 encoder (`EncSlice`) on the X270's Kaby Lake asserts in `intel_enc_hw_context_init` and aborts the process. In the child that is a failed test (SIGABRT, no core dump), and Parley uses OpenH264. Costs one 0.1 s child at the first camera or share. |
+| Fallback | OpenH264 when: `PARLEY_VIDEO_SW=1`, no libva, no device, no Constrained Baseline encoder, the child test failed, or an error at start or mid-stream (the stream continues in OpenH264 from a keyframe). Logged once (`video: VA-API encoding unavailable, using OpenH264: …`), later encoders go straight to OpenH264 | | |
+| MJPEG decode | **libjpeg-turbo**'s TurboJPEG, its 2.x API (3.x keeps it), linked **statically** from the system's `libturbojpeg.a` (`libturbojpeg0-dev`), straight to Y/Cb/Cr planes (no colour conversion, no upsampling; Y lands in the NV12 frame) | BSD-3 / IJG | 8.7 + 1.8 ms → ~6.3 ms per 720p frame. The camera's frames are ~220 KB, so the scalar Huffman decode dominates (the fast IDCT changed nothing). The `turbojpeg` crate wants the 3.x API (Ubuntu 24.04 ships 2.1.5) or builds it with nasm; four `extern` functions did instead. 4:2:0 and 4:2:2 here; anything else, or a frame it refuses, goes to zune-jpeg as before. YUYV cameras are unchanged. |
+| NV12 to the GPU | The scaler writes NV12 (interleaved CbCr) for VA-API, I420 for OpenH264 | | The I420 round trip and the re-interleave on upload are gone. |
+| H.264 decode | Stays **OpenH264** | | Viewing a 720p camera costs ~38 %, of which decode + BGRA is ~3.3 ms/frame (~10 %). gpui has no zero-copy surface on Linux, so a VA-API decode would still read the frame back and convert it to BGRA: a few % at best for a second code path. |
+| VA-API JPEG decode | Not done | | The other big saving left on the camera path (~19 % of a core); the TurboJPEG path was preferred (simpler, no GPU readback). |
+
+**New runtime libraries vs main:** none (`ldd` identical). libva and libva-drm are opened at run time when present (libva2 is usually there on desktops, since Mesa's and Intel's VA drivers depend on it; without it, OpenH264). TurboJPEG is static. Build needs `libva-dev` and `libturbojpeg0-dev` (README).
+
+**CPU and memory** (release, % of one core from `/proc/<pid>/stat` over 15 s, private memory RssAnon; X270, i5-7300U with HD 620 (iHD 24.1), mains power, nothing else running; dev meeting, the Mac probe watching):
+
+| State | main (OpenH264, zune-jpeg) | Now, VA-API | Now, `PARLEY_VIDEO_SW=1` |
+|---|---|---|---|
+| Sending the camera, 720p30 out, effects off | 138–143 % / 100 MB | **63.5 %** / 107 MB | 135.9 % / 96 MB |
+| Sending the camera with background blur | — | 132 % / 125 MB | 183 % / 114 MB |
+| `probe share-bench display`: the 1080p screen with the call's moving self view on it, 15 fps cap, 2.5 Mbit/s | — | 60 % / 45 MB (10 fps, 1.8 Mbit/s) | 91.5 % / 68 MB (12 fps, 0.7 Mbit/s) |
+| Viewing a 1280×720 camera at 30 fps | 38 % / 107 MB | 33.8 % / 116 MB (decode unchanged: run-to-run spread) | — |
+
+The 63.5 % by thread: the capture thread 24 % (MJPEG ~19, self view ~6), the encoder thread 11 % (scale to NV12 1.2 ms, surface upload and submit), the media thread 11 %, the UI 11–12 %. The target was well under 50 %: what is left is mostly the MJPEG decode (VA-API JPEG decode would take most of it), the call's own media and drawing, and the self view. With blur, the segmentation dominates either way. Runs during another build on the laptop read 85 % for the same camera; these were taken with the laptop otherwise idle.
+
+**Verified live** (dev meeting, each run under 2 minutes, left at the end):
+- Camera via VA-API: the Mac decoded 1280×720 at 30 fps, 0 lost, the picture right (luma dumps). The MP's 360p → 540p → 720p requests each got an encoder of that size.
+- PLI: in each run the Mac probe's first frames arrived before an IDR (3–14 skipped), it sent PLIs, and decoding started at the IDR that answered them and never stopped (0 lost). Unit test: keyframe on request = IDR (NAL 5) that OpenH264 decodes after P frames and live rate changes.
+- No libva (a broken `libva-drm.so.2` first on `LD_LIBRARY_PATH`): Parley started, logged the fallback once and sent 1280×720 through OpenH264, 0 lost.
+- 1080p screen share via VA-API (probe on the laptop): the Mac decoded 1920×1080, 0 lost.
+- i965 (`LIBVA_DRIVER_NAME=i965`): the child test aborted, the share used OpenH264.
+
+**Not done:** VA-API decode and JPEG decode (above), AMD and NVIDIA hardware (no machine: radeonsi offers `EncSlice` for Constrained Baseline; NVIDIA's VA driver only decodes, so OpenH264), a surface pool (each frame creates its VA surface).
 
 ## How to refetch the bundles (tooling, gitignored)
 1. Read the current `runtime-<hash>.js` URL from `https://teams.cloud.microsoft/v2/` (unauthenticated GET).
