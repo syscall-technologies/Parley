@@ -540,12 +540,7 @@ impl Backend {
             let format = sniff_format(&bytes).ok_or("not an image")?;
             let name = image_file_name(&name, format);
             let dir = dirs::download_dir().ok_or("no Downloads folder")?;
-            let path = (0..)
-                .map(|n| dir.join(numbered_name(&name, n)))
-                .find(|p| !p.exists())
-                .expect("unbounded range");
-            write_quarantined(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-            Ok(path)
+            save_numbered(&dir, &name, &bytes)
         })
     }
 
@@ -727,9 +722,7 @@ impl Backend {
         self.spawn(async move {
             let bytes = teams_core::teams::download(&session, &drive, &item).await.map_err(|e| e.to_string())?;
             let dir = dirs::download_dir().ok_or("no Downloads folder")?;
-            let path = (0..).map(|n| dir.join(numbered_name(&name, n))).find(|p| !p.exists()).expect("unbounded range");
-            write_quarantined(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-            Ok(path)
+            save_numbered(&dir, &name, &bytes)
         })
     }
 
@@ -2185,8 +2178,10 @@ fn image_file_name(name: &str, format: ImageFormat) -> String {
 
 /// Writes a downloaded file with `com.apple.quarantine` set, as browsers do, so Gatekeeper
 /// still vets it when opened (we're not sandboxed, so macOS doesn't add it for us).
+/// Never replaces an existing file: `AlreadyExists` if `path` is taken.
 fn write_quarantined(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, bytes)?;
+    use std::io::Write;
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path)?.write_all(bytes)?;
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -2203,6 +2198,20 @@ fn write_quarantined(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
         }
     }
     Ok(())
+}
+
+/// Saves `bytes` in `dir` as `name`, or `name (1)`… for the first one free. `create_new`
+/// claims the name, so two saves at once (or another app) can't overwrite each other.
+fn save_numbered(dir: &std::path::Path, name: &str, bytes: &[u8]) -> Result<std::path::PathBuf> {
+    for n in 0.. {
+        let path = dir.join(numbered_name(name, n));
+        match write_quarantined(&path, bytes) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    unreachable!("unbounded range")
 }
 
 /// `name` for n = 0, then `stem (n).ext` like Finder and browsers. Path separators in a
@@ -2611,5 +2620,18 @@ mod tests {
         assert_eq!(numbered_name("README", 3), "README (3)");
         assert_eq!(numbered_name("../../etc/x.png", 0), "image.._.._etc_x.png");
         assert_eq!(numbered_name("", 0), "image");
+    }
+
+    /// A taken name is never overwritten: the next save goes to `name (1)`.
+    #[test]
+    fn saves_never_overwrite() {
+        let dir = std::env::temp_dir().join(format!("parley-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = save_numbered(&dir, "a.png", b"one").unwrap();
+        let second = save_numbered(&dir, "a.png", b"two").unwrap();
+        let (one, two) = (std::fs::read(&first).unwrap(), std::fs::read(&second).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((first.file_name().unwrap(), second.file_name().unwrap()), ("a.png".as_ref(), "a (1).png".as_ref()));
+        assert_eq!((one.as_slice(), two.as_slice()), (&b"one"[..], &b"two"[..]));
     }
 }

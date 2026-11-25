@@ -242,6 +242,10 @@ impl Shm {
                 if addr as isize != -1 {
                     libc::shmdt(addr);
                 }
+                // The server attached but we couldn't: detach it there too.
+                if let (Some(seg), Some(())) = (seg, attached) {
+                    let _ = conn.shm_detach(seg);
+                }
                 return None;
             }
             Some(Shm { seg: seg?, addr: addr.cast(), len })
