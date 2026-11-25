@@ -830,9 +830,17 @@ fn read_image(path: &Path) -> std::io::Result<Vec<u8>> {
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("heic")) {
         return std::fs::read(path);
     }
-    let out = std::env::temp_dir().join(format!("parley-drop-{}.jpg", std::process::id()));
-    let status = std::process::Command::new("sips").args(["-s", "format", "jpeg"]).arg(path).arg("--out").arg(&out).output()?.status;
-    let bytes = if status.success() { std::fs::read(&out) } else { Err(std::io::Error::other("sips failed")) };
+    // A random name claimed with create_new, so nothing can plant the output path first.
+    use std::hash::{BuildHasher, Hasher};
+    let random = std::hash::RandomState::new().build_hasher().finish();
+    let out = std::env::temp_dir().join(format!("parley-drop-{}-{random:016x}.jpg", std::process::id()));
+    std::fs::OpenOptions::new().write(true).create_new(true).open(&out)?;
+    let status = std::process::Command::new("sips").args(["-s", "format", "jpeg"]).arg(path).arg("--out").arg(&out).output().map(|o| o.status);
+    let bytes = match status {
+        Ok(s) if s.success() => std::fs::read(&out),
+        Ok(_) => Err(std::io::Error::other("sips failed")),
+        Err(e) => Err(e),
+    };
     _ = std::fs::remove_file(&out);
     bytes
 }

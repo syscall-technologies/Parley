@@ -234,6 +234,7 @@ unsafe extern "C-unwind" fn decoded(
         return;
     }
     if let Some(image) = NonNull::new(image) {
-        *out.lock().unwrap() = Some(Frame(unsafe { CFRetained::retain(image) }));
+        // No unwrap: a panic here would unwind through VideoToolbox.
+        *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(Frame(unsafe { CFRetained::retain(image) }));
     }
 }

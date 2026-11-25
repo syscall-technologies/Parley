@@ -150,6 +150,14 @@ These are listed in `plan.md` under "Deferred checks":
 
 **Not done:** the target "well under 50 %" (63.5 %: MJPEG decode ~19 %, media 11 %, UI 11 %, self view 6 %; VA-API JPEG decode is the next lever), VA-API decode, AMD/NVIDIA hardware (no machine), a VA surface pool.
 
+---
+
+## 2026-11-25: code-audit fixes, the 5 small real bugs (branch 0xSeb/audit)
+- The full code-audit scan found 0 critical or high findings, and these 5 are fixed. **Save to Downloads** (images and channel files) now goes through one `save_numbered` helper that claims the name with `create_new`, so two saves can't overwrite each other (new test `saves_never_overwrite`). **HEIC drop** converts through a random temp name claimed with `create_new`, and the temp file is cleaned up even when `sips` can't start. **VideoToolbox decode callback** no longer unwraps a lock. **macOS speaker callback** skips a null buffer. **Linux XShm** detaches the server side when our own attach fails. `cargo build` and `cargo test --workspace` pass on the Mac; `screen_linux.rs` isn't compiled here (no Linux target).
+- **Not done:** the 31 complexity refactors and the glib upgrade (other branches are editing those files, and glib needs upstream releases). Also found: `Shm`'s Drop never calls `shm_detach`, so the server keeps every outgrown segment until the share ends.
+
+---
+
 ## 2026-11-24: Parley on Linux, milestone 2: calls and polish (branch 0xSeb/linuxcalls)
 **Goal:** calls on Linux at parity with macOS, then polish (Boss: "full parity on calls, then polish").
 

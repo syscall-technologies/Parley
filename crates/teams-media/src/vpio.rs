@@ -216,6 +216,9 @@ unsafe extern "C-unwind" fn on_output(
     let Some(list) = (unsafe { data.as_mut() }) else { return 0 };
     let buffers = unsafe { std::slice::from_raw_parts_mut(list.mBuffers.as_mut_ptr(), list.mNumberBuffers as usize) };
     for b in buffers {
+        if b.mData.is_null() {
+            continue;
+        }
         let out = unsafe { std::slice::from_raw_parts_mut(b.mData.cast::<f32>(), b.mDataByteSize as usize / 4) };
         match speaker {
             Some(sp) => sp.fill(out, b.mNumberChannels.max(1) as usize),
